@@ -200,7 +200,7 @@ class TestV100ConcurrencyStressAndReleaseGates(unittest.TestCase):
             _close_store(store)
 
     def test_v100_cli_version_cookbook_validate_dag_demo_and_web_version(self) -> None:
-        self.assertEqual(__version__, "1.0.0")
+        self.assertTrue(__version__ and __version__[0].isdigit())
 
         # 1. Context-manager support on SwarmStore
         cm_db = self.root / "cm" / ".swarm" / "swarm.db"
@@ -208,7 +208,7 @@ class TestV100ConcurrencyStressAndReleaseGates(unittest.TestCase):
             cm_store.set_title("Context Managed Store")
             self.assertEqual(cm_store.get_title(), "Context Managed Store")
 
-        # 2. ./bin/agent-swarm --version outputs 1.0.0
+        # 2. ./bin/agent-swarm --version outputs current __version__
         env = os.environ.copy()
         env["SWARM_REGISTRY"] = str(self.reg_path)
         ver_proc = subprocess.run(
@@ -220,7 +220,7 @@ class TestV100ConcurrencyStressAndReleaseGates(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(ver_proc.returncode, 0, f"--version failed: {ver_proc.stderr}")
-        self.assertIn("1.0.0", ver_proc.stdout + ver_proc.stderr)
+        self.assertIn(__version__, ver_proc.stdout + ver_proc.stderr)
 
         # 3. ./bin/agent-swarm config validate --file examples/cookbook_codex_claude.toml
         cookbook_file = REPO_ROOT / "examples" / "cookbook_codex_claude.toml"
@@ -310,7 +310,7 @@ class TestV100ConcurrencyStressAndReleaseGates(unittest.TestCase):
                         resp = conn.getresponse()
                         payload = json.loads(resp.read().decode("utf-8"))
                         resp.close()
-                        self.assertEqual(payload.get("version"), "1.0.0", f"Missing version in {path}: {payload}")
+                        self.assertEqual(payload.get("version"), __version__, f"Missing version in {path}: {payload}")
                     finally:
                         conn.close()
             finally:

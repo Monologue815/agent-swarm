@@ -691,7 +691,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--driver",
         choices=list(VALID_DRIVERS),
         default=None,
-        help="CLI agent driver (codex, claude, gemini, command, mock, external).",
+        help="Worker driver (codex, claude, gemini, python, command, mock, external).",
     )
     p_add.add_argument("--model", "-m", default=None, help="Model identifier.")
     p_add.add_argument(

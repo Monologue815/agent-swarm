@@ -15,7 +15,7 @@
         <div class="brand-mark" title="Agent Swarm Observability & Control">
           <span class="brand-glyph"></span>
           <span class="brand-label">SWARM</span>
-          <span class="version-pill" id="versionPill">v1.0.0</span>
+          <span class="version-pill" id="versionPill">v1.1.0</span>
         </div>
 
         <div class="title-group" id="titleGroup">
@@ -516,10 +516,11 @@
 
         <form class="control-row" id="inspectorModelForm">
           <span class="control-row-label" title="Hot-switch CLI driver, model, or automatic 429 quota fallback chain">Driver</span>
-          <select id="inspectorDriverSelect" class="control-select" title="Target CLI driver">
+          <select id="inspectorDriverSelect" class="control-select" title="Target CLI or in-process Python driver">
             <option value="codex">codex</option>
             <option value="claude">claude</option>
             <option value="gemini">gemini</option>
+            <option value="python">python</option>
             <option value="command">command</option>
             <option value="mock">mock</option>
           </select>
@@ -693,6 +694,7 @@
               <option value="codex">codex</option>
               <option value="claude">claude</option>
               <option value="gemini">gemini</option>
+              <option value="python">python (in-process callable)</option>
               <option value="command">command</option>
               <option value="mock">mock (offline test)</option>
             </select>
@@ -705,6 +707,7 @@
               <option value="claude">claude</option>
               <option value="codex">codex</option>
               <option value="gemini">gemini</option>
+              <option value="python">python (in-process callable)</option>
               <option value="command">command</option>
               <option value="mock">mock (offline test)</option>
             </select>
@@ -839,6 +842,16 @@
               <button type="button" class="btn btn-xs btn-primary" id="copyMcpUrlBtn">Copy MCP URL</button>
               <button type="button" class="btn btn-xs btn-subtle" id="copyCodexHttpTomlBtn">Copy Codex config.toml</button>
               <button type="button" class="btn btn-xs btn-subtle" id="openAuthTokenModalBtn">Set Bearer Token</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="diff-section-box">
+          <div class="diff-section-title">PYTHON SWARMCLIENT SDK QUICK-CONNECT</div>
+          <div class="hub-mcp-box">
+            <pre class="hub-sdk-pre" id="hubSdkSnippetPre"></pre>
+            <div class="inspector-actions">
+              <button type="button" class="btn btn-xs btn-subtle" id="copyPythonSdkBtn">Copy Python SDK Snippet</button>
             </div>
           </div>
         </div>

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -15,7 +15,11 @@ __all__ = [
     "MemberRecord",
     "MessageRecord",
     "PRESETS",
+    "PythonCallableAdapter",
+    "PythonWorkerContext",
+    "SwarmClient",
     "SwarmPermissionError",
+    "SwarmRPCError",
     "SwarmRunner",
     "SwarmStore",
     "SwarmToolHandler",
@@ -33,12 +37,14 @@ __all__ = [
     "WorkspaceManager",
     "audit_owned_paths",
     "build_gui_safe_path",
+    "clear_python_workers",
     "discover_swarms",
     "dump_swarm_config_toml",
     "ensure_runner_daemon",
     "ensure_web_daemon",
     "export_swarm_report",
     "get_adapter",
+    "get_python_worker",
     "interrupt_member_process",
     "list_available_drivers",
     "list_registered_swarms",
@@ -49,6 +55,7 @@ __all__ = [
     "parse_simple_toml",
     "parse_swarm_config_text",
     "read_worker_log",
+    "register_python_worker",
     "register_swarm_instance",
     "render_swarm_config_template",
     "render_tui_snapshot",
@@ -57,6 +64,7 @@ __all__ = [
     "run_curses_tui",
     "run_environment_diagnostics",
     "send_desktop_notification",
+    "unregister_python_worker",
     "validate_channel_name",
     "validate_member_name",
     "validate_task_id",
@@ -122,12 +130,22 @@ def __getattr__(name: str) -> Any:
         from agent_swarm.workspaces import WorkspaceManager
 
         return WorkspaceManager
+    if name in ("SwarmClient", "SwarmRPCError"):
+        from agent_swarm import sdk
+
+        return getattr(sdk, name)
     if name in (
         "AdapterResult",
         "BaseAdapter",
+        "PythonCallableAdapter",
+        "PythonWorkerContext",
         "build_gui_safe_path",
+        "clear_python_workers",
         "get_adapter",
+        "get_python_worker",
         "list_available_drivers",
+        "register_python_worker",
+        "unregister_python_worker",
     ):
         from agent_swarm import adapters
 

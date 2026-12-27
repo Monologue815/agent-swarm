@@ -13,7 +13,7 @@ from typing import Any, Optional, Sequence, Union
 
 VALID_STATUSES = ("waiting", "working", "stopped", "killed")
 VALID_MODES = ("spawn", "external")
-VALID_DRIVERS = ("codex", "claude", "gemini", "command", "mock", "external")
+VALID_DRIVERS = ("codex", "claude", "gemini", "python", "command", "mock", "external")
 VALID_WORKSPACE_MODES = ("inherit", "worktree", "branch")
 VALID_TASK_STATUSES = (
     "pending",

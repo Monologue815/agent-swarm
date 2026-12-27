@@ -924,6 +924,19 @@ Keep 100% Python 3.9 compatibility."""
         self.store.set_auth_enabled(False)
         self.assertFalse(self.store.is_auth_enabled())
 
+        # v1.1.0: get_message(seq) helper & driver="python" config validation
+        m_exact = self.store.post_message("coordinator", "Exact get_message lookup check")
+        fetched = self.store.get_message(m_exact.seq)
+        assert fetched is not None
+        self.assertEqual(fetched.seq, m_exact.seq)
+        self.assertEqual(fetched.text, "Exact get_message lookup check")
+        self.assertIsNone(self.store.get_message(9999999))
+
+        py_cfg = parse_swarm_config_text(
+            'title = "Python SDK Swarm"\n\n[[workers]]\nname = "py-w"\ndriver = "python"\nbrief = "Callable"\n'
+        )
+        self.assertEqual(py_cfg["workers"][0]["driver"], "python")
+
 
 if __name__ == "__main__":
     unittest.main()

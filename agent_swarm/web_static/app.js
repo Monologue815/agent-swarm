@@ -26,7 +26,7 @@
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
   const state = {
-    version: "1.0.0",
+    version: "1.1.0",
     title: "Untitled Swarm",
     dbPath: "",
     headSeq: 0,
@@ -268,6 +268,8 @@
     copyMcpUrlBtn: document.getElementById("copyMcpUrlBtn"),
     copyCodexHttpTomlBtn: document.getElementById("copyCodexHttpTomlBtn"),
     openAuthTokenModalBtn: document.getElementById("openAuthTokenModalBtn"),
+    hubSdkSnippetPre: document.getElementById("hubSdkSnippetPre"),
+    copyPythonSdkBtn: document.getElementById("copyPythonSdkBtn"),
     hubSwarmsList: document.getElementById("hubSwarmsList"),
 
     // Bearer Auth Unlock Modal (v0.9)
@@ -816,7 +818,7 @@
                 </div>
               </div>
               <div class="agent-badges">
-                <span class="meta-badge badge-driver">${escapeHtml(driverBadge)}</span>
+                <span class="meta-badge ${m.driver === "python" ? "badge-driver-python" : "badge-driver"}">${escapeHtml(driverBadge)}</span>
                 <span class="meta-badge ${isWorktree ? "badge-worktree" : ""}" title="${escapeHtml(wsTooltip)}">${escapeHtml(wsMode)}</span>
                 <span class="meta-badge" title="Last processed message seq">seq #${Number(m.last_seen_seq || 0)}</span>
                 ${m.model ? `<span class="meta-badge">${escapeHtml(m.model)}</span>` : ""}
@@ -1496,6 +1498,9 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.inspectorStatusTag.className = `agent-status-label status-tag-${st}`;
     el.inspectorStatusTag.textContent = st;
     el.inspectorDriverBadge.textContent = member ? formatDriverBadge(member) : "spawn";
+    el.inspectorDriverBadge.className =
+      "meta-badge " +
+      (member && member.driver === "python" ? "badge-driver-python" : "badge-driver");
     el.inspectorWorkspaceBadge.textContent = wsMode;
     el.inspectorWorkspaceBadge.className =
       "meta-badge" + (wsMode !== "inherit" ? " badge-worktree" : "");
@@ -2333,6 +2338,23 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
 
   /* ---------- v0.9 Multi-Swarm Workspace Hub & Streamable HTTP /mcp ---------- */
 
+  function buildPythonSdkSnippet() {
+    const dbLiteral = state.dbPath || ".swarm/swarm.db";
+    const mcpEndpoint = state.mcpUrl || `${window.location.origin}/mcp`;
+    const authArg = state.authRequired ? `, auth_token=os.environ["SWARM_AUTH_TOKEN"]` : "";
+    const osImport = state.authRequired ? "import os\n" : "";
+    return (
+      `${osImport}from agent_swarm import SwarmClient\n\n` +
+      `# 1) Local SQLite + In-Process Python Callable Worker\n` +
+      `with SwarmClient(db_path="${dbLiteral}", embedded_runner=True) as client:\n` +
+      `    client.register_callable_worker("py-helper", lambda ctx: "@coordinator [done] ready")\n` +
+      `    client.post("@py-helper run check")\n\n` +
+      `# 2) Remote Streamable HTTP /mcp Client\n` +
+      `with SwarmClient(http_url="${mcpEndpoint}", agent_name="sdk-client"${authArg}) as remote:\n` +
+      `    print(remote.status())`
+    );
+  }
+
   async function loadSwarmsHub() {
     const mcpEndpoint = state.mcpUrl || `${window.location.origin}/mcp`;
     el.hubMcpUrlText.textContent = mcpEndpoint;
@@ -2341,6 +2363,9 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.hubAuthStatusBadge.textContent = state.authRequired
       ? "Bearer Auth Protected"
       : "Local Loopback";
+    if (el.hubSdkSnippetPre) {
+      el.hubSdkSnippetPre.textContent = buildPythonSdkSnippet();
+    }
 
     el.hubSwarmsList.innerHTML = `<span class="meta-badge">Scanning registered local swarms...</span>`;
     try {
@@ -2348,6 +2373,9 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       if (data.mcp_url) {
         state.mcpUrl = data.mcp_url;
         el.hubMcpUrlText.textContent = data.mcp_url;
+        if (el.hubSdkSnippetPre) {
+          el.hubSdkSnippetPre.textContent = buildPythonSdkSnippet();
+        }
       }
       const list = Array.isArray(data.swarms) ? data.swarms : [];
       state.discoveredSwarms = list;
@@ -2995,6 +3023,13 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
         await navigator.clipboard.writeText(snippet);
       } catch (_) {}
       showToast("Copied Codex Streamable HTTP config.toml snippet", "ok");
+    });
+    el.copyPythonSdkBtn.addEventListener("click", async () => {
+      const snippet = buildPythonSdkSnippet();
+      try {
+        await navigator.clipboard.writeText(snippet);
+      } catch (_) {}
+      showToast("Copied Python SwarmClient SDK snippet", "ok");
     });
     el.openAuthTokenModalBtn.addEventListener("click", () => {
       closeHubModal();

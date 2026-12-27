@@ -32,13 +32,14 @@ Thank you for contributing to **`agent-swarm`**! Our mission is to make native-g
 | `agent_swarm/adapters.py` | Pluggable CLI worker drivers (`codex`, `claude`, `gemini`, `command`, `mock`), GUI-safe `PATH` & `/Applications/Codex.app` discovery, prompt builder, and live stdout/stderr turn log teeing. |
 | `agent_swarm/runner.py` | Atomic causal-wave `SwarmRunner`, DAG auto-dispatcher, `SIGINT` soft-interrupt/steer, automatic 429 quota failover, `CoordinatorSupervisor`, `doctor` diagnostics, and HTML/Markdown/JSON report exporter. |
 | `agent_swarm/tui.py` | Zero-dependency interactive `curses` terminal dashboard and `render_tui_snapshot` box-drawn renderer. |
+| `agent_swarm/sdk.py` | High-level `SwarmClient` & `SwarmRPCError` Python SDK supporting both local SQLite + embedded `SwarmRunner` and remote Streamable HTTP `/mcp`. |
 | `agent_swarm/tools.py` | Unified MCP JSON Schemas (`TOOL_SCHEMAS`), heterogeneous `PRESETS`, and `SwarmToolHandler`. |
 | `agent_swarm/mcp_server.py` | Transport-agnostic JSON-RPC 2.0 MCP engine (NDJSON stdio, `Content-Length` LSP framing, and HTTP single/batch dispatch + 6 MCP Resources). |
 | `agent_swarm/cli.py` | `agent-swarm` CLI subcommands and `install codex|claude|cursor|generic` configurator. |
 | `agent_swarm/web_server.py` & `web_static/` | ThreadingHTTPServer + SSE + Streamable HTTP `/mcp` + Bearer auth guard + vanilla JS/CSS single-page dashboard. |
 | `skills/` | Operational `SKILL.md` playbooks for Coordinators and Workers plus `skills/codex/AGENTS.md`. |
-| `examples/` | Self-contained runnable showcases (`demo_swarm.py`, `dag_pipeline_demo.py`) and `cookbook_codex_claude.toml`. |
-| `tests/` | Standard-library `unittest` suite (`test_store`, `test_runtime`, `test_mcp_and_cli`, `test_web`, `test_e2e_swarm`, `test_stress`). |
+| `examples/` | Self-contained runnable showcases (`demo_swarm.py`, `dag_pipeline_demo.py`, `sdk_quickstart.py`) and `cookbook_codex_claude.toml`. |
+| `tests/` | Standard-library `unittest` suite (`test_store`, `test_runtime`, `test_mcp_and_cli`, `test_web`, `test_e2e_swarm`, `test_stress`, `test_sdk`). |
 
 ---
 
@@ -50,9 +51,10 @@ No virtual environment or `pip install` is required:
 # 1. Run the complete test suite with ResourceWarnings promoted to hard errors
 /usr/bin/python3 -W error::ResourceWarning -m unittest discover -s tests -v
 
-# 2. Run both end-to-end showcase scripts
+# 2. Run all three end-to-end showcase scripts
 /usr/bin/python3 -W error::ResourceWarning examples/demo_swarm.py
 /usr/bin/python3 -W error::ResourceWarning examples/dag_pipeline_demo.py
+/usr/bin/python3 -W error::ResourceWarning examples/sdk_quickstart.py
 
 # 3. Validate the declarative heterogeneous cookbook config
 ./bin/agent-swarm config validate --file examples/cookbook_codex_claude.toml

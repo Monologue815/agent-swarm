@@ -46,7 +46,7 @@ VALID_ACTIONS = (
     "plan",
 )
 
-VALID_DRIVERS = ("codex", "claude", "gemini", "command", "mock", "external")
+VALID_DRIVERS = ("codex", "claude", "gemini", "python", "command", "mock", "external")
 VALID_WORKSPACES = ("inherit", "worktree", "branch")
 VALID_CHANNEL_OPS = ("create", "list", "subscribe", "unsubscribe", "archive")
 VALID_CONFIG_OPS = ("init", "validate", "apply", "export")
@@ -333,8 +333,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": list(VALID_DRIVERS),
                     "description": (
-                        "CLI driver for 'add', 'join', or cross-driver 'model' migration: "
-                        "codex, claude, gemini, command, mock, or external."
+                        "CLI or in-process driver for 'add', 'join', or cross-driver 'model' migration: "
+                        "codex, claude, gemini, python, command, mock, or external."
                     ),
                 },
                 "model": {
@@ -984,7 +984,7 @@ class SwarmToolHandler:
             drivers = list(list_available_drivers())
         except Exception:
             drivers = [
-                {"driver": d, "available": d in ("mock", "command", "external")}
+                {"driver": d, "available": d in ("python", "mock", "command", "external")}
                 for d in VALID_DRIVERS
             ]
 
@@ -2844,7 +2844,12 @@ class SwarmToolHandler:
                 "action": "title",
                 "title": self.store.get_title(),
             }
-        if not self._is_privileged_caller():
+        caller_member = self.store.get_member(self.caller)
+        if (
+            not self._is_privileged_caller()
+            and caller_member is not None
+            and caller_member.mode == "spawn"
+        ):
             raise SwarmPermissionError("Only coordinator can set the swarm title")
         title_str = str(raw_title).strip()
         self.store.set_title(title_str)

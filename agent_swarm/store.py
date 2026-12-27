@@ -1059,6 +1059,14 @@ class SwarmStore:
         row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS h FROM messages").fetchone()
         return int(row["h"])
 
+    def get_message(self, seq: int) -> Optional[MessageRecord]:
+        """Return the exact MessageRecord for seq across any channel, or None if missing."""
+        target = int(seq)
+        if target <= 0:
+            return None
+        found = self.read_messages(seqs=[target])
+        return found[0] if found else None
+
     def post_message(
         self,
         sender: str,

@@ -97,6 +97,7 @@ class TestPython39Compatibility(unittest.TestCase):
             "agent_swarm.mcp_server",
             "agent_swarm.cli",
             "agent_swarm.tui",
+            "agent_swarm.sdk",
             "agent_swarm.web_server",
         ]
         for mod_name in modules:

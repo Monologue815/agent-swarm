@@ -73,7 +73,7 @@ def _get_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "1.0.0"
+    return "1.1.0"
 
 
 def _close_store_quietly(store: Any) -> None:

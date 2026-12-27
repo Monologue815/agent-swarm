@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -1536,10 +1537,223 @@ class MockAdapter(BaseAdapter):
         )
 
 
+@dataclass
+class PythonWorkerContext:
+    """Turn execution context passed to in-process Python callable workers (driver='python')."""
+
+    member: MemberRecord
+    unread: List[MessageRecord]
+    store: Optional[SwarmStore]
+    workspace_path: Path
+    warm_context: Optional[str] = None
+    policy: Optional[Dict[str, Any]] = None
+
+    def post(self, text: str, channel: Optional[str] = None) -> MessageRecord:
+        if self.store is None:
+            raise RuntimeError("No SwarmStore attached to PythonWorkerContext")
+        target_channel = channel or (self.member.channels[0] if self.member.channels else "main")
+        try:
+            return self.store.post_message(self.member.name, text, channel=target_channel)
+        except ValueError:
+            if channel is None and target_channel != "main":
+                return self.store.post_message(self.member.name, text, channel="main")
+            raise
+
+    def read(
+        self,
+        since: int = 0,
+        *,
+        seqs: Optional[Sequence[int]] = None,
+        channel: Optional[str] = None,
+        mentions_only: bool = False,
+        limit: int = 200,
+    ) -> List[MessageRecord]:
+        if self.store is None:
+            raise RuntimeError("No SwarmStore attached to PythonWorkerContext")
+        return self.store.read_messages(
+            since=since,
+            seqs=seqs,
+            channel=channel,
+            viewer=self.member.name,
+            mentions_only=mentions_only,
+            limit=limit,
+        )
+
+    def is_interrupted(self) -> bool:
+        if self.store is None:
+            return False
+        return bool(self.store.get_meta(f"interrupt:{self.member.name}"))
+
+
+PythonWorkerCallable = Callable[[PythonWorkerContext], Optional[Union[str, AdapterResult]]]
+
+_PYTHON_WORKER_LOCK = threading.RLock()
+_PYTHON_WORKERS: Dict[str, PythonWorkerCallable] = {}
+
+
+def register_python_worker(key: str, fn: PythonWorkerCallable) -> None:
+    clean_key = (key or "").strip()
+    if not clean_key:
+        raise ValueError("Python worker registration key must be a non-empty string")
+    if not callable(fn):
+        raise TypeError(f"Python worker handler for {clean_key!r} must be callable")
+    with _PYTHON_WORKER_LOCK:
+        _PYTHON_WORKERS[clean_key] = fn
+
+
+def unregister_python_worker(key: str) -> bool:
+    clean_key = (key or "").strip()
+    with _PYTHON_WORKER_LOCK:
+        return _PYTHON_WORKERS.pop(clean_key, None) is not None
+
+
+def clear_python_workers() -> None:
+    with _PYTHON_WORKER_LOCK:
+        _PYTHON_WORKERS.clear()
+
+
+def get_python_worker(key: str) -> Optional[PythonWorkerCallable]:
+    clean_key = (key or "").strip()
+    if not clean_key:
+        return None
+    with _PYTHON_WORKER_LOCK:
+        return _PYTHON_WORKERS.get(clean_key)
+
+
+class PythonCallableAdapter(BaseAdapter):
+    driver_name = "python"
+    default_binary = None
+    env_override_var = None
+    default_models = ()
+    description = "In-process Python callable worker driver via register_python_worker()"
+
+    def resolve_binary_path(self) -> Optional[str]:
+        return sys.executable
+
+    @staticmethod
+    def _resolve_callable(member: MemberRecord) -> Optional[PythonWorkerCallable]:
+        if member.model and member.model.strip():
+            by_model = get_python_worker(member.model.strip())
+            if by_model is not None:
+                return by_model
+        by_name = get_python_worker(member.name)
+        if by_name is not None:
+            return by_name
+        return get_python_worker("*")
+
+    def run(
+        self,
+        member: MemberRecord,
+        unread: List[MessageRecord],
+        *,
+        store: Optional[SwarmStore] = None,
+        repo_root: Optional[Union[str, Path]] = None,
+        timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
+    ) -> AdapterResult:
+        del timeout, fork_session_id, on_process_start
+        ws_path = self.resolve_workspace(member, repo_root)
+        db_path = self.resolve_db_for_logs(ws_path, store)
+        log_path = get_worker_log_path(db_path, member.name)
+        max_seq = unread[-1].seq if unread else member.last_seen_seq
+        session_id = member.session_id or f"py-{member.name}"
+
+        fn = self._resolve_callable(member)
+        if fn is None:
+            err_msg = f"No Python worker callable registered for {member.name!r}"
+            MockAdapter._write_mock_turn_log(log_path, max_seq, f"[stderr] {err_msg}", 1)
+            return AdapterResult(
+                ok=False,
+                output="",
+                session_id=session_id,
+                error=err_msg,
+                returncode=1,
+            )
+
+        ctx = PythonWorkerContext(
+            member=member,
+            unread=list(unread),
+            store=store,
+            workspace_path=ws_path,
+            warm_context=warm_context,
+            policy=policy,
+        )
+
+        try:
+            raw_res = fn(ctx)
+        except Exception as exc:
+            err_str = f"{type(exc).__name__}: {exc}"
+            MockAdapter._write_mock_turn_log(log_path, max_seq, f"[stderr] {err_str}", 1)
+            return AdapterResult(
+                ok=False,
+                output="",
+                session_id=session_id,
+                error=err_str,
+                quota_exhausted=is_quota_error(err_str),
+                returncode=1,
+            )
+
+        if isinstance(raw_res, AdapterResult):
+            final_res = AdapterResult(
+                ok=raw_res.ok,
+                output=raw_res.output or "",
+                session_id=raw_res.session_id or session_id,
+                error=raw_res.error,
+                quota_exhausted=raw_res.quota_exhausted,
+                returncode=raw_res.returncode,
+            )
+        elif isinstance(raw_res, str):
+            final_res = AdapterResult(
+                ok=True,
+                output=raw_res,
+                session_id=session_id,
+                error=None,
+                quota_exhausted=False,
+                returncode=0,
+            )
+        elif raw_res is None:
+            final_res = AdapterResult(
+                ok=True,
+                output="",
+                session_id=session_id,
+                error=None,
+                quota_exhausted=False,
+                returncode=0,
+            )
+        else:
+            final_res = AdapterResult(
+                ok=True,
+                output=str(raw_res),
+                session_id=session_id,
+                error=None,
+                quota_exhausted=False,
+                returncode=0,
+            )
+
+        log_parts: List[str] = []
+        if warm_context and warm_context.strip():
+            log_parts.append(f"[warm_context] injected ({len(warm_context)} chars)")
+        if final_res.output:
+            log_parts.append(final_res.output)
+        if final_res.error:
+            log_parts.append(f"[stderr] {final_res.error}")
+        MockAdapter._write_mock_turn_log(
+            log_path,
+            max_seq,
+            "\n".join(log_parts),
+            final_res.returncode if not final_res.ok else 0,
+        )
+        return final_res
+
+
 _ADAPTER_CLASSES: Dict[str, Type[BaseAdapter]] = {
     "codex": CodexAdapter,
     "claude": ClaudeAdapter,
     "gemini": GeminiAdapter,
+    "python": PythonCallableAdapter,
     "command": CommandAdapter,
     "mock": MockAdapter,
 }
@@ -1556,12 +1770,16 @@ def get_adapter(driver: str) -> BaseAdapter:
 
 def list_available_drivers() -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
-    for name in ("codex", "claude", "gemini", "command", "mock"):
+    for name in ("codex", "claude", "gemini", "python", "command", "mock"):
         adapter = _ADAPTER_CLASSES[name]()
         binary_path: Optional[str] = adapter.resolve_binary_path()
         if name == "mock":
             available = True
             executable: Optional[str] = binary_path or "builtin:mock"
+        elif name == "python":
+            available = True
+            binary_path = sys.executable
+            executable = sys.executable
         elif name == "command":
             custom_cmd = os.environ.get("SWARM_CUSTOM_CMD", "").strip()
             available = True

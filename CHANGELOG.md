@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.1.0] - 2026-12-28
+
+### Added
+- **Python Embedding SDK (`SwarmClient` & `SwarmRPCError` in `agent_swarm/sdk.py`)**: Unified context-managed Python client supporting both **Local SQLite + Embedded `SwarmRunner`** (`SwarmClient(db_path=..., embedded_runner=True)`) and **Remote Streamable HTTP `/mcp`** (`SwarmClient(http_url="http://.../mcp", auth_token=..., agent_name=...)`) across roster, board, Task DAG, FTS5 search, guardrails, telemetry, and MCP resources.
+- **In-Process Python Callable Worker Driver (`driver="python"`)**: `PythonCallableAdapter`, `PythonWorkerContext` (`ctx.post`, `ctx.read`), `register_python_worker`, and `SwarmClient.register_callable_worker` allowing pure Python functions or custom LLM SDK pipelines to execute as first-class swarm workers alongside CLI agents (`codex`, `claude`, `gemini`) with full turn logging and telemetry.
+- **Store & Web SDK DX**: Added `SwarmStore.get_message(seq)`, Web `Hub / MCP` Python `SwarmClient` Quick-Connect copy snippet, `spawn:python` inspector support, [`examples/sdk_quickstart.py`](examples/sdk_quickstart.py), and `tests/test_sdk.py`.
+
+---
+
 ## [1.0.0] - 2026-12-28
 
 ### Added
@@ -85,6 +94,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Initial Release**: Zero-dependency SQLite WAL shared message board, `@mention` wakeup doorbell protocol, channels, dual-mode MCP stdio server (NDJSON + `Content-Length` framing) & `agent-swarm` CLI, headless worker spawning (`codex`, `claude`, `gemini`, `command`, `mock`), Git worktree/clone isolation, external multi-terminal `join` mode, real-time SSE Web Dashboard, and Coordinator/Worker `SKILL.md` playbooks.
 
+[1.1.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.0.0
 [0.9.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.9.0
 [0.8.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.8.0
