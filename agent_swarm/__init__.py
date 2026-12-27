@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__",
@@ -21,6 +21,7 @@ __all__ = [
     "TaskRecord",
     "VALID_TASK_STATUSES",
     "WorkspaceManager",
+    "audit_owned_paths",
     "build_gui_safe_path",
     "dump_swarm_config_toml",
     "ensure_runner_daemon",
@@ -28,6 +29,7 @@ __all__ = [
     "export_swarm_report",
     "interrupt_member_process",
     "load_swarm_config",
+    "match_owned_path",
     "parse_mentions",
     "parse_screenshots",
     "parse_simple_toml",
@@ -51,8 +53,10 @@ def __getattr__(name: str) -> Any:
         "MessageRecord",
         "TaskRecord",
         "VALID_TASK_STATUSES",
+        "audit_owned_paths",
         "dump_swarm_config_toml",
         "load_swarm_config",
+        "match_owned_path",
         "parse_mentions",
         "parse_screenshots",
         "parse_simple_toml",

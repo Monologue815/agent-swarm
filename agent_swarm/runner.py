@@ -533,6 +533,38 @@ def run_environment_diagnostics(
                 }
             )
 
+    # 7. File-scope ownership collision check across active workers
+    scope_collisions: List[Dict[str, Any]] = []
+    if store is not None and hasattr(store, "check_scope_collisions"):
+        scope_collisions = list(store.check_scope_collisions() or [])
+        inherit_collisions = [
+            c
+            for c in scope_collisions
+            if "inherit" in (c.get("workspace_modes") or []) or c.get("severity") == "error"
+        ]
+        if inherit_collisions:
+            desc_parts = [
+                f"{'/'.join(c.get('workers') or [])} ({c.get('overlap', 'overlap')})"
+                for c in inherit_collisions
+            ]
+            checks.append(
+                {
+                    "id": "scope_guardrails",
+                    "status": "warn",
+                    "summary": f"{len(inherit_collisions)} overlapping file-scope rule(s) on shared inherit workspace",
+                    "detail": "; ".join(desc_parts),
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "id": "scope_guardrails",
+                    "status": "ok",
+                    "summary": f"No shared-workspace file-scope collisions ({len(scope_collisions)} isolated overlap(s))",
+                    "detail": "",
+                }
+            )
+
     overall_ok = all(c["status"] != "error" for c in checks)
     return {
         "ok": overall_ok,
@@ -540,6 +572,7 @@ def run_environment_diagnostics(
         "repaired": repaired,
         "drivers": drivers,
         "store_health": store_health,
+        "scope_collisions": scope_collisions,
         "python_version": py_ver,
         "sqlite_version": sq_ver,
     }
@@ -667,6 +700,11 @@ class SwarmRunner:
         active_driver = member.driver
         active_model = member.model
         warm_context, fork_session_id, has_handoff = self._prepare_warm_context(member)
+        member_policy = (
+            self.store.get_member_policy(member.name)
+            if hasattr(self.store, "get_member_policy")
+            else None
+        )
 
         def _on_proc_start(proc: subprocess.Popen[Any]) -> None:
             with self._lock:
@@ -696,6 +734,7 @@ class SwarmRunner:
                     warm_context=warm_context,
                     fork_session_id=fork_session_id,
                     on_process_start=_on_proc_start,
+                    policy=member_policy,
                 )
         except Exception as exc:
             err_str = f"{type(exc).__name__}: {exc}"

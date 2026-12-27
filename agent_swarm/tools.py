@@ -23,6 +23,8 @@ VALID_ACTIONS = (
     "leave",
     "merge",
     "check_merge",
+    "policy",
+    "verify",
     "diff",
     "logs",
     "preset",
@@ -263,7 +265,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'diff' inspects a worker's uncommitted files, commits ahead, diff stat, and unified git patch; "
             "'logs' reads the live tail of a worker's turn stdout/stderr log; "
             "'check_merge' predicts 3-way git merge readiness and conflicting files non-destructively without touching the main working tree; "
-            "'merge' merges a worker's isolated git worktree/branch into the main repository; "
+            "'policy' gets or updates enforced file-scope ownership globs ('owned_paths') and pre-merge verification command ('verify_cmd') for a worker; "
+            "'verify' runs scope ownership audit and pre-merge verification gate inside a worker's workspace without merging; "
+            "'merge' merges a worker's isolated git worktree/branch into the main repository (enforcing scope and verification gates unless force=true); "
             "'preset' lists or launches a heterogeneous multi-agent team preset (e.g. 'codex-claude-cross'); "
             "'interrupt' soft-interrupts an active worker turn with SIGINT and optionally posts a '[steer]' redirection; "
             "'timeline' lists Screenshot and Artifact items posted across the board; "
@@ -288,7 +292,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "check_merge, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, export, model, kill, title, channel, or plan."
+                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, export, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -501,6 +505,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "output_path": {
                     "type": "string",
                     "description": "Optional file path on disk to write the exported report (action='export').",
+                },
+                "owned_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Enforced file-scope ownership glob patterns (e.g. ['src/**', '!tests/**']) "
+                        "for action='add' or action='policy'."
+                    ),
+                },
+                "verify_cmd": {
+                    "type": "string",
+                    "description": (
+                        "Shell verification command required to pass before merging "
+                        "(for action='add', 'policy', 'verify', or 'merge')."
+                    ),
+                },
+                "force": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass scope ownership and pre-merge verification command gates on action='merge'.",
+                },
+                "timeout": {
+                    "type": "number",
+                    "default": 180,
+                    "minimum": 1,
+                    "description": "Verification command timeout in seconds for action='verify' (default 180).",
                 },
                 "member": {
                     "type": "string",
@@ -847,6 +877,10 @@ class SwarmToolHandler:
             return self._action_merge(args)
         if action == "check_merge":
             return self._action_check_merge(args)
+        if action == "policy":
+            return self._action_policy(args)
+        if action == "verify":
+            return self._action_verify(args)
         if action == "diff":
             return self._action_diff(args)
         if action == "logs":
@@ -883,8 +917,18 @@ class SwarmToolHandler:
 
     def _action_status(self) -> dict[str, Any]:
         svc = self._ensure_services()
-        members = [m.to_dict() for m in self.store.list_members(include_killed=True)]
+        members: list[dict[str, Any]] = []
+        for m in self.store.list_members(include_killed=True):
+            md = m.to_dict()
+            if hasattr(self.store, "get_member_policy"):
+                md["policy"] = self.store.get_member_policy(m.name)
+            members.append(md)
         channels = [c.to_dict() for c in self.store.list_channels(include_archived=False)]
+        collisions = (
+            self.store.check_scope_collisions()
+            if hasattr(self.store, "check_scope_collisions")
+            else []
+        )
         return {
             "ok": True,
             "action": "status",
@@ -895,6 +939,7 @@ class SwarmToolHandler:
             "head_seq": self.store.head_seq(),
             "quota_fallback": self.store.get_meta("quota_fallback") or "",
             "members": members,
+            "scope_collisions": collisions,
             "channels": channels,
             "plan": self.store.get_plan(),
             "stall": self.store.detect_stall(),
@@ -991,6 +1036,22 @@ class SwarmToolHandler:
         if task_clean:
             return task_clean
         return brief_clean
+
+    @staticmethod
+    def _normalize_owned_paths(raw_paths: Any) -> Optional[list[str]]:
+        if raw_paths is None:
+            return None
+        if isinstance(raw_paths, str):
+            return [p.strip() for p in re.split(r"[,\n]+", raw_paths) if p.strip()]
+        if isinstance(raw_paths, (list, tuple)):
+            out: list[str] = []
+            for item in raw_paths:
+                if item is not None:
+                    cleaned = str(item).strip()
+                    if cleaned:
+                        out.append(cleaned)
+            return out
+        raise ValueError("Parameter 'owned_paths' must be a list of glob pattern strings")
 
     @staticmethod
     def _normalize_workspace(raw_workspace: Optional[str]) -> str:
@@ -1130,8 +1191,24 @@ class SwarmToolHandler:
                 raise
             created_members.append(member)
 
+        owned_paths = self._normalize_owned_paths(args.get("owned_paths"))
+        raw_vcmd = args.get("verify_cmd")
+        verify_cmd: Optional[str] = str(raw_vcmd).strip() if raw_vcmd is not None else None
+        if (owned_paths is not None or verify_cmd is not None) and hasattr(self.store, "set_member_policy"):
+            for m in created_members:
+                self.store.set_member_policy(
+                    m.name,
+                    owned_paths=owned_paths,
+                    verify_cmd=verify_cmd,
+                )
+
         svc = self._ensure_services()
-        added_dicts = [m.to_dict() for m in created_members]
+        added_dicts: list[dict[str, Any]] = []
+        for m in created_members:
+            md = m.to_dict()
+            if hasattr(self.store, "get_member_policy"):
+                md["policy"] = self.store.get_member_policy(m.name)
+            added_dicts.append(md)
         resp: dict[str, Any] = {
             "ok": True,
             "action": "add",
@@ -1139,6 +1216,11 @@ class SwarmToolHandler:
             "members": added_dicts,
             "count": len(added_dicts),
             "head_seq": self.store.head_seq(),
+            "scope_collisions": (
+                self.store.check_scope_collisions()
+                if hasattr(self.store, "check_scope_collisions")
+                else []
+            ),
             "runner_pid": svc["runner_pid"],
             "web_url": svc["web_url"],
             "open_board": svc["open_board"],
@@ -1318,20 +1400,37 @@ class SwarmToolHandler:
 
         from agent_swarm.workspaces import WorkspaceManager
 
+        policy = (
+            self.store.get_member_policy(member.name)
+            if hasattr(self.store, "get_member_policy")
+            else {"worker": member.name, "owned_paths": [], "verify_cmd": ""}
+        )
+        force = bool(args.get("force", False))
+        raw_vcmd = args.get("verify_cmd")
+        effective_vcmd = (
+            str(raw_vcmd).strip()
+            if raw_vcmd is not None
+            else (policy.get("verify_cmd") or None)
+        )
+
         wm = WorkspaceManager(self.repo_root)
         merge_result = wm.merge_workspace(
             member.name,
             member.branch_name,
             member.workspace_path,
+            owned_paths=policy.get("owned_paths"),
+            verify_cmd=effective_vcmd,
+            force=force,
         )
-        return {
-            "ok": bool(merge_result.get("ok", False)),
-            "action": "merge",
-            "member": member.name,
-            "branch": member.branch_name,
-            "summary": merge_result.get("summary", ""),
-            "commit": merge_result.get("commit"),
-        }
+        resp = dict(merge_result)
+        resp["ok"] = bool(merge_result.get("ok", False))
+        resp["action"] = "merge"
+        resp["member"] = member.name
+        resp["branch"] = member.branch_name
+        resp["forced"] = force
+        resp.setdefault("summary", "")
+        resp.setdefault("commit", None)
+        return resp
 
     def _action_check_merge(self, args: dict[str, Any]) -> dict[str, Any]:
         name = str(args.get("name") or "").strip()
@@ -1344,17 +1443,117 @@ class SwarmToolHandler:
 
         from agent_swarm.workspaces import WorkspaceManager
 
+        policy = (
+            self.store.get_member_policy(member.name)
+            if hasattr(self.store, "get_member_policy")
+            else {"worker": member.name, "owned_paths": [], "verify_cmd": ""}
+        )
         wm = WorkspaceManager(self.repo_root)
         check_res = wm.check_merge(
             member.name,
             member.branch_name,
             member.workspace_path,
             mode=member.workspace_mode,
+            owned_paths=policy.get("owned_paths"),
         )
         resp = dict(check_res)
         resp.setdefault("ok", True)
         resp["action"] = "check_merge"
+        resp["policy"] = policy
         return resp
+
+    def _action_policy(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("Parameter 'name' is required for swarm action='policy'")
+
+        member = self.store.get_member(name)
+        if member is None:
+            raise ValueError(f"Unknown member: {name}")
+
+        has_owned = "owned_paths" in args and args.get("owned_paths") is not None
+        has_vcmd = "verify_cmd" in args and args.get("verify_cmd") is not None
+
+        if has_owned or has_vcmd:
+            if not self._is_privileged_caller() and member.added_by != self.caller:
+                raise SwarmPermissionError(
+                    f"Caller {self.caller!r} cannot modify policy of {name!r} (added by {member.added_by!r})"
+                )
+            owned_paths = self._normalize_owned_paths(args.get("owned_paths")) if has_owned else None
+            verify_cmd = str(args.get("verify_cmd")).strip() if has_vcmd else None
+            self.store.set_member_policy(
+                name,
+                owned_paths=owned_paths,
+                verify_cmd=verify_cmd,
+            )
+
+        return {
+            "ok": True,
+            "action": "policy",
+            "member": name,
+            "policy": self.store.get_member_policy(name),
+            "scope_collisions": self.store.check_scope_collisions(),
+        }
+
+    def _action_verify(self, args: dict[str, Any]) -> dict[str, Any]:
+        from agent_swarm.protocol import audit_owned_paths
+        from agent_swarm.workspaces import WorkspaceManager
+
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("Parameter 'name' is required for swarm action='verify'")
+
+        member = self.store.get_member(name)
+        if member is None:
+            raise ValueError(f"Unknown member: {name}")
+
+        policy = self.store.get_member_policy(name)
+        owned_paths = list(policy.get("owned_paths") or [])
+        wm = WorkspaceManager(self.repo_root)
+        ws_info = wm.inspect_workspace(
+            member.name,
+            member.workspace_mode,
+            member.workspace_path or str(self.repo_root),
+            member.branch_name,
+            owned_paths=owned_paths,
+        )
+        scope_audit = ws_info.get("scope_audit")
+        if not isinstance(scope_audit, dict):
+            status_paths = [
+                str(item.get("path") or "")
+                for item in (ws_info.get("status_files") or [])
+                if item.get("path")
+            ]
+            scope_audit = audit_owned_paths(status_paths, owned_paths)
+        scope_ok = bool(scope_audit.get("ok", True))
+
+        raw_vcmd = args.get("verify_cmd")
+        cmd = (
+            str(raw_vcmd).strip()
+            if raw_vcmd is not None and str(raw_vcmd).strip()
+            else str(policy.get("verify_cmd") or "").strip()
+        )
+        raw_timeout = args.get("timeout", 180.0)
+        timeout = float(180.0 if raw_timeout is None else raw_timeout)
+
+        verification: Optional[dict[str, Any]] = None
+        gate_ok = True
+        if cmd:
+            verification = wm.run_verification_gate(
+                member.workspace_path or self.repo_root,
+                cmd,
+                timeout=timeout,
+            )
+            gate_ok = bool(verification.get("ok", False))
+
+        return {
+            "ok": bool(scope_ok and gate_ok),
+            "action": "verify",
+            "member": name,
+            "policy": policy,
+            "scope_audit": scope_audit,
+            "verification": verification,
+        }
 
     def _action_diff(self, args: dict[str, Any]) -> dict[str, Any]:
         name = str(args.get("name") or "").strip()
@@ -1367,16 +1566,23 @@ class SwarmToolHandler:
 
         from agent_swarm.workspaces import WorkspaceManager
 
+        policy = (
+            self.store.get_member_policy(member.name)
+            if hasattr(self.store, "get_member_policy")
+            else {"worker": member.name, "owned_paths": [], "verify_cmd": ""}
+        )
         wm = WorkspaceManager(self.repo_root)
         info = wm.inspect_workspace(
             member.name,
             member.workspace_mode,
             member.workspace_path or str(self.repo_root),
             member.branch_name,
+            owned_paths=policy.get("owned_paths"),
         )
         resp = dict(info)
         resp.setdefault("ok", True)
         resp["action"] = "diff"
+        resp["policy"] = policy
         return resp
 
     def _action_logs(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1600,6 +1806,7 @@ class SwarmToolHandler:
             added_workers: list[str] = []
             skipped_workers: list[str] = []
             added_records: list[dict[str, Any]] = []
+            top_verify_cmd = str(cfg.get("verify_cmd") or "").strip()
 
             for w_spec in cfg.get("workers") or []:
                 if not isinstance(w_spec, dict):
@@ -1609,6 +1816,17 @@ class SwarmToolHandler:
                     continue
                 w_tasks = w_spec.get("tasks") if isinstance(w_spec.get("tasks"), list) and w_spec.get("tasks") else None
                 w_n = int(w_spec["n"]) if w_spec.get("n") is not None and int(w_spec["n"]) > 1 else None
+                w_owned = (
+                    [str(p).strip() for p in w_spec["owned_paths"] if str(p).strip()]
+                    if isinstance(w_spec.get("owned_paths"), list)
+                    else None
+                )
+                w_vcmd_raw = w_spec.get("verify_cmd")
+                w_vcmd: Optional[str] = (
+                    str(w_vcmd_raw).strip()
+                    if w_vcmd_raw is not None and str(w_vcmd_raw).strip()
+                    else (top_verify_cmd if top_verify_cmd else None)
+                )
 
                 common_add: dict[str, Any] = {
                     "brief": str(w_spec.get("brief") or ""),
@@ -1622,6 +1840,10 @@ class SwarmToolHandler:
                     common_add["channels"] = list(w_spec["channels"])
                 if w_spec.get("fork"):
                     common_add["fork"] = str(w_spec["fork"])
+                if w_owned is not None:
+                    common_add["owned_paths"] = w_owned
+                if w_vcmd is not None:
+                    common_add["verify_cmd"] = w_vcmd
 
                 if w_tasks is not None:
                     expanded = [
@@ -1637,6 +1859,8 @@ class SwarmToolHandler:
                         for en, eb in expanded:
                             if self.store.get_member(en) is not None:
                                 skipped_workers.append(en)
+                                if (w_owned is not None or w_vcmd is not None) and hasattr(self.store, "set_member_policy"):
+                                    self.store.set_member_policy(en, owned_paths=w_owned, verify_cmd=w_vcmd)
                             else:
                                 res = self._action_add(dict(common_add, name=en, brief=eb))
                                 for rec_d in res.get("added", []):
@@ -1653,6 +1877,8 @@ class SwarmToolHandler:
                         for en in expanded_names:
                             if self.store.get_member(en) is not None:
                                 skipped_workers.append(en)
+                                if (w_owned is not None or w_vcmd is not None) and hasattr(self.store, "set_member_policy"):
+                                    self.store.set_member_policy(en, owned_paths=w_owned, verify_cmd=w_vcmd)
                             else:
                                 res = self._action_add(dict(common_add, name=en))
                                 for rec_d in res.get("added", []):
@@ -1661,6 +1887,8 @@ class SwarmToolHandler:
                 else:
                     if self.store.get_member(w_name) is not None:
                         skipped_workers.append(w_name)
+                        if (w_owned is not None or w_vcmd is not None) and hasattr(self.store, "set_member_policy"):
+                            self.store.set_member_policy(w_name, owned_paths=w_owned, verify_cmd=w_vcmd)
                     else:
                         res = self._action_add(dict(common_add, name=w_name))
                         for rec_d in res.get("added", []):
@@ -1755,6 +1983,12 @@ class SwarmToolHandler:
             fork_meta = self.store.get_fork_info(m.name)
             if isinstance(fork_meta, dict) and fork_meta.get("source"):
                 w_dict["fork"] = str(fork_meta["source"])
+            if hasattr(self.store, "get_member_policy"):
+                pol = self.store.get_member_policy(m.name)
+                if pol.get("owned_paths"):
+                    w_dict["owned_paths"] = list(pol["owned_paths"])
+                if pol.get("verify_cmd"):
+                    w_dict["verify_cmd"] = str(pol["verify_cmd"])
             export_workers.append(w_dict)
 
         export_tasks: list[dict[str, Any]] = []

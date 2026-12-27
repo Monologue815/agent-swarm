@@ -812,6 +812,81 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertEqual(r_cm_conf.returncode, 2, f"check-merge conf-cli should exit 2: {r_cm_conf.stderr}\n{r_cm_conf.stdout}")
         self.assertIn("shared_cli.txt", r_cm_conf.stdout + r_cm_conf.stderr)
 
+    def test_v080_policy_verify_and_gated_merge_cli_and_tools(self) -> None:
+        from agent_swarm.store import SwarmStore
+
+        (self.root / "seed.txt").write_text("seed\n", encoding="utf-8")
+        subprocess.run(["git", "add", "seed.txt"], cwd=str(self.root), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Seed commit"], cwd=str(self.root), check=True, capture_output=True)
+
+        pass_gate = f'"{sys.executable}" -c "print(\'verify ok\')"'
+        fail_gate = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+
+        self._run_cli("init", "--title", "v0.8.0 Guardrail CLI Swarm")
+        r_add = self._run_cli(
+            "add",
+            "guarded-w",
+            "--driver",
+            "mock",
+            "--workspace",
+            "worktree",
+            "--own",
+            "allowed/**",
+            "--verify-cmd",
+            pass_gate,
+            "--brief",
+            "Guarded worktree slice",
+        )
+        self.assertEqual(r_add.returncode, 0, f"add --own --verify-cmd failed: {r_add.stderr}\n{r_add.stdout}")
+        self._run_cli("down")
+
+        store = SwarmStore(self.db_path)
+        member = store.get_member("guarded-w")
+        assert member is not None and member.workspace_path is not None
+        wt = Path(member.workspace_path)
+
+        # Write both an in-scope and an out-of-scope file inside worktree
+        (wt / "allowed").mkdir()
+        (wt / "outside").mkdir()
+        (wt / "allowed" / "feature.py").write_text("OK = 1\n", encoding="utf-8")
+        (wt / "outside" / "intrusion.py").write_text("BAD = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(wt), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Test guardrail violation"], cwd=str(wt), check=True, capture_output=True)
+
+        # 1. verify & merge both fail (exit 1) due to outside/intrusion.py scope violation
+        r_ver_fail = self._run_cli("verify", "guarded-w")
+        self.assertEqual(r_ver_fail.returncode, 1, f"verify should exit 1 on scope violation: {r_ver_fail.stdout}")
+
+        r_mrg_block = self._run_cli("merge", "guarded-w")
+        self.assertEqual(r_mrg_block.returncode, 1, f"merge should exit 1 on scope violation: {r_mrg_block.stdout}")
+        self.assertFalse((self.root / "outside" / "intrusion.py").exists())
+
+        # 2. Expand policy to allow outside/**, set failing verify_cmd -> verify & merge blocked by test gate
+        r_pol = self._run_cli(
+            "policy",
+            "guarded-w",
+            "--own",
+            "allowed/**",
+            "--own",
+            "outside/**",
+            "--verify-cmd",
+            fail_gate,
+        )
+        self.assertEqual(r_pol.returncode, 0, f"policy update failed: {r_pol.stderr}\n{r_pol.stdout}")
+
+        r_ver_gate_fail = self._run_cli("verify", "guarded-w")
+        self.assertEqual(r_ver_gate_fail.returncode, 1)
+
+        r_mrg_gate_block = self._run_cli("merge", "guarded-w")
+        self.assertEqual(r_mrg_gate_block.returncode, 1)
+        self.assertFalse((self.root / "allowed" / "feature.py").exists())
+
+        # 3. merge --force overrides gate and lands branch into main repo
+        r_mrg_force = self._run_cli("merge", "guarded-w", "--force")
+        self.assertEqual(r_mrg_force.returncode, 0, f"merge --force failed: {r_mrg_force.stderr}\n{r_mrg_force.stdout}")
+        self.assertTrue((self.root / "allowed" / "feature.py").exists())
+        self.assertTrue((self.root / "outside" / "intrusion.py").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

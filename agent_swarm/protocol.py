@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 VALID_STATUSES = ("waiting", "working", "stopped", "killed")
 VALID_MODES = ("spawn", "external")
@@ -166,6 +166,145 @@ def split_group_member_name(name: str) -> Optional[str]:
     if base and suffix.isdigit():
         return base
     return None
+
+
+# ------------------------------------------------------------------
+# File-Scope Ownership Glob Engine (v0.8.0)
+# ------------------------------------------------------------------
+
+def _normalize_rel_posix_path(path_str: str, *, is_pattern: bool = False) -> str:
+    p = str(path_str).strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.lstrip("/")
+    if is_pattern and p.endswith("/") and len(p) > 1:
+        p = p + "**"
+    else:
+        p = p.rstrip("/")
+    return p
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    pat = _normalize_rel_posix_path(pattern, is_pattern=True)
+    if not pat or pat == "**":
+        return re.compile(r"^.*$")
+
+    n = len(pat)
+    i = 0
+    out: list[str] = ["^"]
+
+    if pat.startswith("**/"):
+        out.append("(?:.+/)?")
+        i = 3
+
+    while i < n:
+        if pat[i : i + 4] == "/**/":
+            out.append("(?:/|/.+/)")
+            i += 4
+            continue
+        if pat[i : i + 3] == "/**" and i + 3 == n:
+            out.append("/.+")
+            i += 3
+            continue
+        if pat[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+            continue
+        ch = pat[i]
+        if ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            end = pat.find("]", i + 1)
+            if end != -1:
+                inner = pat[i + 1 : end]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                elif inner.startswith("^"):
+                    inner = "\\" + inner
+                inner = inner.replace("\\", "\\\\")
+                out.append(f"[{inner}]")
+                i = end + 1
+            else:
+                out.append(r"\[")
+                i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def match_owned_path(rel_path: str, patterns: Sequence[str]) -> bool:
+    """Evaluate ordered positive and '!' negated ownership globs against rel_path."""
+    if not patterns:
+        return True
+
+    rules: list[tuple[bool, str]] = []
+    for raw in patterns:
+        if raw is None:
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        if s.startswith("!"):
+            norm_pat = _normalize_rel_posix_path(s[1:].strip(), is_pattern=True)
+            if norm_pat:
+                rules.append((True, norm_pat))
+        else:
+            norm_pat = _normalize_rel_posix_path(s, is_pattern=True)
+            if norm_pat:
+                rules.append((False, norm_pat))
+
+    if not rules:
+        return True
+
+    norm_path = _normalize_rel_posix_path(rel_path, is_pattern=False)
+    has_positive = any(not is_neg for is_neg, _ in rules)
+    allowed = not has_positive
+
+    for is_neg, pat in rules:
+        if _glob_to_regex(pat).match(norm_path):
+            allowed = False if is_neg else True
+
+    return allowed
+
+
+def audit_owned_paths(
+    changed_files: Sequence[str],
+    owned_paths: Sequence[str],
+) -> dict[str, Any]:
+    """Audit changed_files against a worker's owned_paths policy globs."""
+    patterns = [str(p).strip() for p in (owned_paths or []) if p is not None and str(p).strip()]
+    files_list = [str(f) for f in (changed_files or []) if f is not None and str(f).strip()]
+    if not patterns:
+        return {
+            "enforced": False,
+            "ok": True,
+            "owned_paths": [],
+            "allowed_files": files_list,
+            "violations": [],
+        }
+
+    allowed_files: list[str] = []
+    violations: list[str] = []
+    for fpath in files_list:
+        if match_owned_path(fpath, patterns):
+            allowed_files.append(fpath)
+        else:
+            violations.append(fpath)
+
+    return {
+        "enforced": True,
+        "ok": len(violations) == 0,
+        "owned_paths": patterns,
+        "allowed_files": allowed_files,
+        "violations": violations,
+    }
 
 
 @dataclass
@@ -691,6 +830,11 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
     if stall_timeout < 0:
         raise ValueError("'stall_timeout' must be >= 0")
 
+    raw_verify_cmd = raw.get("verify_cmd", sec.get("verify_cmd", ""))
+    if raw_verify_cmd is not None and not isinstance(raw_verify_cmd, str):
+        raise ValueError("'verify_cmd' must be a string")
+    top_verify_cmd = str(raw_verify_cmd or "").strip()
+
     raw_plan = raw.get("plan", sec.get("plan"))
     if raw_plan is not None and not isinstance(raw_plan, dict):
         raise ValueError("'plan' must be a table/object")
@@ -783,6 +927,18 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
         if fork_val is not None and fork_val != "coordinator":
             validate_member_name(fork_val)
 
+        owned_raw = w.get("owned_paths", [])
+        if owned_raw is None:
+            owned_raw = []
+        if not isinstance(owned_raw, list) or not all(isinstance(p, str) for p in owned_raw):
+            raise ValueError(f"workers[{idx}].owned_paths must be a list of glob strings")
+        w_owned_paths = [p.strip() for p in owned_raw if p.strip()]
+
+        w_vcmd_raw = w.get("verify_cmd", "")
+        if w_vcmd_raw is not None and not isinstance(w_vcmd_raw, str):
+            raise ValueError(f"workers[{idx}].verify_cmd must be a string")
+        w_verify_cmd = str(w_vcmd_raw or "").strip()
+
         workers.append(
             {
                 "name": w_name,
@@ -794,6 +950,8 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
                 "n": n_raw,
                 "tasks": tasks_list,
                 "fork": fork_val,
+                "owned_paths": w_owned_paths,
+                "verify_cmd": w_verify_cmd,
             }
         )
 
@@ -894,6 +1052,7 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
         "title": title,
         "quota_fallback": quota_fallback,
         "stall_timeout": stall_timeout,
+        "verify_cmd": top_verify_cmd,
         "plan": plan,
         "channels": channels,
         "workers": workers,
@@ -1039,8 +1198,10 @@ def dump_swarm_config_toml(config: dict[str, Any]) -> str:
         f"title = {_format_toml_basic_string(norm['title'])}",
         f"quota_fallback = {_format_toml_basic_string(norm['quota_fallback'])}",
         f"stall_timeout = {_format_toml_value(norm['stall_timeout'])}",
-        "",
     ]
+    if norm.get("verify_cmd"):
+        lines.append(f"verify_cmd = {_format_toml_basic_string(norm['verify_cmd'])}")
+    lines.append("")
 
     if norm["plan"] is not None:
         _emit_toml_table(lines, ["plan"], norm["plan"])
@@ -1066,6 +1227,10 @@ def dump_swarm_config_toml(config: dict[str, Any]) -> str:
             lines.append(f"tasks = {_format_toml_value(w['tasks'])}")
         if w.get("fork"):
             lines.append(f"fork = {_format_toml_basic_string(w['fork'])}")
+        if w.get("owned_paths"):
+            lines.append(f"owned_paths = {_format_toml_value(w['owned_paths'])}")
+        if w.get("verify_cmd"):
+            lines.append(f"verify_cmd = {_format_toml_basic_string(w['verify_cmd'])}")
         lines.append(f"brief = {_format_toml_multiline_or_basic(w.get('brief', ''))}")
         lines.append("")
 

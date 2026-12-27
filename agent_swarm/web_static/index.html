@@ -576,6 +576,10 @@
           <button type="button" class="btn btn-xs btn-subtle" id="requestRevisionBtn" title="Prefill @worker revision request in board composer">
             Request Revision
           </button>
+          <label class="force-merge-label" title="Bypass scope & verify_cmd guardrails when merging (merge --force)">
+            <input type="checkbox" id="forceMergeToggle" />
+            <span>Force</span>
+          </label>
           <button type="button" class="btn btn-xs btn-merge" id="mergeWorktreeBtn" title="Merge isolated worktree/branch into main repo">
             Merge Worktree
           </button>
@@ -583,6 +587,40 @@
       </div>
 
       <div class="merge-readiness-slot hidden" id="mergeReadinessBanner"></div>
+
+      <!-- v0.8 File-Scope Ownership Guardrails & Pre-Merge Verification Gate Deck -->
+      <div class="guardrails-deck" id="guardrailsDeck">
+        <div class="scope-audit-banner" id="scopeAuditBanner"></div>
+        <form class="guardrails-policy-form" id="guardrailsPolicyForm">
+          <div class="policy-inputs-grid">
+            <input
+              type="text"
+              id="policyOwnedPathsInput"
+              class="control-input control-input-sm"
+              placeholder="Owned globs (e.g. src/api/**, !tests/**)"
+              title="Comma-separated positive and !negated file-scope globs"
+              autocomplete="off"
+            />
+            <input
+              type="text"
+              id="policyVerifyCmdInput"
+              class="control-input control-input-sm"
+              placeholder="Pre-merge verify_cmd (e.g. python3 -m unittest)"
+              title="Shell command executed in worker workspace before merge is allowed"
+              autocomplete="off"
+            />
+          </div>
+          <div class="policy-actions-row">
+            <button type="submit" class="btn btn-xs btn-subtle" id="savePolicyBtn">
+              Save Policy
+            </button>
+            <button type="button" class="btn btn-xs btn-subtle" id="runVerifyGateBtn">
+              Run Verify Gate
+            </button>
+          </div>
+        </form>
+        <div class="verify-gate-output hidden" id="verifyGateOutputBox"></div>
+      </div>
 
       <div class="inspector-scroll" id="diffInspectorBody"></div>
     </div>

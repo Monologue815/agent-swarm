@@ -4,8 +4,19 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+
+def _audit_owned_paths_safe(
+    changed_files: Sequence[str],
+    owned_paths: Optional[Sequence[str]],
+) -> Dict[str, Any]:
+    cleaned_patterns = [str(p).strip() for p in (owned_paths or []) if str(p).strip()]
+    from agent_swarm.protocol import audit_owned_paths
+
+    return audit_owned_paths(list(changed_files), cleaned_patterns)
 
 
 class WorkspaceError(RuntimeError):
@@ -241,6 +252,7 @@ class WorkspaceManager:
         workspace_path: Optional[str] = None,
         branch_name: Optional[str] = None,
         max_patch_chars: int = 40000,
+        owned_paths: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         norm_mode = (mode or "inherit").strip().lower()
         if workspace_path:
@@ -266,6 +278,7 @@ class WorkspaceManager:
                 "diff_stat": "",
                 "patch": "",
                 "truncated": False,
+                "scope_audit": _audit_owned_paths_safe([], owned_paths),
                 "error": f"Workspace path {ws_path} does not exist.",
             }
 
@@ -351,6 +364,31 @@ class WorkspaceManager:
             patch = patch[:max_patch_chars]
             truncated = True
 
+        changed_set: Set[str] = {
+            entry["path"] for entry in status_files if entry.get("path")
+        }
+        if not is_inherit and base_head is not None:
+            names_res = self._run_git(["diff", "--name-only", base_head], cwd=ws_path, check=False)
+            if names_res.returncode == 0 and names_res.stdout:
+                for ln in names_res.stdout.splitlines():
+                    if ln.strip():
+                        changed_set.add(ln.strip())
+        else:
+            ws_head = self._head_commit(ws_path)
+            if ws_head is not None:
+                names_res = self._run_git(
+                    ["diff", "--name-only", "HEAD", "--", ".", ":(exclude).swarm"],
+                    cwd=ws_path,
+                    check=False,
+                )
+                if names_res.returncode == 0 and names_res.stdout:
+                    for ln in names_res.stdout.splitlines():
+                        if ln.strip():
+                            changed_set.add(ln.strip())
+
+        changed_paths = sorted(changed_set)
+        scope_audit = _audit_owned_paths_safe(changed_paths, owned_paths)
+
         result: Dict[str, Any] = {
             "ok": True,
             "worker": worker_name,
@@ -359,11 +397,13 @@ class WorkspaceManager:
             "branch_name": branch_name,
             "dirty": dirty,
             "status_files": status_files,
+            "changed_files": changed_paths,
             "commits_ahead": commits_ahead,
             "commit_log": commit_log,
             "diff_stat": diff_stat,
             "patch": patch,
             "truncated": truncated,
+            "scope_audit": scope_audit,
         }
         if norm_mode in ("worktree", "branch"):
             result["merge_check"] = self.check_merge(
@@ -371,6 +411,7 @@ class WorkspaceManager:
                 branch_name,
                 str(ws_path),
                 mode=norm_mode,
+                owned_paths=owned_paths,
             )
         return result
 
@@ -381,6 +422,7 @@ class WorkspaceManager:
         workspace_path: Optional[str] = None,
         *,
         mode: str = "worktree",
+        owned_paths: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Simulates a 3-way merge in a temporary detached worktree outside repo_root without touching HEAD or working files."""
         norm_mode = (mode or "worktree").strip().lower()
@@ -402,6 +444,7 @@ class WorkspaceManager:
         dirty_repo = len(repo_status_files) > 0
 
         if norm_mode == "inherit" or (not branch_name and ws_path == self.repo_root):
+            inh_changed = [entry["path"] for entry in repo_status_files]
             return {
                 "ok": True,
                 "worker": worker_name,
@@ -415,7 +458,8 @@ class WorkspaceManager:
                 "commits_ahead": 0,
                 "commits_behind": 0,
                 "conflicting_files": [],
-                "changed_files": [entry["path"] for entry in repo_status_files],
+                "changed_files": inh_changed,
+                "scope_audit": _audit_owned_paths_safe(inh_changed, owned_paths),
                 "summary": "Shared workspace (inherit); no branch merge required.",
             }
 
@@ -436,6 +480,7 @@ class WorkspaceManager:
                 "commits_behind": 0,
                 "conflicting_files": [],
                 "changed_files": [],
+                "scope_audit": _audit_owned_paths_safe([], owned_paths),
                 "summary": f"Repository {self.repo_root} has no commits yet.",
             }
 
@@ -485,6 +530,7 @@ class WorkspaceManager:
                     "commits_behind": 0,
                     "conflicting_files": [],
                     "changed_files": [],
+                    "scope_audit": _audit_owned_paths_safe([], owned_paths),
                     "summary": f"Branch {eff_branch!r} does not exist in {self.repo_root}.",
                 }
             target_sha = ver_res.stdout.strip()
@@ -625,17 +671,152 @@ class WorkspaceManager:
                 "commits_behind": commits_behind,
                 "conflicting_files": conflicting_files,
                 "changed_files": changed_files,
+                "scope_audit": _audit_owned_paths_safe(changed_files, owned_paths),
                 "summary": summary,
             }
         finally:
             if temp_ref:
                 self._run_git(["update-ref", "-d", temp_ref], cwd=self.repo_root, check=False)
 
+    def run_verification_gate(
+        self,
+        workspace_path: Union[str, Path],
+        verify_cmd: str,
+        *,
+        timeout: float = 180.0,
+    ) -> Dict[str, Any]:
+        """Executes a pre-merge verification shell command inside workspace_path with GUI-safe PATH."""
+        from agent_swarm.adapters import PACKAGE_ROOT, build_gui_safe_path
+
+        target_cwd = Path(workspace_path).expanduser().resolve() if workspace_path else self.repo_root
+        env = dict(os.environ)
+        pkg_bin = PACKAGE_ROOT / "bin"
+        extra_dirs = [str(pkg_bin)] if pkg_bin.exists() else []
+        env["PATH"] = build_gui_safe_path(existing_path=env.get("PATH", ""), extra_dirs=extra_dirs)
+        pkg_str = str(PACKAGE_ROOT)
+        existing_py = env.get("PYTHONPATH", "")
+        if not existing_py:
+            env["PYTHONPATH"] = pkg_str
+        elif pkg_str not in existing_py.split(os.pathsep):
+            env["PYTHONPATH"] = f"{pkg_str}{os.pathsep}{existing_py}"
+
+        eff_timeout = max(0.1, float(timeout))
+        t0 = time.monotonic()
+        timed_out = False
+        stdout = ""
+        stderr = ""
+        rc = 1
+
+        proc = subprocess.Popen(
+            verify_cmd,
+            shell=True,
+            cwd=str(target_cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=(os.name != "nt"),
+        )
+        try:
+            out_s, err_s = proc.communicate(timeout=eff_timeout)
+            stdout = out_s or ""
+            stderr = err_s or ""
+            rc = proc.returncode if proc.returncode is not None else 0
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, 9)
+                else:
+                    proc.kill()
+            except OSError:
+                proc.kill()
+            out_s, err_s = proc.communicate()
+            stdout = out_s or ""
+            stderr = err_s or ""
+            rc = 124
+
+        duration_ms = max(0, int((time.monotonic() - t0) * 1000))
+        combined = "\n".join(part for part in [stdout.rstrip(), stderr.rstrip()] if part)
+        return {
+            "ok": rc == 0 and not timed_out,
+            "command": verify_cmd,
+            "returncode": rc,
+            "timed_out": timed_out,
+            "duration_ms": duration_ms,
+            "stdout": stdout,
+            "stderr": stderr,
+            "output": combined[-8000:],
+        }
+
+    def _collect_worker_changed_paths(
+        self,
+        ws_path: Optional[Path],
+        branch_name: Optional[str],
+    ) -> List[str]:
+        changed: Set[str] = set()
+        base_head = self._head_commit(self.repo_root)
+
+        if ws_path is not None and ws_path.exists():
+            is_inh = ws_path == self.repo_root
+            st_res = self._run_git(["status", "--porcelain"], cwd=ws_path, check=False)
+            if st_res.returncode == 0:
+                for item in self._parse_porcelain_status(st_res.stdout, ignore_swarm_dir=is_inh):
+                    if item.get("path"):
+                        changed.add(item["path"])
+            if not is_inh and base_head is not None:
+                if (ws_path / ".git").is_dir():
+                    has_base = self._run_git(
+                        ["cat-file", "-e", f"{base_head}^{{commit}}"],
+                        cwd=ws_path,
+                        check=False,
+                    )
+                    if has_base.returncode != 0:
+                        self._run_git(
+                            ["fetch", "--quiet", str(self.repo_root), "HEAD"],
+                            cwd=ws_path,
+                            check=False,
+                        )
+                diff_res = self._run_git(["diff", "--name-only", base_head], cwd=ws_path, check=False)
+                if diff_res.returncode == 0 and diff_res.stdout:
+                    for ln in diff_res.stdout.splitlines():
+                        if ln.strip():
+                            changed.add(ln.strip())
+            elif is_inh and base_head is not None:
+                diff_res = self._run_git(
+                    ["diff", "--name-only", "HEAD", "--", ".", ":(exclude).swarm"],
+                    cwd=ws_path,
+                    check=False,
+                )
+                if diff_res.returncode == 0 and diff_res.stdout:
+                    for ln in diff_res.stdout.splitlines():
+                        if ln.strip():
+                            changed.add(ln.strip())
+
+        if branch_name and base_head is not None:
+            b_res = self._run_git(
+                ["diff", "--name-only", f"HEAD...refs/heads/{branch_name}"],
+                cwd=self.repo_root,
+                check=False,
+            )
+            if b_res.returncode == 0 and b_res.stdout:
+                for ln in b_res.stdout.splitlines():
+                    if ln.strip():
+                        changed.add(ln.strip())
+
+        return sorted(changed)
+
     def merge_workspace(
         self,
         worker_name: str,
         branch_name: Optional[str] = None,
         workspace_path: Optional[str] = None,
+        *,
+        owned_paths: Optional[Sequence[str]] = None,
+        verify_cmd: Optional[str] = None,
+        force: bool = False,
+        verify_timeout: float = 180.0,
     ) -> Dict[str, Any]:
         ws_path: Optional[Path] = None
         if workspace_path:
@@ -648,14 +829,61 @@ class WorkspaceManager:
             elif candidate_clone.exists():
                 ws_path = candidate_clone
 
-        if branch_name is None:
-            if ws_path is not None and ws_path == self.repo_root:
+        is_inherit = branch_name is None and ws_path is not None and ws_path == self.repo_root
+        eff_branch = None if is_inherit else (branch_name or f"swarm/{worker_name}")
+
+        # Collect changed paths BEFORE any auto-commit or merge so gates block cleanly
+        changed_paths = self._collect_worker_changed_paths(ws_path, eff_branch)
+        scope_audit = _audit_owned_paths_safe(changed_paths, owned_paths)
+
+        # Gate 1: Enforced File-Scope Ownership Check
+        if scope_audit.get("enforced") and not scope_audit.get("ok") and not force:
+            violations = scope_audit.get("violations") or []
+            return {
+                "ok": False,
+                "commit": None,
+                "blocked_by": "scope_violation",
+                "scope_audit": scope_audit,
+                "verification": None,
+                "summary": (
+                    f"Merge blocked by scope guardrail: out-of-scope edits in "
+                    f"{', '.join(str(v) for v in violations)}"
+                ),
+            }
+
+        # Gate 2: Automated Pre-Merge Verification Command Gate
+        verification: Optional[Dict[str, Any]] = None
+        clean_verify = str(verify_cmd).strip() if verify_cmd else ""
+        if clean_verify and not force:
+            gate_cwd = ws_path if (ws_path is not None and ws_path.exists()) else self.repo_root
+            verification = self.run_verification_gate(
+                gate_cwd,
+                clean_verify,
+                timeout=verify_timeout,
+            )
+            if not verification.get("ok"):
                 return {
-                    "ok": True,
-                    "summary": f"Worker {worker_name} uses inherit workspace; nothing to merge.",
-                    "commit": self._head_commit(self.repo_root),
+                    "ok": False,
+                    "commit": None,
+                    "blocked_by": "verify_failed",
+                    "scope_audit": scope_audit,
+                    "verification": verification,
+                    "summary": (
+                        f"Merge blocked by verification gate "
+                        f"({clean_verify!r} exited {verification.get('returncode')})"
+                    ),
                 }
-            branch_name = f"swarm/{worker_name}"
+
+        if is_inherit:
+            return {
+                "ok": True,
+                "summary": f"Worker {worker_name} uses inherit workspace; nothing to merge.",
+                "commit": self._head_commit(self.repo_root),
+                "scope_audit": scope_audit,
+                "verification": verification,
+            }
+        assert eff_branch is not None
+        branch_name = eff_branch
 
         notes: List[str] = []
 
@@ -694,6 +922,8 @@ class WorkspaceManager:
                         "ok": False,
                         "summary": f"Failed to fetch branch {branch_name} from clone {ws_path}: {err}",
                         "commit": None,
+                        "scope_audit": scope_audit,
+                        "verification": verification,
                     }
 
         verify_res = self._run_git(
@@ -706,6 +936,8 @@ class WorkspaceManager:
                 "ok": False,
                 "summary": f"Branch {branch_name!r} does not exist in {self.repo_root}.",
                 "commit": None,
+                "scope_audit": scope_audit,
+                "verification": verification,
             }
 
         prefix = self._git_commit_prefix_args(self.repo_root)
@@ -728,6 +960,9 @@ class WorkspaceManager:
                 "ok": False,
                 "summary": f"Merge of {branch_name} failed: {err_msg}",
                 "commit": None,
+                "blocked_by": "merge_conflict",
+                "scope_audit": scope_audit,
+                "verification": verification,
             }
 
         commit_sha = self._head_commit(self.repo_root)
@@ -739,6 +974,8 @@ class WorkspaceManager:
             "ok": True,
             "summary": headline,
             "commit": commit_sha,
+            "scope_audit": scope_audit,
+            "verification": verification,
         }
 
     def cleanup(

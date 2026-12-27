@@ -13,8 +13,10 @@ from agent_swarm.protocol import (
     MemberRecord,
     MessageRecord,
     TaskRecord,
+    audit_owned_paths,
     dump_swarm_config_toml,
     load_swarm_config,
+    match_owned_path,
     parse_mentions,
     parse_screenshots,
     parse_simple_toml,
@@ -763,6 +765,82 @@ Keep 100% Python 3.9 compatibility."""
 
         ch_digest = self.store.get_board_digest(channel="tui-ch", message_limit=10)
         self.assertTrue(all(m["channel"] == "tui-ch" for m in ch_digest["messages"]))
+
+    def test_v080_owned_path_globs_member_policies_collisions_and_toml(self) -> None:
+        # 1. match_owned_path & audit_owned_paths
+        self.assertTrue(match_owned_path("any/file.py", []))
+        patterns = ["src/**", "!src/generated/**", "README.md"]
+        self.assertTrue(match_owned_path("src/app.py", patterns))
+        self.assertTrue(match_owned_path("./src/deep/nested/mod.py", patterns))
+        self.assertTrue(match_owned_path("README.md", patterns))
+        self.assertFalse(match_owned_path("src/generated/proto.py", patterns))
+        self.assertFalse(match_owned_path("tests/test_app.py", patterns))
+        self.assertFalse(match_owned_path("docs/README.md", patterns))
+
+        # Negation-only patterns start allowed=True
+        neg_only = ["!secrets/**", "!*.lock"]
+        self.assertTrue(match_owned_path("src/main.py", neg_only))
+        self.assertFalse(match_owned_path("secrets/token.txt", neg_only))
+        self.assertFalse(match_owned_path("uv.lock", neg_only))
+
+        # **/basename patterns match root and nested paths
+        self.assertTrue(match_owned_path("config.json", ["**/config.json"]))
+        self.assertTrue(match_owned_path("pkg/sub/config.json", ["**/config.json"]))
+
+        unenforced = audit_owned_paths(["a.py", "b.py"], [])
+        self.assertFalse(unenforced["enforced"])
+        self.assertTrue(unenforced["ok"])
+
+        audited = audit_owned_paths(["src/a.py", "src/generated/x.py", "tests/t.py"], patterns)
+        self.assertTrue(audited["enforced"])
+        self.assertFalse(audited["ok"])
+        self.assertEqual(audited["allowed_files"], ["src/a.py"])
+        self.assertEqual(audited["violations"], ["src/generated/x.py", "tests/t.py"])
+
+        # 2. Member policies & scope collision detection (error on inherit vs warn on worktree)
+        self.assertEqual(self.store.get_member_policy("unset-w")["owned_paths"], [])
+        self.store.add_member("inh-a", post_brief=False, workspace_mode="inherit")
+        self.store.add_member("inh-b", post_brief=False, workspace_mode="inherit")
+        self.store.add_member("wt-a", post_brief=False, workspace_mode="worktree")
+        self.store.add_member("wt-b", post_brief=False, workspace_mode="worktree")
+
+        self.store.set_member_policy("inh-a", owned_paths=["src/**"], verify_cmd="python3 -m unittest")
+        self.store.set_member_policy("inh-b", owned_paths=["src/api/**"])
+        self.store.set_member_policy("wt-a", owned_paths=["docs/**"])
+        self.store.set_member_policy("wt-b", owned_paths=["docs/**"])
+
+        pol_a = self.store.get_member_policy("inh-a")
+        self.assertEqual(pol_a["owned_paths"], ["src/**"])
+        self.assertEqual(pol_a["verify_cmd"], "python3 -m unittest")
+        self.assertIn("inh-a", self.store.list_member_policies())
+
+        collisions = self.store.check_scope_collisions()
+        inh_col = [c for c in collisions if set(c["workers"]) == {"inh-a", "inh-b"}]
+        wt_col = [c for c in collisions if set(c["workers"]) == {"wt-a", "wt-b"}]
+        self.assertEqual(len(inh_col), 1)
+        self.assertEqual(inh_col[0]["severity"], "error")
+        self.assertEqual(len(wt_col), 1)
+        self.assertEqual(wt_col[0]["severity"], "warn")
+
+        # 3. swarm.toml owned_paths & verify_cmd round-trip
+        toml_guard = (
+            'title = "Guarded Swarm"\n'
+            'verify_cmd = "python3 -m unittest"\n\n'
+            "[[workers]]\n"
+            'name = "api-author"\n'
+            'driver = "mock"\n'
+            'workspace = "worktree"\n'
+            'owned_paths = ["src/api/**", "!src/api/vendor/**"]\n'
+            'verify_cmd = "python3 -m unittest tests/test_store.py"\n'
+            'brief = "Implement API"\n'
+        )
+        cfg = parse_swarm_config_text(toml_guard)
+        self.assertEqual(cfg["workers"][0]["owned_paths"], ["src/api/**", "!src/api/vendor/**"])
+        self.assertIn("test_store.py", cfg["workers"][0]["verify_cmd"])
+        dumped = dump_swarm_config_toml(cfg)
+        cfg2 = parse_swarm_config_text(dumped)
+        self.assertEqual(cfg2["workers"][0]["owned_paths"], ["src/api/**", "!src/api/vendor/**"])
+        self.assertEqual(cfg2["workers"][0]["verify_cmd"], cfg["workers"][0]["verify_cmd"])
 
 
 if __name__ == "__main__":

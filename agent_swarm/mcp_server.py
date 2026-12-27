@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "0.7.0"
+SERVER_VERSION = "0.8.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
@@ -377,6 +377,13 @@ class MCPServer:
         store = self.handler.store
         web_url = store.get_meta("web_url") or None
         open_board = web_url or f"agent-swarm watch --db {store.db_path}"
+        members_out = []
+        for m in store.list_members(include_killed=True):
+            md = m.to_dict()
+            if hasattr(store, "get_member_policy"):
+                md["policy"] = store.get_member_policy(m.name)
+            members_out.append(md)
+        collisions = store.check_scope_collisions() if hasattr(store, "check_scope_collisions") else []
         return {
             "ok": True,
             "title": store.get_title(),
@@ -384,7 +391,8 @@ class MCPServer:
             "repo_root": str(self.handler.repo_root),
             "head_seq": store.head_seq(),
             "quota_fallback": store.get_meta("quota_fallback") or "",
-            "members": [m.to_dict() for m in store.list_members(include_killed=True)],
+            "members": members_out,
+            "scope_collisions": collisions,
             "channels": [c.to_dict() for c in store.list_channels(include_archived=False)],
             "plan": store.get_plan(),
             "stall": store.detect_stall(),

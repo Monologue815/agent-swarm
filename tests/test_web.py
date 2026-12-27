@@ -534,6 +534,76 @@ class TestSwarmWebServer(unittest.TestCase):
             wm.cleanup("web-cm-ok", "worktree", wt_ok_str, br_ok)
             wm.cleanup("web-cm-conflict", "worktree", wt_bad_str, br_bad)
 
+    def test_v080_web_policy_verify_and_gated_merge_endpoints(self) -> None:
+        wm = WorkspaceManager(self.repo_dir)
+        wt_str, br = wm.prepare("web-guard", mode="worktree")
+        self.store.add_member(
+            "web-guard",
+            brief="Guarded web worktree",
+            driver="mock",
+            workspace_mode="worktree",
+            workspace_path=wt_str,
+            branch_name=br,
+        )
+        wt = Path(wt_str)
+        (wt / "src").mkdir()
+        (wt / "rogue").mkdir()
+        (wt / "src" / "clean.py").write_text("CLEAN = True\n", encoding="utf-8")
+        (wt / "rogue" / "oops.py").write_text("OOPS = True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=wt_str, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Web guardrail test"], cwd=wt_str, check=True, capture_output=True)
+
+        try:
+            pass_cmd = f'"{sys.executable}" -c "print(\'web gate pass\')"'
+            # 1. POST /api/members/policy & GET /api/members/policy
+            p_code, p_resp = self._post_json(
+                "/api/members/policy",
+                {"name": "web-guard", "owned_paths": ["src/**"], "verify_cmd": pass_cmd},
+            )
+            self.assertEqual(p_code, 200, f"Set policy failed: {p_resp}")
+            self.assertEqual(p_resp["policy"]["owned_paths"], ["src/**"])
+
+            gp_code, _, raw_gp = self._get("/api/members/policy?name=web-guard")
+            self.assertEqual(gp_code, 200)
+            gp_data = json.loads(raw_gp.decode("utf-8"))
+            self.assertEqual(gp_data["policy"]["owned_paths"], ["src/**"])
+
+            # GET /api/state includes policies & scope_collisions, GET /api/members/diff includes scope_audit
+            _, _, raw_state = self._get("/api/state")
+            state = json.loads(raw_state.decode("utf-8"))
+            self.assertIn("policies", state)
+            self.assertIn("scope_collisions", state)
+
+            _, _, raw_diff = self._get("/api/members/diff?name=web-guard")
+            diff_data = json.loads(raw_diff.decode("utf-8"))
+            self.assertIn("scope_audit", diff_data)
+            self.assertIn("rogue/oops.py", diff_data["scope_audit"]["violations"])
+
+            # 2. POST /api/members/verify reports scope violation while running verify_cmd
+            v_code, v_resp = self._post_json("/api/members/verify", {"name": "web-guard"})
+            self.assertIn(v_code, (200, 409))
+            self.assertFalse(v_resp["ok"])
+            self.assertIn("rogue/oops.py", v_resp["scope_audit"]["violations"])
+
+            # 3. POST /api/members/merge returns 409 when blocked by guardrail, 200 when force=True
+            m_block_code, m_block_resp = self._post_json(
+                "/api/members/merge",
+                {"name": "web-guard", "force": False, "sender": "human"},
+            )
+            self.assertEqual(m_block_code, 409, f"Expected 409 on scope guardrail block: {m_block_resp}")
+            self.assertEqual(m_block_resp.get("blocked_by"), "scope_violation")
+            self.assertFalse((self.repo_dir / "rogue" / "oops.py").exists())
+
+            m_force_code, m_force_resp = self._post_json(
+                "/api/members/merge",
+                {"name": "web-guard", "force": True, "sender": "human"},
+            )
+            self.assertEqual(m_force_code, 200, f"Expected 200 on force=True merge: {m_force_resp}")
+            self.assertTrue(m_force_resp["ok"])
+            self.assertTrue((self.repo_dir / "src" / "clean.py").exists())
+        finally:
+            wm.cleanup("web-guard", "worktree", wt_str, br)
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         try:

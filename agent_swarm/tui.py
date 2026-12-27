@@ -203,6 +203,10 @@ def render_tui_snapshot(
             aw_seen = int(active_worker.get("last_seen_seq") or 0)
             left_lines.append(f" INSPECT @{aw_name} (#{aw_seen})")
             left_lines.append(f" br: {aw_branch}")
+            if hasattr(store, "get_member_policy"):
+                aw_pol = store.get_member_policy(aw_name)
+                if aw_pol.get("owned_paths"):
+                    left_lines.append(" own: " + ",".join(aw_pol["owned_paths"]))
             rem = max(1, body_h - len(left_lines))
             for log_ln in _read_tail_log_lines(store.db_path, aw_name, max_lines=rem):
                 if len(left_lines) >= body_h:

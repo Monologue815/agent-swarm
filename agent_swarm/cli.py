@@ -643,6 +643,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Subscribe worker to channel (repeatable).",
     )
+    p_add.add_argument(
+        "--own",
+        dest="owned_paths",
+        action="append",
+        default=None,
+        help="Enforced file-scope ownership glob pattern (repeatable or comma-separated, e.g. --own 'src/**' --own '!tests/**').",
+    )
+    p_add.add_argument(
+        "--verify-cmd",
+        default=None,
+        help="Shell verification command required to pass before merging this worker's branch.",
+    )
 
     # join
     p_join = sub.add_parser(
@@ -865,6 +877,65 @@ def build_parser() -> argparse.ArgumentParser:
         help="Merge a worker's isolated git worktree/branch into the main repository.",
     )
     p_merge.add_argument("name", help="Worker name.")
+    p_merge.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass scope ownership and pre-merge verification command gates.",
+    )
+    p_merge.add_argument(
+        "--verify-cmd",
+        default=None,
+        help="Override pre-merge verification command for this merge.",
+    )
+
+    # policy
+    p_policy = sub.add_parser(
+        "policy",
+        parents=[common],
+        help="Inspect or update file-scope ownership globs and pre-merge verification command for a worker.",
+    )
+    p_policy.add_argument("name", help="Worker name.")
+    p_policy.add_argument(
+        "--own",
+        dest="owned_paths",
+        action="append",
+        default=None,
+        help="Owned path glob pattern (repeatable or comma-separated, e.g. --own 'src/**' --own '!tests/**').",
+    )
+    p_policy.add_argument(
+        "--clear-own",
+        action="store_true",
+        help="Clear all owned_paths restrictions for this worker.",
+    )
+    p_policy.add_argument(
+        "--verify-cmd",
+        default=None,
+        help="Set pre-merge shell verification command (e.g. 'python3 -m unittest').",
+    )
+    p_policy.add_argument(
+        "--clear-verify",
+        action="store_true",
+        help="Clear the pre-merge verification command for this worker.",
+    )
+
+    # verify
+    p_verify = sub.add_parser(
+        "verify",
+        parents=[common],
+        help="Run file-scope ownership audit and pre-merge verification gate without merging.",
+    )
+    p_verify.add_argument("name", help="Worker name.")
+    p_verify.add_argument(
+        "--verify-cmd",
+        default=None,
+        help="Optional verification command override.",
+    )
+    p_verify.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Verification command timeout in seconds (default: 180).",
+    )
 
     # diff
     p_diff = sub.add_parser(
@@ -1558,6 +1629,10 @@ def _cmd_add(args: argparse.Namespace) -> int:
         tool_args["tasks"] = args.tasks
     if args.channels:
         tool_args["channels"] = args.channels
+    if getattr(args, "owned_paths", None):
+        tool_args["owned_paths"] = _flatten_csv_items(args.owned_paths)
+    if getattr(args, "verify_cmd", None) is not None:
+        tool_args["verify_cmd"] = args.verify_cmd
 
     res = handler.handle_tool("swarm", tool_args)
     if args.json_output:
@@ -1902,12 +1977,105 @@ def _cmd_kill(args: argparse.Namespace) -> int:
 
 def _cmd_merge(args: argparse.Namespace) -> int:
     _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
-    res = handler.handle_tool("swarm", {"action": "merge", "name": args.name})
+    tool_args: dict[str, Any] = {
+        "action": "merge",
+        "name": args.name,
+        "force": bool(getattr(args, "force", False)),
+    }
+    if getattr(args, "verify_cmd", None) is not None:
+        tool_args["verify_cmd"] = args.verify_cmd
+
+    res = handler.handle_tool("swarm", tool_args)
     if args.json_output:
         _print_json(res)
     else:
-        status = "Merged" if res.get("ok") else "Merge failed"
+        status = "Merged" if res.get("ok") else "Merge blocked/failed"
         print(f"{status} ({res['member']}): {res.get('summary', '')}")
+        if not res.get("ok"):
+            scope_audit = res.get("scope_audit") or {}
+            violations = scope_audit.get("violations") or []
+            if violations:
+                print("Out-of-scope files: " + ", ".join(str(v) for v in violations))
+            ver = res.get("verification") or {}
+            if ver and not ver.get("ok", True) and ver.get("output"):
+                print("Verification output:\n" + str(ver["output"]).rstrip())
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_policy(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {
+        "action": "policy",
+        "name": args.name,
+    }
+    if args.clear_own:
+        tool_args["owned_paths"] = []
+    elif args.owned_paths:
+        tool_args["owned_paths"] = _flatten_csv_items(args.owned_paths)
+
+    if args.clear_verify:
+        tool_args["verify_cmd"] = ""
+    elif args.verify_cmd is not None:
+        tool_args["verify_cmd"] = args.verify_cmd
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    pol = res.get("policy") or {}
+    owned = pol.get("owned_paths") or []
+    vcmd = pol.get("verify_cmd") or ""
+    print(f"Policy for @{res.get('member', args.name)}:")
+    print(f"  Owned Paths: {', '.join(owned) if owned else '(unrestricted)'}")
+    print(f"  Verify Cmd:  {vcmd if vcmd else '(none)'}")
+    collisions = res.get("scope_collisions") or []
+    if collisions:
+        print(f"\nScope Collisions ({len(collisions)}):")
+        for col in collisions:
+            sev = str(col.get("severity") or "warn").upper()
+            pair = ", ".join(f"@{w}" for w in (col.get("workers") or []))
+            print(f"  - [{sev}] {pair}: {col.get('overlap', '')}")
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {
+        "action": "verify",
+        "name": args.name,
+        "timeout": args.timeout,
+    }
+    if args.verify_cmd is not None:
+        tool_args["verify_cmd"] = args.verify_cmd
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+
+    verdict = "PASSED" if res.get("ok") else "FAILED"
+    print(f"[{verdict}] Verification for @{res.get('member', args.name)}")
+    sa = res.get("scope_audit") or {}
+    if sa.get("enforced"):
+        if sa.get("ok"):
+            print(f"  Scope Audit:  CLEAN ({len(sa.get('allowed_files') or [])} allowed file(s))")
+        else:
+            print("  Scope Audit:  VIOLATION -> " + ", ".join(sa.get("violations") or []))
+    else:
+        print("  Scope Audit:  (not enforced)")
+
+    ver = res.get("verification")
+    if isinstance(ver, dict):
+        gate_state = "OK" if ver.get("ok") else f"EXIT {ver.get('returncode')}"
+        print(
+            f"  Verify Gate:  {gate_state} ({ver.get('duration_ms', 0)} ms) — {ver.get('command', '')}"
+        )
+        out_txt = str(ver.get("output") or "").strip()
+        if out_txt and not ver.get("ok"):
+            print("\nGate Output:\n" + out_txt)
+    else:
+        print("  Verify Gate:  (no verify_cmd configured)")
     return 0 if res.get("ok") else 1
 
 
@@ -2734,6 +2902,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         "kill": _cmd_kill,
         "merge": _cmd_merge,
         "check-merge": _cmd_check_merge,
+        "policy": _cmd_policy,
+        "verify": _cmd_verify,
         "diff": _cmd_diff,
         "logs": _cmd_logs,
         "preset": _cmd_preset,

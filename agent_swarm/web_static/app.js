@@ -36,6 +36,8 @@
     timelineCount: 0,
     totalTurns: 0,
     telemetry: null,
+    policies: {},
+    scopeCollisions: [],
     ftsTimer: null,
     taskCounts: {},
     taskGraph: { tasks: [], edges: [], layers: [], counts: {} },
@@ -191,8 +193,17 @@
     recheckMergeBtn: document.getElementById("recheckMergeBtn"),
     refreshDiffBtn: document.getElementById("refreshDiffBtn"),
     requestRevisionBtn: document.getElementById("requestRevisionBtn"),
+    forceMergeToggle: document.getElementById("forceMergeToggle"),
     mergeWorktreeBtn: document.getElementById("mergeWorktreeBtn"),
     mergeReadinessBanner: document.getElementById("mergeReadinessBanner"),
+    guardrailsDeck: document.getElementById("guardrailsDeck"),
+    scopeAuditBanner: document.getElementById("scopeAuditBanner"),
+    guardrailsPolicyForm: document.getElementById("guardrailsPolicyForm"),
+    policyOwnedPathsInput: document.getElementById("policyOwnedPathsInput"),
+    policyVerifyCmdInput: document.getElementById("policyVerifyCmdInput"),
+    savePolicyBtn: document.getElementById("savePolicyBtn"),
+    runVerifyGateBtn: document.getElementById("runVerifyGateBtn"),
+    verifyGateOutputBox: document.getElementById("verifyGateOutputBox"),
     diffInspectorBody: document.getElementById("diffInspectorBody"),
     logsMetaInfo: document.getElementById("logsMetaInfo"),
     liveLogPollToggle: document.getElementById("liveLogPollToggle"),
@@ -679,6 +690,18 @@
           const isWorktree = wsMode !== "inherit";
           const confirming = state.confirmKillAgent === m.name;
           const wsTooltip = [wsMode, m.branch_name, m.workspace_path].filter(Boolean).join(" · ");
+          const pol = (state.policies && state.policies[m.name]) || {};
+          const hasGuardrail =
+            (Array.isArray(pol.owned_paths) && pol.owned_paths.length > 0) ||
+            Boolean(pol.verify_cmd);
+          const polTooltip = [
+            Array.isArray(pol.owned_paths) && pol.owned_paths.length
+              ? `own: ${pol.owned_paths.join(", ")}`
+              : "",
+            pol.verify_cmd ? `verify: ${pol.verify_cmd}` : "",
+          ]
+            .filter(Boolean)
+            .join(" | ");
 
           return `
             <div class="agent-card ${st === "killed" ? "is-killed" : ""}" data-mention-agent="${escapeHtml(m.name)}" title="Click to mention @${escapeHtml(m.name)}">
@@ -723,6 +746,7 @@
                 <span class="meta-badge ${isWorktree ? "badge-worktree" : ""}" title="${escapeHtml(wsTooltip)}">${escapeHtml(wsMode)}</span>
                 <span class="meta-badge" title="Last processed message seq">seq #${Number(m.last_seen_seq || 0)}</span>
                 ${m.model ? `<span class="meta-badge">${escapeHtml(m.model)}</span>` : ""}
+                ${hasGuardrail ? `<span class="meta-badge badge-ahead" title="${escapeHtml(polTooltip)}">guarded</span>` : ""}
               </div>
               ${
                 m.last_error
@@ -1415,15 +1439,25 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.applyModelSwitchBtn.disabled = st === "killed";
 
     const isIsolated = wsMode === "worktree" || wsMode === "branch";
+    const forceEnabled = Boolean(el.forceMergeToggle && el.forceMergeToggle.checked);
     const hasConflict =
       state.inspectorMergeCheck &&
       state.inspectorMergeCheck.worker === name &&
       state.inspectorMergeCheck.can_merge === false;
-    el.mergeWorktreeBtn.disabled = !isIsolated || hasConflict;
+    const hasScopeViolation =
+      state.inspectorDiffData &&
+      state.inspectorDiffData.scope_audit &&
+      state.inspectorDiffData.scope_audit.enforced &&
+      state.inspectorDiffData.scope_audit.ok === false;
+
+    el.mergeWorktreeBtn.disabled = !isIsolated || (!forceEnabled && (hasConflict || hasScopeViolation));
+    el.mergeWorktreeBtn.textContent = forceEnabled ? "Force Merge" : "Merge Worktree";
     el.mergeWorktreeBtn.title = !isIsolated
       ? "Worker uses shared inherit workspace (no isolated branch to merge)"
-      : hasConflict
-      ? "3-way merge conflict predicted — click Request Rebase so the worker resolves conflicts first"
+      : hasConflict && !forceEnabled
+      ? "3-way merge conflict predicted — ask worker to rebase first (or check Force)"
+      : hasScopeViolation && !forceEnabled
+      ? "Blocked by file-scope guardrail violation — fix out-of-scope edits or check Force"
       : `Merge ${member && member.branch_name ? member.branch_name : wsMode} into main repository`;
   }
 
@@ -1435,6 +1469,10 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     }
     el.inspectorBackdrop.classList.remove("hidden");
     el.inspectorDrawer.classList.remove("hidden");
+    if (el.forceMergeToggle) el.forceMergeToggle.checked = false;
+    el.verifyGateOutputBox.classList.add("hidden");
+    el.verifyGateOutputBox.innerHTML = "";
+    loadWorkerPolicy();
     syncInspectorHeader(true);
     switchInspectorTab(state.inspectorTab);
     if (focusSteer) {
@@ -1589,6 +1627,8 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       const data = await apiRequest(`/api/members/diff?name=${encodeURIComponent(worker)}`);
       if (state.inspectorWorker !== worker) return;
       state.inspectorDiffData = data;
+      renderScopeAuditBanner(data.scope_audit, data.policy);
+      syncInspectorHeader(false);
 
       const pills = [];
       if (data.branch_name) {
@@ -1727,23 +1767,188 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     const worker = state.inspectorWorker;
     if (!worker) return;
     const sender = el.senderSelect.value || "human";
+    const force = Boolean(el.forceMergeToggle && el.forceMergeToggle.checked);
+    const customVerifyCmd = el.policyVerifyCmdInput.value.trim();
     el.mergeWorktreeBtn.disabled = true;
     const origLabel = el.mergeWorktreeBtn.textContent;
     el.mergeWorktreeBtn.textContent = "Merging...";
     try {
-      const res = await apiRequest("/api/members/merge", {
+      const body = { name: worker, sender, force };
+      if (customVerifyCmd) body.verify_cmd = customVerifyCmd;
+      const resp = await fetch("/api/members/merge", {
         method: "POST",
-        body: { name: worker, sender },
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok || res.ok === false) {
+        if (res.scope_audit) renderScopeAuditBanner(res.scope_audit, null);
+        if (res.verification) renderVerificationGateBox(res.verification);
+        throw new Error(res.summary || res.error || `HTTP ${resp.status}`);
+      }
+      if (res.verification) renderVerificationGateBox(res.verification);
       if (res.audit_message) {
         ingestMessage(res.audit_message, false);
       }
+      if (el.forceMergeToggle) el.forceMergeToggle.checked = false;
       showToast(res.summary || `Merged @${worker} into main repo`, "ok");
       await Promise.all([loadWorkerDiff(), loadMergeCheck()]);
     } catch (err) {
-      showToast(`Merge failed: ${err.message}`, "error");
+      showToast(`Merge blocked: ${err.message}`, "error");
     } finally {
       el.mergeWorktreeBtn.textContent = origLabel;
+      syncInspectorHeader(false);
+    }
+  }
+
+  /* ---------- v0.8 File-Scope Guardrails & Pre-Merge Verification Gate ---------- */
+
+  function renderScopeAuditBanner(scopeAudit, policyObj) {
+    const pol =
+      policyObj ||
+      (state.policies && state.inspectorWorker && state.policies[state.inspectorWorker]) ||
+      {};
+    const globs = Array.isArray(pol.owned_paths) ? pol.owned_paths : [];
+
+    if (!scopeAudit || !scopeAudit.enforced) {
+      el.scopeAuditBanner.innerHTML = `
+        <span class="meta-badge">Scope Unrestricted</span>
+        <span class="doctor-check-detail">Set owned file globs &amp; verify_cmd below to enforce pre-merge guardrails</span>
+      `;
+      return;
+    }
+
+    if (scopeAudit.ok) {
+      const allowedCount = Array.isArray(scopeAudit.allowed_files)
+        ? scopeAudit.allowed_files.length
+        : 0;
+      el.scopeAuditBanner.innerHTML = `
+        <div class="merge-banner-badges">
+          <span class="check-badge check-ok">✓ Scope Clean (${allowedCount} allowed)</span>
+          <span class="meta-badge">${escapeHtml((scopeAudit.owned_paths || globs).join(", "))}</span>
+        </div>
+      `;
+      return;
+    }
+
+    const violations = Array.isArray(scopeAudit.violations) ? scopeAudit.violations : [];
+    const worker = state.inspectorWorker || "worker";
+    el.scopeAuditBanner.innerHTML = `
+      <div class="merge-banner-badges">
+        <span class="check-badge check-error">⛔ Scope Violation (${violations.length})</span>
+        <span class="doctor-check-detail" style="color:var(--status-killed)">${escapeHtml(violations.join(", "))}</span>
+      </div>
+      <button
+        type="button"
+        class="btn btn-xs btn-steer"
+        data-revert-scope="${escapeHtml(worker)}"
+        title="Ask @${escapeHtml(worker)} to revert out-of-scope files"
+      >
+        Ask Revert
+      </button>
+    `;
+  }
+
+  function renderVerificationGateBox(gate) {
+    if (!gate || typeof gate !== "object") {
+      el.verifyGateOutputBox.classList.add("hidden");
+      return;
+    }
+    const ok = Boolean(gate.ok);
+    const rc = gate.returncode != null ? gate.returncode : ok ? 0 : 1;
+    const ms = Number(gate.duration_ms || 0);
+    const out = String(gate.output || gate.stdout || gate.stderr || "(no output)").trim();
+
+    el.verifyGateOutputBox.classList.remove("hidden");
+    el.verifyGateOutputBox.innerHTML = `
+      <div class="merge-banner-top">
+        <span class="check-badge ${ok ? "check-ok" : "check-error"}">
+          ${ok ? "✓ Verify Gate Passed" : `✗ Verify Gate Failed (rc=${rc})`}
+        </span>
+        <span class="doctor-check-detail">${escapeHtml(gate.command || "")} · ${ms} ms</span>
+      </div>
+      <pre>${escapeHtml(out || "(empty output)")}</pre>
+    `;
+  }
+
+  async function loadWorkerPolicy() {
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    try {
+      const res = await apiRequest(`/api/members/policy?name=${encodeURIComponent(worker)}`);
+      if (state.inspectorWorker !== worker) return;
+      const pol = res.policy || {};
+      state.policies[worker] = pol;
+      el.policyOwnedPathsInput.value = Array.isArray(pol.owned_paths)
+        ? pol.owned_paths.join(", ")
+        : "";
+      el.policyVerifyCmdInput.value = pol.verify_cmd || "";
+    } catch (_) {}
+  }
+
+  async function handleSavePolicySubmit(e) {
+    e.preventDefault();
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    const ownedPaths = el.policyOwnedPathsInput.value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const verifyCmd = el.policyVerifyCmdInput.value.trim();
+
+    el.savePolicyBtn.disabled = true;
+    try {
+      const res = await apiRequest("/api/members/policy", {
+        method: "POST",
+        body: {
+          name: worker,
+          owned_paths: ownedPaths,
+          verify_cmd: verifyCmd,
+        },
+      });
+      if (res.policy) {
+        state.policies[worker] = res.policy;
+      }
+      renderRoster();
+      await loadWorkerDiff();
+      showToast(`Saved guardrails policy for @${worker}`, "ok");
+    } catch (err) {
+      showToast(`Policy save failed: ${err.message}`, "error");
+    } finally {
+      el.savePolicyBtn.disabled = false;
+    }
+  }
+
+  async function handleRunVerifyGate() {
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    const verifyCmd = el.policyVerifyCmdInput.value.trim();
+    el.runVerifyGateBtn.disabled = true;
+    const orig = el.runVerifyGateBtn.textContent;
+    el.runVerifyGateBtn.textContent = "Verifying...";
+    try {
+      const resp = await fetch("/api/members/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: worker, verify_cmd: verifyCmd || undefined }),
+      });
+      const res = await resp.json().catch(() => ({}));
+      if (res.scope_audit) renderScopeAuditBanner(res.scope_audit, null);
+      if (res.verification) {
+        renderVerificationGateBox(res.verification);
+      } else if (!verifyCmd) {
+        showToast("Scope audit checked (set verify_cmd to run a shell test gate)", "ok");
+      }
+      if (res.ok) {
+        showToast(`Verification passed for @${worker}`, "ok");
+      } else {
+        showToast(`Verification gate reported issues for @${worker}`, "error");
+      }
+    } catch (err) {
+      showToast(`Verify failed: ${err.message}`, "error");
+    } finally {
+      el.runVerifyGateBtn.disabled = false;
+      el.runVerifyGateBtn.textContent = orig;
       syncInspectorHeader(false);
     }
   }
@@ -2252,6 +2457,12 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     const prevTurns = state.totalTurns;
     if (typeof snap.total_turns === "number") {
       state.totalTurns = snap.total_turns;
+    }
+    if (snap.policies && typeof snap.policies === "object") {
+      state.policies = snap.policies;
+    }
+    if (Array.isArray(snap.scope_collisions)) {
+      state.scopeCollisions = snap.scope_collisions;
     }
 
     renderHeader();
@@ -2776,6 +2987,26 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       }
     });
     el.mergeWorktreeBtn.addEventListener("click", handleMergeWorktree);
+    el.forceMergeToggle.addEventListener("change", () => syncInspectorHeader(false));
+    el.guardrailsPolicyForm.addEventListener("submit", handleSavePolicySubmit);
+    el.runVerifyGateBtn.addEventListener("click", handleRunVerifyGate);
+    el.scopeAuditBanner.addEventListener("click", (e) => {
+      const revertBtn = e.target.closest("[data-revert-scope]");
+      if (revertBtn) {
+        const w = revertBtn.dataset.revertScope;
+        const violations =
+          state.inspectorDiffData &&
+          state.inspectorDiffData.scope_audit &&
+          Array.isArray(state.inspectorDiffData.scope_audit.violations)
+            ? state.inspectorDiffData.scope_audit.violations.join(", ")
+            : "out-of-scope files";
+        closeInspector();
+        insertIntoComposer(
+          `@${w} Out-of-scope edits detected in: ${violations}. Please revert changes outside your owned_paths, commit, and re-notify.`,
+          true
+        );
+      }
+    });
     el.requestRevisionBtn.addEventListener("click", handleRequestRevision);
     el.refreshLogsBtn.addEventListener("click", loadWorkerLogs);
     el.logLinesSelect.addEventListener("change", loadWorkerLogs);

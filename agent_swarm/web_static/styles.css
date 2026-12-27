@@ -2482,6 +2482,77 @@ kbd,
   color: var(--status-killed);
 }
 
+/* v0.8 Guardrails Policy Editor & Pre-Merge Verification Gate Deck */
+.force-merge-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.guardrails-deck {
+  margin: 8px 14px 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.scope-audit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.guardrails-policy-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.policy-inputs-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.policy-actions-row {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.verify-gate-output {
+  border-radius: 6px;
+  background: var(--bg-terminal);
+  border: 1px solid var(--border-subtle);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.verify-gate-output pre {
+  margin: 0;
+  max-height: 120px;
+  overflow: auto;
+  color: #d6e2f3;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .inspector-scroll {
   flex: 1;
   overflow-y: auto;

@@ -969,6 +969,62 @@ class TestAdaptersAndRunner(unittest.TestCase):
             wm.cleanup("clean-wt", "worktree", wt_clean_str, br_clean)
             wm.cleanup("conflict-wt", "worktree", wt_conf_str, br_conf)
 
+    def test_v080_enforced_scope_guardrails_and_verification_gate_on_merge(self) -> None:
+        wm = WorkspaceManager(self.root)
+        wt_str, br = wm.prepare("guarded-wt", mode="worktree")
+        wt = Path(wt_str)
+
+        (wt / "allowed").mkdir()
+        (wt / "forbidden").mkdir()
+        (wt / "allowed" / "good.py").write_text("GOOD = 1\n", encoding="utf-8")
+        (wt / "forbidden" / "hack.py").write_text("HACK = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=wt_str, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Mixed scope edits"], cwd=wt_str, check=True, capture_output=True)
+
+        try:
+            # Case A: Scope violation blocks merge and leaves repo_root clean
+            res_scope = wm.merge_workspace(
+                "guarded-wt",
+                br,
+                wt_str,
+                owned_paths=["allowed/**"],
+            )
+            self.assertFalse(res_scope["ok"])
+            self.assertEqual(res_scope.get("blocked_by"), "scope_violation")
+            self.assertIn("forbidden/hack.py", res_scope["scope_audit"]["violations"])
+            self.assertFalse((self.root / "forbidden" / "hack.py").exists())
+            self.assertFalse((self.root / "allowed" / "good.py").exists())
+
+            # Case B: Failing verify_cmd blocks merge
+            fail_cmd = f'"{sys.executable}" -c "import sys; sys.stderr.write(\'gate failed\'); sys.exit(1)"'
+            res_verify_fail = wm.merge_workspace(
+                "guarded-wt",
+                br,
+                wt_str,
+                owned_paths=["allowed/**", "forbidden/**"],
+                verify_cmd=fail_cmd,
+            )
+            self.assertFalse(res_verify_fail["ok"])
+            self.assertEqual(res_verify_fail.get("blocked_by"), "verify_failed")
+            self.assertFalse(res_verify_fail["verification"]["ok"])
+            self.assertFalse((self.root / "allowed" / "good.py").exists())
+
+            # Case C: Passing verify_cmd succeeds and lands merge on repo_root
+            pass_cmd = f'"{sys.executable}" -c "print(\'gate green\')"'
+            res_pass = wm.merge_workspace(
+                "guarded-wt",
+                br,
+                wt_str,
+                owned_paths=["allowed/**", "forbidden/**"],
+                verify_cmd=pass_cmd,
+            )
+            self.assertTrue(res_pass["ok"], f"Expected green gated merge: {res_pass}")
+            self.assertTrue(res_pass["verification"]["ok"])
+            self.assertTrue((self.root / "allowed" / "good.py").exists())
+            self.assertTrue((self.root / "forbidden" / "hack.py").exists())
+        finally:
+            wm.cleanup("guarded-wt", "worktree", wt_str, br)
+
 
 if __name__ == "__main__":
     unittest.main()

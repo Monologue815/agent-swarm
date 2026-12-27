@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import signal
 import socketserver
 import subprocess
@@ -92,6 +93,27 @@ def _safe_task_graph(store: SwarmStore) -> Dict[str, Any]:
     return {"tasks": [], "edges": [], "layers": [], "counts": {}}
 
 
+def _safe_member_policy(store: SwarmStore, name: str) -> Dict[str, Any]:
+    fn = getattr(store, "get_member_policy", None)
+    if callable(fn):
+        return dict(fn(name))
+    return {"worker": name, "owned_paths": [], "verify_cmd": ""}
+
+
+def _safe_list_policies(store: SwarmStore) -> Dict[str, Dict[str, Any]]:
+    fn = getattr(store, "list_member_policies", None)
+    if callable(fn):
+        return dict(fn())
+    return {}
+
+
+def _safe_scope_collisions(store: SwarmStore) -> List[Dict[str, Any]]:
+    fn = getattr(store, "check_scope_collisions", None)
+    if callable(fn):
+        return list(fn())
+    return []
+
+
 def _safe_telemetry_summary(
     store: SwarmStore,
     worker: Optional[str] = None,
@@ -122,6 +144,8 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
     timeline_items = _safe_list_timeline(store, None)
     task_graph = _safe_task_graph(store)
     telemetry = _safe_telemetry_summary(store, worker=None, recent_limit=0)
+    policies = _safe_list_policies(store)
+    scope_collisions = _safe_scope_collisions(store)
     return {
         "title": store.get_title(),
         "db_path": str(store.db_path),
@@ -133,6 +157,8 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
         "timeline_count": len(timeline_items),
         "task_counts": task_graph.get("counts", {}),
         "total_turns": int(telemetry.get("total_turns", 0)),
+        "policies": policies,
+        "scope_collisions": scope_collisions,
         "quota_fallback": store.get_meta("quota_fallback") or "",
         "web_url": store.get_meta("web_url"),
         "runner_pid": store.get_meta("runner_pid"),
@@ -150,6 +176,8 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
         "timeline_count": snapshot.get("timeline_count"),
         "task_counts": snapshot.get("task_counts"),
         "total_turns": snapshot.get("total_turns"),
+        "policies": snapshot.get("policies"),
+        "scope_collisions": snapshot.get("scope_collisions"),
         "quota_fallback": snapshot.get("quota_fallback"),
         "stalled": bool(stall.get("stalled")),
         "unfinished_work": bool(stall.get("unfinished_work")),
@@ -409,6 +437,10 @@ class SwarmWebServer:
                     self._handle_member_check_merge(query)
                     return
 
+                if route == "/api/members/policy":
+                    self._handle_get_member_policy(query)
+                    return
+
                 if route == "/api/members/logs":
                     self._handle_member_logs(query)
                     return
@@ -469,6 +501,14 @@ class SwarmWebServer:
 
                 if route == "/api/members/merge":
                     self._handle_merge_member()
+                    return
+
+                if route == "/api/members/policy":
+                    self._handle_set_member_policy()
+                    return
+
+                if route == "/api/members/verify":
+                    self._handle_verify_member()
                     return
 
                 if route == "/api/members/interrupt":
@@ -677,6 +717,8 @@ class SwarmWebServer:
                     wm = WorkspaceManager(repo_root)
                     ws_mode = member.workspace_mode or "inherit"
                     ws_path = member.workspace_path or str(repo_root)
+                    policy = _safe_member_policy(store, member.name)
+                    owned_paths = policy.get("owned_paths") or []
                     inspect_fn = getattr(wm, "inspect_workspace", None)
                     if not callable(inspect_fn):
                         self._send_json(
@@ -684,17 +726,30 @@ class SwarmWebServer:
                             {"ok": False, "error": "WorkspaceManager.inspect_workspace is unavailable"},
                         )
                         return
-                    res = dict(
-                        inspect_fn(
-                            member.name,
-                            ws_mode,
-                            ws_path,
-                            member.branch_name,
-                            max_patch_chars=max_patch_chars,
+                    try:
+                        res = dict(
+                            inspect_fn(
+                                member.name,
+                                ws_mode,
+                                ws_path,
+                                member.branch_name,
+                                max_patch_chars=max_patch_chars,
+                                owned_paths=owned_paths,
+                            )
                         )
-                    )
+                    except TypeError:
+                        res = dict(
+                            inspect_fn(
+                                member.name,
+                                ws_mode,
+                                ws_path,
+                                member.branch_name,
+                                max_patch_chars=max_patch_chars,
+                            )
+                        )
                     res.setdefault("workspace_mode", ws_mode)
                     res.setdefault("member_status", member.status)
+                    res.setdefault("policy", policy)
                     self._send_json(200, res)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
@@ -778,6 +833,7 @@ class SwarmWebServer:
                     return
                 name = str(body.get("name") or "").strip().lstrip("@")
                 sender = str(body.get("sender") or "human").strip() or "human"
+                force = bool(body.get("force", False))
                 if not name:
                     self._send_json(400, {"ok": False, "error": "Member name is required"})
                     return
@@ -788,18 +844,43 @@ class SwarmWebServer:
                     self._send_json(404, {"ok": False, "error": f"Member not found: {name}"})
                     return
 
+                policy = _safe_member_policy(store, member.name)
+                owned_paths = policy.get("owned_paths") or []
+                if "verify_cmd" in body and body.get("verify_cmd") is not None:
+                    verify_cmd = str(body.get("verify_cmd")).strip()
+                else:
+                    verify_cmd = str(policy.get("verify_cmd") or "").strip()
+
+                try:
+                    verify_timeout = float(body.get("verify_timeout", 180.0))
+                except (TypeError, ValueError):
+                    verify_timeout = 180.0
+
                 try:
                     from agent_swarm.workspaces import WorkspaceManager
 
                     repo_root = _resolve_repo_root(store, member)
                     wm = WorkspaceManager(repo_root)
-                    res = dict(
-                        wm.merge_workspace(
-                            member.name,
-                            member.branch_name,
-                            member.workspace_path,
+                    try:
+                        res = dict(
+                            wm.merge_workspace(
+                                member.name,
+                                member.branch_name,
+                                member.workspace_path,
+                                owned_paths=owned_paths,
+                                verify_cmd=verify_cmd or None,
+                                force=force,
+                                verify_timeout=verify_timeout,
+                            )
                         )
-                    )
+                    except TypeError:
+                        res = dict(
+                            wm.merge_workspace(
+                                member.name,
+                                member.branch_name,
+                                member.workspace_path,
+                            )
+                        )
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
@@ -821,6 +902,188 @@ class SwarmWebServer:
                 else:
                     res.setdefault("error", str(res.get("summary") or "Workspace merge failed"))
                     self._send_json(409, res)
+
+            def _handle_get_member_policy(self, query: Dict[str, List[str]]) -> None:
+                name = ((query.get("name") or [""])[0] or "").strip().lstrip("@")
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "Query parameter 'name' is required"})
+                    return
+
+                store = server_owner.store
+                member = store.get_member(name)
+                if member is None:
+                    self._send_json(404, {"ok": False, "error": f"Member not found: {name}"})
+                    return
+
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=_resolve_repo_root(store, member),
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    try:
+                        res = dict(handler.handle_tool("swarm", {"action": "policy", "name": name}))
+                    except ValueError as tool_exc:
+                        if "policy" not in str(tool_exc):
+                            raise
+                        res = {
+                            "ok": True,
+                            "policy": _safe_member_policy(store, name),
+                            "scope_collisions": _safe_scope_collisions(store),
+                        }
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_set_member_policy(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                name = str(body.get("name") or "").strip().lstrip("@")
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "Member name is required"})
+                    return
+
+                store = server_owner.store
+                member = store.get_member(name)
+                if member is None:
+                    self._send_json(404, {"ok": False, "error": f"Member not found: {name}"})
+                    return
+
+                tool_args: Dict[str, Any] = {"action": "policy", "name": name}
+                if "owned_paths" in body and body.get("owned_paths") is not None:
+                    raw_own = body["owned_paths"]
+                    if isinstance(raw_own, str):
+                        tool_args["owned_paths"] = [
+                            p.strip() for p in re.split(r"[,\n]", raw_own) if p.strip()
+                        ]
+                    elif isinstance(raw_own, list):
+                        tool_args["owned_paths"] = [
+                            str(p).strip() for p in raw_own if str(p).strip()
+                        ]
+                    else:
+                        self._send_json(400, {"ok": False, "error": "owned_paths must be a list or string"})
+                        return
+
+                if "verify_cmd" in body and body.get("verify_cmd") is not None:
+                    tool_args["verify_cmd"] = str(body["verify_cmd"]).strip()
+
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=_resolve_repo_root(store, member),
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    try:
+                        res = dict(handler.handle_tool("swarm", tool_args))
+                    except ValueError as tool_exc:
+                        if "policy" not in str(tool_exc):
+                            raise
+                        updated = store.set_member_policy(
+                            name,
+                            owned_paths=tool_args.get("owned_paths"),
+                            verify_cmd=tool_args.get("verify_cmd"),
+                        )
+                        res = {
+                            "ok": True,
+                            "policy": updated,
+                            "scope_collisions": _safe_scope_collisions(store),
+                        }
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_verify_member(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                name = str(body.get("name") or "").strip().lstrip("@")
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "Member name is required"})
+                    return
+
+                store = server_owner.store
+                member = store.get_member(name)
+                if member is None:
+                    self._send_json(404, {"ok": False, "error": f"Member not found: {name}"})
+                    return
+
+                tool_args: Dict[str, Any] = {"action": "verify", "name": name}
+                if "verify_cmd" in body and body.get("verify_cmd") is not None:
+                    tool_args["verify_cmd"] = str(body["verify_cmd"]).strip()
+                if "timeout" in body and body.get("timeout") is not None:
+                    try:
+                        tool_args["timeout"] = float(body["timeout"])
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "timeout must be a number"})
+                        return
+
+                repo_root = _resolve_repo_root(store, member)
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    try:
+                        res = dict(handler.handle_tool("swarm", tool_args))
+                    except ValueError as tool_exc:
+                        if "verify" not in str(tool_exc):
+                            raise
+                        from agent_swarm.workspaces import WorkspaceManager
+
+                        wm = WorkspaceManager(repo_root)
+                        pol = _safe_member_policy(store, name)
+                        ws_path = member.workspace_path or str(repo_root)
+                        insp = wm.inspect_workspace(
+                            member.name,
+                            member.workspace_mode or "inherit",
+                            ws_path,
+                            member.branch_name,
+                            owned_paths=pol.get("owned_paths") or [],
+                        )
+                        scope_audit = insp.get("scope_audit") or {"enforced": False, "ok": True}
+                        cmd = str(tool_args.get("verify_cmd") or pol.get("verify_cmd") or "").strip()
+                        gate = (
+                            wm.run_verification_gate(
+                                ws_path,
+                                cmd,
+                                timeout=float(tool_args.get("timeout", 180.0)),
+                            )
+                            if cmd
+                            else None
+                        )
+                        res = {
+                            "ok": bool(scope_audit.get("ok", True)) and (gate is None or bool(gate.get("ok"))),
+                            "member": name,
+                            "scope_audit": scope_audit,
+                            "verification": gate,
+                        }
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
 
             def _handle_interrupt_member(self) -> None:
                 body = self._read_json_body()

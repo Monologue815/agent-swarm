@@ -23,6 +23,7 @@ from agent_swarm.protocol import (
     VALID_TASK_STATUSES,
     VALID_WORKSPACE_MODES,
     WAKE_ALL_CHANNEL_VIEWERS,
+    match_owned_path,
     parse_mentions,
     parse_screenshots,
     resolve_db_path,
@@ -2492,3 +2493,199 @@ class SwarmStore:
             "stall": self.detect_stall(),
             "messages": recent_messages,
         }
+
+    # ------------------------------------------------------------------
+    # Member Guardrail Policies & Scope Collision Audit (v0.8.0)
+    # ------------------------------------------------------------------
+
+    def get_member_policy(self, name: str) -> dict[str, Any]:
+        """Return guardrail policy {'worker', 'owned_paths', 'verify_cmd'} for a worker."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("member name must be a non-empty string")
+        clean_name = name.strip()
+        raw = self.get_meta(f"policy:{clean_name}")
+        if not raw:
+            return {
+                "worker": clean_name,
+                "owned_paths": [],
+                "verify_cmd": "",
+            }
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        owned = [
+            str(p).strip()
+            for p in (parsed.get("owned_paths") or [])
+            if p is not None and str(p).strip()
+        ]
+        vcmd = str(parsed.get("verify_cmd") or "").strip()
+        return {
+            "worker": clean_name,
+            "owned_paths": owned,
+            "verify_cmd": vcmd,
+        }
+
+    def set_member_policy(
+        self,
+        name: str,
+        *,
+        owned_paths: Optional[Sequence[str]] = None,
+        verify_cmd: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Update owned_paths and/or verify_cmd guardrail policy for a worker."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("member name must be a non-empty string")
+        clean_name = name.strip()
+        policy = self.get_member_policy(clean_name)
+
+        if owned_paths is not None:
+            if isinstance(owned_paths, str):
+                raise ValueError("owned_paths must be a sequence of glob strings, not a single str")
+            policy["owned_paths"] = [
+                str(p).strip() for p in owned_paths if p is not None and str(p).strip()
+            ]
+        if verify_cmd is not None:
+            if not isinstance(verify_cmd, str):
+                raise ValueError("verify_cmd must be a string")
+            policy["verify_cmd"] = verify_cmd.strip()
+
+        self.set_meta(f"policy:{clean_name}", json.dumps(policy, ensure_ascii=False))
+        return policy
+
+    def list_member_policies(self) -> dict[str, dict[str, Any]]:
+        """Return guardrail policies keyed by worker name."""
+        names: list[str] = [m.name for m in self.list_members(include_killed=True)]
+        seen = set(names)
+        conn = self._get_conn()
+        meta_rows = conn.execute(
+            "SELECT key FROM meta WHERE key LIKE 'policy:%' ORDER BY key ASC"
+        ).fetchall()
+        for row in meta_rows:
+            k = str(row["key"])
+            w_name = k[len("policy:") :]
+            if w_name and w_name not in seen:
+                seen.add(w_name)
+                names.append(w_name)
+        return {n: self.get_member_policy(n) for n in names}
+
+    @staticmethod
+    def _positive_globs(patterns: Sequence[str]) -> list[str]:
+        pos: list[str] = []
+        for raw in patterns:
+            s = str(raw).strip().replace("\\", "/")
+            if not s or s.startswith("!"):
+                continue
+            while s.startswith("./"):
+                s = s[2:]
+            s = s.lstrip("/")
+            if s.endswith("/") and len(s) > 1:
+                s = s + "**"
+            else:
+                s = s.rstrip("/")
+            if s:
+                pos.append(s)
+        return pos
+
+    @staticmethod
+    def _probe_paths_for_glob(pat: str) -> list[str]:
+        probes: list[str] = []
+        if pat == "**":
+            return ["__probe__.py", "src/__probe__.py"]
+
+        base = pat
+        if base.startswith("**/"):
+            tail = base[3:]
+            probes.extend(SwarmStore._probe_paths_for_glob(tail))
+            probes.extend([f"nested/dir/{p}" for p in SwarmStore._probe_paths_for_glob(tail)])
+            return probes
+
+        if base.endswith("/**"):
+            prefix = base[:-3]
+            probes.append(f"{prefix}/__probe__.py")
+            probes.append(f"{prefix}/sub/__probe__.py")
+            return probes
+
+        if "/**/" in base:
+            left, right = base.split("/**/", 1)
+            for rp in SwarmStore._probe_paths_for_glob(right):
+                probes.append(f"{left}/{rp}")
+                probes.append(f"{left}/sub/{rp}")
+            return probes
+
+        concrete = re.sub(r"\[[^\]]*\]", "a", base)
+        concrete = concrete.replace("**", "sub/item").replace("*", "sample").replace("?", "x")
+        probes.append(concrete)
+        return probes
+
+    @classmethod
+    def _find_scope_overlap(
+        cls,
+        patterns_a: Sequence[str],
+        patterns_b: Sequence[str],
+    ) -> Optional[str]:
+        pos_a = cls._positive_globs(patterns_a)
+        pos_b = cls._positive_globs(patterns_b)
+        if not pos_a or not pos_b:
+            return None
+
+        candidates: list[tuple[str, str, str]] = []
+        for pa in pos_a:
+            for pb in pos_b:
+                if pa == pb:
+                    for probe in cls._probe_paths_for_glob(pa):
+                        candidates.append((probe, pa, pb))
+                else:
+                    for probe in cls._probe_paths_for_glob(pa):
+                        candidates.append((probe, pa, pb))
+                    for probe in cls._probe_paths_for_glob(pb):
+                        candidates.append((probe, pa, pb))
+                    # Same-directory cross-wildcard witness (e.g. dir/foo* vs dir/*.py -> dir/foo.py)
+                    dir_a = pa.rsplit("/", 1)[0] if "/" in pa else ""
+                    dir_b = pb.rsplit("/", 1)[0] if "/" in pb else ""
+                    if dir_a == dir_b:
+                        base_a = pa.rsplit("/", 1)[-1]
+                        base_b = pb.rsplit("/", 1)[-1]
+                        if "*" in base_a and "*" in base_b:
+                            pref = base_a.split("*", 1)[0] or base_b.split("*", 1)[0] or "x"
+                            suff = base_b.rsplit("*", 1)[-1] or base_a.rsplit("*", 1)[-1] or ".py"
+                            cross = f"{dir_a}/{pref}{suff}" if dir_a else f"{pref}{suff}"
+                            candidates.append((cross, pa, pb))
+
+        for witness, pa, pb in candidates:
+            if match_owned_path(witness, patterns_a) and match_owned_path(witness, patterns_b):
+                if pa == pb:
+                    return pa
+                return f"{pa} <-> {pb} (e.g. {witness})"
+        return None
+
+    def check_scope_collisions(self) -> list[dict[str, Any]]:
+        """Detect overlapping owned_paths rules between active non-killed workers."""
+        active = self.list_members(include_killed=False)
+        scoped: list[tuple[MemberRecord, list[str]]] = []
+        for member in active:
+            pol = self.get_member_policy(member.name)
+            owned = pol.get("owned_paths") or []
+            if self._positive_globs(owned):
+                scoped.append((member, owned))
+
+        collisions: list[dict[str, Any]] = []
+        for i in range(len(scoped)):
+            m1, p1 = scoped[i]
+            for j in range(i + 1, len(scoped)):
+                m2, p2 = scoped[j]
+                overlap = self._find_scope_overlap(p1, p2)
+                if overlap is not None:
+                    modes = [m1.workspace_mode, m2.workspace_mode]
+                    severity = "error" if "inherit" in modes else "warn"
+                    collisions.append(
+                        {
+                            "workers": [m1.name, m2.name],
+                            "overlap": overlap,
+                            "workspace_modes": modes,
+                            "severity": severity,
+                        }
+                    )
+        return collisions

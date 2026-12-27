@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from agent_swarm.protocol import (
     MessageRecord,
+    audit_owned_paths,
     dump_swarm_config_toml,
     parse_swarm_config_text,
     resolve_db_path,
@@ -29,6 +30,7 @@ from agent_swarm.runner import (
 from agent_swarm.store import SwarmStore
 from agent_swarm.tui import render_tui_snapshot
 from agent_swarm.web_server import SwarmWebServer
+from agent_swarm.workspaces import WorkspaceManager
 
 _TASK_TAG_RE = re.compile(r"\[task:([a-z0-9][a-z0-9_-]{0,31})\]")
 
@@ -45,13 +47,13 @@ def _wait_until(predicate, timeout: float = 10.0, interval: float = 0.05) -> boo
 def _write_demo_svg(svg_path: Path) -> Path:
     svg_path.parent.mkdir(parents=True, exist_ok=True)
     svg_content = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="420" height="96" viewBox="0 0 420 96">\n'
-        '  <rect width="420" height="96" rx="12" fill="#0f172a"/>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="430" height="96" viewBox="0 0 430 96">\n'
+        '  <rect width="430" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v0.7.0</text>\n"
+        "agent-swarm v0.8.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
-        "Terminal TUI • Pre-Merge Predictor • FTS5 • Task DAG</text>\n"
+        "Scope Guardrails • Verify Gates • TUI • Task DAG</text>\n"
         "</svg>\n"
     )
     svg_path.write_text(svg_content, encoding="utf-8")
@@ -138,19 +140,19 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
     try:
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v0.7.0 Live Demo — TUI, Search & Task DAG")
+        store.set_title("Agent Swarm v0.8.0 Live Demo — Guardrails, TUI & Task DAG")
         plan = {
             "goal": {
-                "title": "Two-Stage Acyclic DAG Release + Terminal TUI & Observability",
+                "title": "Guardrailed Two-Stage Acyclic DAG Release",
                 "line": (
-                    "Demonstrate automatic DAG dispatch, external join, terminal TUI snapshot, "
-                    "FTS5 search, turn telemetry, HTML report export, and System Doctor."
+                    "Demonstrate v0.8.0 file-scope guardrails & verify gates, automatic DAG dispatch, "
+                    "external join, terminal TUI snapshot, FTS5 search, telemetry, and HTML report."
                 ),
             },
             "threads": [
                 {
                     "name": "Stage 1 — Core API (#core)",
-                    "summary": "Task t-api: spawned @backend author + external @reviewer sign-off",
+                    "summary": "Task t-api: guardrailed @backend author + external @reviewer sign-off",
                     "workers": ["backend", "reviewer"],
                 },
                 {
@@ -178,7 +180,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             web_url = f"(localhost bind skipped: {exc})"
 
         print("=" * 76)
-        print("AGENT SWARM v0.7.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v0.8.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -186,7 +188,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print(f"Live Web UI      : {web_url}")
         print("-" * 76)
 
-        # 4. Register Roster (waiting cleanly for DAG dispatcher)
+        # 4. Register Roster & Enforced v0.8.0 File-Scope / Verification Guardrails
         store.add_member(
             "backend",
             brief="Core service author on #core",
@@ -196,6 +198,15 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             workspace_path=str(demo_dir),
             channels=["core"],
             post_brief=False,
+        )
+        backend_verify_cmd = (
+            f'"{sys.executable}" -c "import pathlib, sys; '
+            "sys.exit(0 if pathlib.Path('src/service.py').is_file() else 1)\""
+        )
+        backend_policy = store.set_member_policy(
+            "backend",
+            owned_paths=["src/**", "service.py", "artifacts/**", "!tests/**"],
+            verify_cmd=backend_verify_cmd,
         )
         store.add_member(
             "docs",
@@ -207,6 +218,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channels=["main"],
             post_brief=False,
         )
+        store.set_member_policy("docs", owned_paths=["RELEASE_NOTES.md", "docs/**"])
         store.add_member(
             "verifier",
             brief="Independent QA verifier",
@@ -217,6 +229,8 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channels=["main", "core"],
             post_brief=False,
         )
+        store.set_member_policy("verifier", owned_paths=["tests/**"])
+
         store.join_member(
             "reviewer",
             driver="external",
@@ -238,7 +252,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         t2 = store.create_task(
             task_id="t-docs",
             title="Generate verified release notes after t-api completes",
-            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.7.0\\n",
+            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.8.0\\n",
             assignee="docs",
             verifier="verifier",
             channel="main",
@@ -267,7 +281,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         )
         reviewer_thread.start()
 
-        # 6. Start SwarmRunner — auto-dispatches DAG stages and records per-turn telemetry
+        # 6. Start SwarmRunner — auto-dispatches DAG stages, injects guardrails, records telemetry
         runner = SwarmRunner(
             store,
             repo_root=demo_dir,
@@ -304,15 +318,32 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             if not (demo_dir / expected_rel).exists():
                 raise RuntimeError(f"Expected demo artifact {expected_rel} was not created.")
 
+        # 7. Verify v0.8.0 File-Scope Ownership Audit & Pre-Merge Verification Gate
+        clean_audit = audit_owned_paths(["src/service.py", "artifacts/spec.md"], backend_policy["owned_paths"])
+        blocked_audit = audit_owned_paths(["tests/rogue_edit.py"], backend_policy["owned_paths"])
+        if not (clean_audit.get("enforced") and clean_audit.get("ok") and not clean_audit.get("violations")):
+            raise RuntimeError(f"Expected clean scope audit for backend, got: {clean_audit}")
+        if blocked_audit.get("ok") or "tests/rogue_edit.py" not in blocked_audit.get("violations", []):
+            raise RuntimeError(f"Expected scope violation for !tests/** exclusion, got: {blocked_audit}")
+
+        collisions = store.check_scope_collisions()
+        if collisions:
+            raise RuntimeError(f"Expected disjoint worker policies with 0 collisions, got: {collisions}")
+
+        wm = WorkspaceManager(demo_dir)
+        verify_gate = wm.run_verification_gate(demo_dir, backend_policy["verify_cmd"], timeout=15.0)
+        if not verify_gate.get("ok"):
+            raise RuntimeError(f"Expected backend pre-merge verify_cmd gate to pass, got: {verify_gate}")
+
         t_docs_final = store.get_task("t-docs")
         assert t_docs_final is not None and t_docs_final.result_seq is not None
         store.post_message(
             "coordinator",
-            f"[done] 2-stage DAG pipeline (t-api -> t-docs) completed through #{t_docs_final.result_seq}.",
+            f"[done] Guardrailed 2-stage DAG (t-api -> t-docs) completed through #{t_docs_final.result_seq}.",
             channel="main",
         )
 
-        # 7. Render Terminal TUI Snapshot (v0.7.0), Task DAG, FTS5 Search, Telemetry & HTML Export
+        # 8. Render Terminal TUI Snapshot, Task DAG, Guardrail Audit, Search, Telemetry & HTML Export
         tui_frame = render_tui_snapshot(
             store,
             selected_worker="backend",
@@ -322,7 +353,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         )
         if "backend" not in tui_frame or "reviewer" not in tui_frame:
             raise RuntimeError(f"Expected roster members in TUI snapshot:\n{tui_frame}")
-        print("\nTERMINAL TUI CONSOLE SNAPSHOT (v0.7.0 render_tui_snapshot 100x26):")
+        print("\nTERMINAL TUI CONSOLE SNAPSHOT (render_tui_snapshot 100x26):")
         print(tui_frame)
 
         dag_graph = store.build_task_graph()
@@ -338,6 +369,15 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
                     f"(result #{info['result_seq']}){deps}"
                 )
             print(f"  Layer {layer_idx}: " + "; ".join(parts))
+
+        print(
+            f"\nGUARDRAILS & PRE-MERGE VERIFY GATE (v0.8.0):\n"
+            f"  @backend owned_paths : {backend_policy['owned_paths']}\n"
+            f"  Scope Audit          : ok={clean_audit['ok']} (allowed={clean_audit['allowed_files']}, "
+            f"collisions={len(collisions)})\n"
+            f"  Verify Gate          : ok={verify_gate['ok']} (rc={verify_gate['returncode']}, "
+            f"{verify_gate['duration_ms']}ms)"
+        )
 
         channels = store.list_channels(include_archived=False)
         active_members = store.list_members(include_killed=False)
@@ -398,6 +438,8 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
                     "workspace": m.workspace_mode,
                     "channels": list(m.channels),
                     "brief": m.brief or f"Role {m.name}",
+                    "owned_paths": store.get_member_policy(m.name).get("owned_paths", []),
+                    "verify_cmd": store.get_member_policy(m.name).get("verify_cmd", ""),
                 }
                 for m in active_members
                 if m.mode == "spawn"
@@ -432,7 +474,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages, 2/2 DAG tasks done, "
-            f"TUI snapshot, FTS5 search & HTML report verified, 0 errors)."
+            f"guardrails, verify gate, TUI, FTS5 & HTML report verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:
@@ -455,7 +497,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run a self-contained Agent Swarm v0.7.0 showcase (Terminal TUI, FTS5 search, telemetry, Task DAG)."
+        description="Run a self-contained Agent Swarm v0.8.0 showcase (guardrails, verify gates, TUI, Task DAG)."
     )
     parser.add_argument(
         "--dir",

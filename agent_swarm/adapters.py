@@ -164,6 +164,7 @@ def build_worker_prompt(
     db_path: Path,
     cli_bin: Path,
     warm_context: Optional[str] = None,
+    policy: Optional[Dict[str, Any]] = None,
 ) -> str:
     db_str = str(Path(db_path).expanduser().resolve())
     cli_str = str(Path(cli_bin))
@@ -218,6 +219,26 @@ def build_worker_prompt(
             f'- Start your final deliverable post with [done] right after the @mention (e.g. "@verifier [done] <summary>" or "@coordinator [done] <summary>").',
         ]
     )
+
+    if isinstance(policy, dict) and (policy.get("owned_paths") or policy.get("verify_cmd")):
+        owned_list = [str(p).strip() for p in (policy.get("owned_paths") or []) if str(p).strip()]
+        v_cmd = str(policy.get("verify_cmd") or "").strip()
+        lines.extend(
+            [
+                "",
+                "## Enforced File-Scope & Verification Guardrails",
+            ]
+        )
+        if owned_list:
+            lines.append(
+                f"- Allowed File Globs (`owned_paths`): {', '.join(owned_list)} "
+                "(DO NOT modify any file outside your owned globs; out-of-scope edits block merge!)"
+            )
+        if v_cmd:
+            lines.append(
+                f"- Pre-Merge Verification Gate (`verify_cmd`): `{v_cmd}` "
+                "(ensure this verification command exits 0 in your workspace before posting [done]!)"
+            )
 
     if warm_context and warm_context.strip():
         lines.extend(
@@ -542,6 +563,7 @@ class BaseAdapter:
         warm_context: Optional[str] = None,
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
     ) -> AdapterResult:
         raise NotImplementedError
 
@@ -715,6 +737,7 @@ class CodexAdapter(BaseAdapter):
         warm_context: Optional[str] = None,
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
     ) -> AdapterResult:
         del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
@@ -722,7 +745,7 @@ class CodexAdapter(BaseAdapter):
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context)
+        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context, policy=policy)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -894,13 +917,14 @@ class ClaudeAdapter(BaseAdapter):
         warm_context: Optional[str] = None,
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
     ) -> AdapterResult:
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context)
+        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context, policy=policy)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -994,6 +1018,7 @@ class GeminiAdapter(BaseAdapter):
         warm_context: Optional[str] = None,
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
     ) -> AdapterResult:
         del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
@@ -1001,7 +1026,7 @@ class GeminiAdapter(BaseAdapter):
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context)
+        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context, policy=policy)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -1111,6 +1136,7 @@ class CommandAdapter(BaseAdapter):
         warm_context: Optional[str] = None,
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
     ) -> AdapterResult:
         del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
@@ -1134,7 +1160,7 @@ class CommandAdapter(BaseAdapter):
             )
 
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context)
+        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context, policy=policy)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -1298,8 +1324,9 @@ class MockAdapter(BaseAdapter):
         warm_context: Optional[str] = None,
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
     ) -> AdapterResult:
-        del timeout, fork_session_id, on_process_start
+        del timeout, fork_session_id, on_process_start, policy
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
