@@ -749,6 +749,69 @@ class TestCLISubcommands(unittest.TestCase):
         texts = [m.text for m in store.read_messages(since=0, channel="*")]
         self.assertTrue(any("[compact]" in t for t in texts))
 
+    def test_v070_tui_snapshot_and_check_merge_cli_and_tool(self) -> None:
+        from agent_swarm.store import SwarmStore
+        from agent_swarm.tools import SwarmToolHandler
+        from agent_swarm.tui import render_tui_snapshot
+
+        shared = self.root / "shared_cli.txt"
+        shared.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        subprocess.run(["git", "add", "shared_cli.txt"], cwd=str(self.root), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Base shared_cli.txt"], cwd=str(self.root), check=True, capture_output=True)
+
+        self._run_cli("init", "--title", "v0.7.0 TUI & Merge Swarm")
+        self._run_cli("add", "clean-cli", "--driver", "mock", "--workspace", "worktree", "--brief", "Clean branch")
+        self._run_cli("add", "conf-cli", "--driver", "mock", "--workspace", "worktree", "--brief", "Conflict branch")
+        self._run_cli("down")
+
+        store = SwarmStore(self.db_path)
+        clean_m = store.get_member("clean-cli")
+        conf_m = store.get_member("conf-cli")
+        assert clean_m is not None and clean_m.workspace_path is not None
+        assert conf_m is not None and conf_m.workspace_path is not None
+
+        # Commit non-conflicting file in clean-cli worktree
+        (Path(clean_m.workspace_path) / "only_clean.txt").write_text("ok\n", encoding="utf-8")
+        subprocess.run(["git", "add", "only_clean.txt"], cwd=clean_m.workspace_path, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Clean commit"], cwd=clean_m.workspace_path, check=True, capture_output=True)
+
+        # Commit conflicting edits on shared_cli.txt in conf-cli worktree and main repo
+        (Path(conf_m.workspace_path) / "shared_cli.txt").write_text("alpha\nCONF_WORKER\ngamma\n", encoding="utf-8")
+        subprocess.run(["git", "add", "shared_cli.txt"], cwd=conf_m.workspace_path, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Worker edit"], cwd=conf_m.workspace_path, check=True, capture_output=True)
+
+        shared.write_text("alpha\nMAIN_REPO\ngamma\n", encoding="utf-8")
+        subprocess.run(["git", "add", "shared_cli.txt"], cwd=str(self.root), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Main edit"], cwd=str(self.root), check=True, capture_output=True)
+
+        # 1. render_tui_snapshot & CLI tui --snapshot
+        snap = render_tui_snapshot(store, selected_worker="clean-cli", width=100, height=28, repo_root=self.root)
+        self.assertIn("v0.7.0 TUI & Merge Swarm", snap)
+        self.assertIn("clean-cli", snap)
+        self.assertIn("conf-cli", snap)
+
+        r_tui = self._run_cli("tui", "--snapshot", "--width", "100", "--height", "28")
+        self.assertEqual(r_tui.returncode, 0, f"cli tui --snapshot failed: {r_tui.stderr}\n{r_tui.stdout}")
+        self.assertIn("v0.7.0 TUI & Merge Swarm", r_tui.stdout)
+        self.assertIn("clean-cli", r_tui.stdout)
+
+        # 2. SwarmToolHandler check_merge & CLI check-merge exit codes (0 vs 2)
+        handler = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
+        res_clean = handler.handle_tool("swarm", {"action": "check_merge", "name": "clean-cli"})
+        self.assertTrue(res_clean["can_merge"])
+        self.assertEqual(res_clean["conflicting_files"], [])
+
+        res_conf = handler.handle_tool("swarm", {"action": "check_merge", "name": "conf-cli"})
+        self.assertFalse(res_conf["can_merge"])
+        self.assertIn("shared_cli.txt", res_conf["conflicting_files"])
+
+        r_cm_ok = self._run_cli("check-merge", "clean-cli")
+        self.assertEqual(r_cm_ok.returncode, 0, f"check-merge clean-cli should exit 0: {r_cm_ok.stderr}\n{r_cm_ok.stdout}")
+
+        r_cm_conf = self._run_cli("check-merge", "conf-cli")
+        self.assertEqual(r_cm_conf.returncode, 2, f"check-merge conf-cli should exit 2: {r_cm_conf.stderr}\n{r_cm_conf.stdout}")
+        self.assertIn("shared_cli.txt", r_cm_conf.stdout + r_cm_conf.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ VALID_ACTIONS = (
     "join",
     "leave",
     "merge",
+    "check_merge",
     "diff",
     "logs",
     "preset",
@@ -261,6 +262,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'leave' marks an external member stopped; "
             "'diff' inspects a worker's uncommitted files, commits ahead, diff stat, and unified git patch; "
             "'logs' reads the live tail of a worker's turn stdout/stderr log; "
+            "'check_merge' predicts 3-way git merge readiness and conflicting files non-destructively without touching the main working tree; "
             "'merge' merges a worker's isolated git worktree/branch into the main repository; "
             "'preset' lists or launches a heterogeneous multi-agent team preset (e.g. 'codex-claude-cross'); "
             "'interrupt' soft-interrupts an active worker turn with SIGINT and optionally posts a '[steer]' redirection; "
@@ -286,7 +288,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, export, model, kill, title, channel, or plan."
+                        "check_merge, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, export, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -843,6 +845,8 @@ class SwarmToolHandler:
             return self._action_kill(args)
         if action == "merge":
             return self._action_merge(args)
+        if action == "check_merge":
+            return self._action_check_merge(args)
         if action == "diff":
             return self._action_diff(args)
         if action == "logs":
@@ -1328,6 +1332,29 @@ class SwarmToolHandler:
             "summary": merge_result.get("summary", ""),
             "commit": merge_result.get("commit"),
         }
+
+    def _action_check_merge(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("Parameter 'name' is required for swarm action='check_merge'")
+
+        member = self.store.get_member(name)
+        if member is None:
+            raise ValueError(f"Unknown member: {name}")
+
+        from agent_swarm.workspaces import WorkspaceManager
+
+        wm = WorkspaceManager(self.repo_root)
+        check_res = wm.check_merge(
+            member.name,
+            member.branch_name,
+            member.workspace_path,
+            mode=member.workspace_mode,
+        )
+        resp = dict(check_res)
+        resp.setdefault("ok", True)
+        resp["action"] = "check_merge"
+        return resp
 
     def _action_diff(self, args: dict[str, Any]) -> dict[str, Any]:
         name = str(args.get("name") or "").strip()

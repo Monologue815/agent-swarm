@@ -474,6 +474,66 @@ class TestSwarmWebServer(unittest.TestCase):
         self.assertEqual(c_code, 200, f"Web compact failed: {c_resp}")
         self.assertTrue(c_resp["ok"])
 
+    def test_v070_web_check_merge_clean_conflict_and_404(self) -> None:
+        conflict_file = self.repo_dir / "web_shared.txt"
+        conflict_file.write_text("row1\nbase_row2\nrow3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "web_shared.txt"], cwd=str(self.repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Add web_shared.txt"], cwd=str(self.repo_dir), check=True, capture_output=True)
+
+        wm = WorkspaceManager(self.repo_dir)
+        wt_ok_str, br_ok = wm.prepare("web-cm-ok", mode="worktree")
+        wt_bad_str, br_bad = wm.prepare("web-cm-conflict", mode="worktree")
+        self.store.add_member(
+            "web-cm-ok",
+            brief="Clean web worktree",
+            driver="mock",
+            workspace_mode="worktree",
+            workspace_path=wt_ok_str,
+            branch_name=br_ok,
+        )
+        self.store.add_member(
+            "web-cm-conflict",
+            brief="Conflicting web worktree",
+            driver="mock",
+            workspace_mode="worktree",
+            workspace_path=wt_bad_str,
+            branch_name=br_bad,
+        )
+
+        (Path(wt_ok_str) / "web_clean_add.txt").write_text("clean\n", encoding="utf-8")
+        subprocess.run(["git", "add", "web_clean_add.txt"], cwd=wt_ok_str, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Clean add"], cwd=wt_ok_str, check=True, capture_output=True)
+
+        (Path(wt_bad_str) / "web_shared.txt").write_text("row1\nWORKER_ROW2\nrow3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "web_shared.txt"], cwd=wt_bad_str, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Worker conflict"], cwd=wt_bad_str, check=True, capture_output=True)
+
+        conflict_file.write_text("row1\nMAIN_ROW2\nrow3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "web_shared.txt"], cwd=str(self.repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Main conflict"], cwd=str(self.repo_dir), check=True, capture_output=True)
+
+        try:
+            # 404 on unknown member
+            s_404, _, _ = self._get("/api/members/check-merge?name=no-such-worker")
+            self.assertEqual(s_404, 404)
+
+            # Clean branch -> can_merge=True
+            s_ok, _, raw_ok = self._get("/api/members/check-merge?name=web-cm-ok")
+            self.assertEqual(s_ok, 200)
+            data_ok = json.loads(raw_ok.decode("utf-8"))
+            self.assertTrue(data_ok["can_merge"])
+            self.assertEqual(data_ok["conflicting_files"], [])
+
+            # Conflicting branch -> can_merge=False, lists web_shared.txt
+            s_bad, _, raw_bad = self._get("/api/members/check-merge?name=web-cm-conflict")
+            self.assertEqual(s_bad, 200)
+            data_bad = json.loads(raw_bad.decode("utf-8"))
+            self.assertFalse(data_bad["can_merge"])
+            self.assertIn("web_shared.txt", data_bad["conflicting_files"])
+        finally:
+            wm.cleanup("web-cm-ok", "worktree", wt_ok_str, br_ok)
+            wm.cleanup("web-cm-conflict", "worktree", wt_bad_str, br_bad)
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         try:

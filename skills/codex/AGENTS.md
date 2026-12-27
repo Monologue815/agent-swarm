@@ -1,10 +1,10 @@
-# OpenAI Codex App (macOS Desktop) & Codex CLI — Swarm Setup & `AGENTS.md` Template (`v0.6.0`)
+# OpenAI Codex App (macOS Desktop) & Codex CLI — Swarm Setup & `AGENTS.md` Template (`v0.7.0`)
 
 This guide covers:
 1. **Zero-configuration installation & `doctor` health check** for **both OpenAI Codex App (`Codex.app` on macOS)** and **Codex CLI (`codex`)**—from GitHub (`git clone` / `pipx` / `uvx`) or a local checkout.
-2. **Declarative `swarm.toml` + Structured Task DAG Pipelines (`[[tasks]]`)** where upstream `[done] [task:<id>]` completions automatically unblock and wake downstream workers.
-3. **Full `v0.6.0` Observability & Lifecycle**: SQLite FTS5 full-text `search` across messages & `.swarm/artifacts/`, per-worker turn telemetry (`stats` & `swarm://board/stats`), non-destructive board `compact`, and shareable single-file HTML/Markdown run reports (`export`).
-4. A ready-to-copy **`AGENTS.md`** template enabling `/swarm` in **MCP mode**, **Pure CLI mode (zero MCP)**, **Declarative `swarm.toml` + DAG mode**, and **Multi-Terminal `join` mode**.
+2. **Interactive Terminal `curses` TUI (`agent-swarm tui`)** & **Non-Destructive Pre-Merge Conflict Predictor (`agent-swarm check-merge <worker>`)**.
+3. **Full `v0.7.0` Capabilities**: Declarative `swarm.toml` + `[[tasks]]` DAG auto-unblock, SQLite FTS5 `search`, turn telemetry (`stats`), board `compact`, single-file HTML `export`, warm `fork`, live `SIGINT` `interrupt --steer`, 429 quota auto-failover, `supervise --notify`, and 6 MCP Resources.
+4. A ready-to-copy **`AGENTS.md`** template enabling `/swarm` in **MCP mode**, **Pure CLI mode (zero MCP)**, **Declarative `swarm.toml` + DAG mode**, and **Multi-Terminal `join` + `tui` mode**.
 
 ---
 
@@ -38,19 +38,20 @@ uvx --from git+https://github.com/Monologue815/agent-swarm.git agent-swarm insta
 
 ---
 
-## Part 3: Declarative `swarm.toml` + Task DAG + HTML Run Reports (`v0.6.0`)
+## Part 3: Terminal `curses` TUI & Pre-Merge Conflict Prediction (`v0.7.0`)
 
 ```bash
-# Launch from declarative swarm.toml (channels + workers + [[tasks]] DAG):
-agent-swarm config validate --file swarm.toml
-agent-swarm up --from-config swarm.toml
-agent-swarm task graph
+# Open the full-screen interactive curses TUI (ideal over SSH, tmux, or beside Codex.app!):
+# Hotkeys: [Tab] Channel  [w] Worker  [j/k] Scroll  [p] Post  [i] Steer  [m] Merge-Check  [q] Quit
+agent-swarm tui
 
-# Search board + offloaded artifacts via SQLite FTS5, inspect turn telemetry, compact chatter, and export HTML report:
-agent-swarm search "PKCE token"
-agent-swarm stats
-agent-swarm compact --keep-recent 20 --summary "Stage 1 archived"
-agent-swarm export --format html --output swarm-report.html
+# Or print an instant framed multi-pane snapshot board to stdout:
+agent-swarm tui --snapshot --width 110 --height 30
+
+# Predict 3-way Git merge conflicts in a temporary detached worktree (main repo stays 100% untouched!):
+# Exits 0 if clean, 2 if conflicting files are detected:
+agent-swarm check-merge api
+agent-swarm merge api && agent-swarm kill api
 ```
 
 ---
@@ -77,8 +78,8 @@ Check whether the `agent_swarm` MCP tools (`swarm`, `post_message`, `read_board`
      - **Built-in preset**: `swarm(action="preset", preset="codex-claude-cross"|"parallel-fullstack"|"review-council", task="...")`
      - **Custom roster + DAG**: `swarm(action="add", ...)` for workers/verifier, plus `swarm(action="task", op="create", task_id="...", title="...", assignee="...", verifier="...", depends_on=[...])`.
   4. Coordinate via `post_message`, `read_board(since=...)`, exact `#seq` point-reads `read_board(seqs=[4, 8])`, full-text search `read_board(query="...")` (`swarm(action="search", query="...")`), and `swarm_wait(since=<last_read_seq>, mentions_only=True)`.
-  5. Use `swarm(action="interrupt", name="...", brief="...")` to steer active workers mid-turn, `swarm(action="stats")` & `swarm(action="logs", name="...")` for telemetry/logs, `swarm(action="compact", keep_recent=20)` to archive old chatter while preserving `[done]` milestones, and `swarm(action="doctor", repair=True)` to self-heal stale state.
-  6. Review UI evidence via `swarm(action="timeline")`, inspect worktree changes via `swarm(action="diff", name="...")`, land via `swarm(action="merge", name="...")` BEFORE calling `swarm(action="kill", name="...")`, and export a shareable report via `swarm(action="export", format="html", output_path="swarm-report.html")` when requested.
+  5. Use `swarm(action="interrupt", name="...", brief="...")` to steer active workers mid-turn, `swarm(action="stats")` & `swarm(action="logs", name="...")` for telemetry/logs, `swarm(action="compact", keep_recent=20)` to archive old chatter, and `swarm(action="doctor", repair=True)` to self-heal stale state.
+  6. Always verify merge safety via `swarm(action="check_merge", name="...")` and `swarm(action="diff", name="...")`, review UI evidence via `swarm(action="timeline")`, land clean branches via `swarm(action="merge", name="...")` BEFORE calling `swarm(action="kill", name="...")`, and export `swarm-report.html` via `swarm(action="export", format="html", output_path="swarm-report.html")` when requested.
 
 - **Mode B — Pure Shell CLI Mode (Fallback when MCP is unavailable, or for unattended `supervise`)**:
   ```bash
@@ -93,12 +94,11 @@ Check whether the `agent_swarm` MCP tools (`swarm`, `post_message`, `read_board`
   agent-swarm task add "Build REST API" --id t-api --assignee api --verifier verifier --desc "Own src/api/. Commit in worktree."
   agent-swarm task add "Build UI Client" --id t-ui --assignee ui --verifier verifier --depends-on t-api --desc "Own src/ui/. Emit Screenshot: preview."
 
-  # Wait, search, inspect telemetry & diffs, merge worktrees, export HTML report, and tear down:
+  # Wait, inspect TUI snapshot / search / stats, run pre-merge conflict check, merge, and export report:
   agent-swarm wait --as coordinator --since 0 --timeout 300
-  agent-swarm search "REST API"
-  agent-swarm stats
-  agent-swarm diff api && agent-swarm merge api && agent-swarm kill api
-  agent-swarm diff ui && agent-swarm merge ui && agent-swarm kill ui
+  agent-swarm tui --snapshot
+  agent-swarm check-merge api && agent-swarm diff api && agent-swarm merge api && agent-swarm kill api
+  agent-swarm check-merge ui && agent-swarm diff ui && agent-swarm merge ui && agent-swarm kill ui
   agent-swarm export --format html --output swarm-report.html
   agent-swarm down
   ```
@@ -108,7 +108,7 @@ Check whether the `agent_swarm` MCP tools (`swarm`, `post_message`, `read_board`
 
 ## 2. Non-Negotiable Swarm Rules
 
-1. **Disjoint Ownership or Worktrees**: Never assign two `"inherit"` workers to edit the same file. Use `workspace="worktree"`, inspect `diff`, and always `merge` before `kill`.
+1. **Pre-Merge Check Before Landing Worktrees**: Always run `check_merge` + `diff` before `merge`, and always `merge` before `kill`.
 2. **Preserve `[task:<id>]` Tags**: Always echo `[task:<id>]` in `[done]` handoffs so downstream DAG tasks auto-unblock.
 3. **Steer & Repair, Don't Kill**: Redirect active workers with `interrupt` (`--steer`), migrate quota-limited workers with `model` (`--driver`), and heal crashed processes with `doctor --repair`.
 4. **Doorbell & Lean Context Discipline**: `@name` wakes that agent—never CC unnecessarily. Cite `#seq`, use `seqs` point-reads or `search`, and `compact` long boards.

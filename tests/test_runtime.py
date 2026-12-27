@@ -906,6 +906,69 @@ class TestAdaptersAndRunner(unittest.TestCase):
         self.assertNotIn("<script>alert('title')</script>", rep_html["content"])
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rep_html["content"])
 
+    def test_v070_non_destructive_check_merge_clean_and_conflicting(self) -> None:
+        shared_file = self.root / "shared.txt"
+        shared_file.write_text("line1\noriginal_line2\nline3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "shared.txt"], cwd=str(self.root), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Add shared.txt"], cwd=str(self.root), check=True, capture_output=True)
+
+        wm = WorkspaceManager(self.root)
+
+        # Case A: Clean non-conflicting worktree branch
+        wt_clean_str, br_clean = wm.prepare("clean-wt", mode="worktree")
+        wt_clean = Path(wt_clean_str)
+        (wt_clean / "clean_feature.py").write_text("CLEAN = True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "clean_feature.py"], cwd=str(wt_clean), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Add clean_feature.py"], cwd=str(wt_clean), check=True, capture_output=True)
+
+        # Case B: Conflicting worktree branch (edits same line of shared.txt as main repo)
+        wt_conf_str, br_conf = wm.prepare("conflict-wt", mode="worktree")
+        wt_conf = Path(wt_conf_str)
+        (wt_conf / "shared.txt").write_text("line1\nWORKER_CONFLICTING_EDIT\nline3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "shared.txt"], cwd=str(wt_conf), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Worker edit shared.txt"], cwd=str(wt_conf), check=True, capture_output=True)
+
+        # Diverging commit on main repo_root
+        shared_file.write_text("line1\nMAIN_REPO_EDIT\nline3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "shared.txt"], cwd=str(self.root), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Main edit shared.txt"], cwd=str(self.root), check=True, capture_output=True)
+
+        try:
+            chk_clean = wm.check_merge("clean-wt", br_clean, wt_clean_str, mode="worktree")
+            self.assertTrue(chk_clean["ok"])
+            self.assertTrue(chk_clean["can_merge"], f"Expected clean 3-way merge: {chk_clean}")
+            self.assertEqual(chk_clean["conflicting_files"], [])
+            self.assertGreaterEqual(chk_clean["commits_ahead"], 1)
+
+            insp_clean = wm.inspect_workspace("clean-wt", "worktree", wt_clean_str, br_clean)
+            self.assertIn("merge_check", insp_clean)
+            self.assertTrue(insp_clean["merge_check"]["can_merge"])
+
+            chk_conf = wm.check_merge("conflict-wt", br_conf, wt_conf_str, mode="worktree")
+            self.assertTrue(chk_conf["ok"])
+            self.assertFalse(chk_conf["can_merge"], f"Expected conflict prediction: {chk_conf}")
+            self.assertIn("shared.txt", chk_conf["conflicting_files"])
+            self.assertGreaterEqual(chk_conf["commits_ahead"], 1)
+            self.assertGreaterEqual(chk_conf["commits_behind"], 1)
+
+            # Non-destructive verification: main repo working tree and shared.txt must be 100% untouched!
+            porcelain = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(self.root),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            # Ignore untracked .swarm/ directory if present
+            tracked_dirty = [
+                ln for ln in porcelain.splitlines() if ln.strip() and not ln.strip().endswith(".swarm/") and ".swarm/" not in ln
+            ]
+            self.assertEqual(tracked_dirty, [], f"Main repo working tree polluted by check_merge: {porcelain}")
+            self.assertEqual(shared_file.read_text(encoding="utf-8"), "line1\nMAIN_REPO_EDIT\nline3\n")
+        finally:
+            wm.cleanup("clean-wt", "worktree", wt_clean_str, br_clean)
+            wm.cleanup("conflict-wt", "worktree", wt_conf_str, br_conf)
+
 
 if __name__ == "__main__":
     unittest.main()

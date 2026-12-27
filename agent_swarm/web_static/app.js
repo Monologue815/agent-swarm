@@ -60,6 +60,7 @@
     inspectorWorker: null,
     inspectorTab: "diff",
     inspectorDiffData: null,
+    inspectorMergeCheck: null,
     logPollTimer: null,
     logAutoScroll: true,
 
@@ -187,9 +188,11 @@
     inspectorDiffPane: document.getElementById("inspectorDiffPane"),
     inspectorLogsPane: document.getElementById("inspectorLogsPane"),
     diffSummaryPills: document.getElementById("diffSummaryPills"),
+    recheckMergeBtn: document.getElementById("recheckMergeBtn"),
     refreshDiffBtn: document.getElementById("refreshDiffBtn"),
     requestRevisionBtn: document.getElementById("requestRevisionBtn"),
     mergeWorktreeBtn: document.getElementById("mergeWorktreeBtn"),
+    mergeReadinessBanner: document.getElementById("mergeReadinessBanner"),
     diffInspectorBody: document.getElementById("diffInspectorBody"),
     logsMetaInfo: document.getElementById("logsMetaInfo"),
     liveLogPollToggle: document.getElementById("liveLogPollToggle"),
@@ -1411,11 +1414,17 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.inspectorInterruptBtn.disabled = st === "killed";
     el.applyModelSwitchBtn.disabled = st === "killed";
 
-    const canMerge = wsMode === "worktree" || wsMode === "branch";
-    el.mergeWorktreeBtn.disabled = !canMerge;
-    el.mergeWorktreeBtn.title = canMerge
-      ? `Merge ${member && member.branch_name ? member.branch_name : wsMode} into main repository`
-      : "Worker uses shared inherit workspace (no isolated branch to merge)";
+    const isIsolated = wsMode === "worktree" || wsMode === "branch";
+    const hasConflict =
+      state.inspectorMergeCheck &&
+      state.inspectorMergeCheck.worker === name &&
+      state.inspectorMergeCheck.can_merge === false;
+    el.mergeWorktreeBtn.disabled = !isIsolated || hasConflict;
+    el.mergeWorktreeBtn.title = !isIsolated
+      ? "Worker uses shared inherit workspace (no isolated branch to merge)"
+      : hasConflict
+      ? "3-way merge conflict predicted — click Request Rebase so the worker resolves conflicts first"
+      : `Merge ${member && member.branch_name ? member.branch_name : wsMode} into main repository`;
   }
 
   function openInspector(workerName, preferredTab, focusSteer) {
@@ -1451,10 +1460,100 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     if (isDiff) {
       stopLogPolling();
       loadWorkerDiff();
+      loadMergeCheck();
     } else {
       state.logAutoScroll = true;
       loadWorkerLogs();
       syncLogPolling();
+    }
+  }
+
+  function renderMergeCheckBanner(mc) {
+    const worker = state.inspectorWorker;
+    if (!mc || typeof mc !== "object" || !worker) {
+      el.mergeReadinessBanner.classList.add("hidden");
+      el.mergeReadinessBanner.innerHTML = "";
+      return;
+    }
+
+    const canMerge = mc.can_merge !== false;
+    const ahead = Number(mc.commits_ahead || 0);
+    const behind = Number(mc.commits_behind || 0);
+    const conflicts = Array.isArray(mc.conflicting_files) ? mc.conflicting_files : [];
+
+    el.mergeReadinessBanner.className =
+      "merge-readiness-slot " + (canMerge ? "merge-banner-ready" : "merge-banner-conflict");
+    el.mergeReadinessBanner.classList.remove("hidden");
+
+    if (canMerge) {
+      const strategy =
+        mc.mode === "inherit"
+          ? "Shared Inherit"
+          : mc.already_up_to_date
+          ? "Already Up-to-Date"
+          : mc.fast_forward
+          ? "Fast-Forward"
+          : "Clean 3-Way Merge";
+      el.mergeReadinessBanner.innerHTML = `
+        <div class="merge-banner-top">
+          <div class="merge-banner-badges">
+            <span class="check-badge check-ok">✓ Merge Ready</span>
+            <span class="meta-badge">${escapeHtml(strategy)}</span>
+            ${
+              mc.mode !== "inherit"
+                ? `<span class="meta-badge">${ahead} ahead · ${behind} behind</span>`
+                : ""
+            }
+            ${
+              mc.dirty_worker
+                ? `<span class="meta-badge badge-dirty">uncommitted worktree edits</span>`
+                : ""
+            }
+          </div>
+        </div>
+        ${mc.summary ? `<div class="merge-banner-summary">${escapeHtml(mc.summary)}</div>` : ""}
+      `;
+    } else {
+      const conflictChips = conflicts
+        .map((p) => `<span class="conflict-file-chip">✗ ${escapeHtml(p)}</span>`)
+        .join("");
+      el.mergeReadinessBanner.innerHTML = `
+        <div class="merge-banner-top">
+          <div class="merge-banner-badges">
+            <span class="check-badge check-error">⚠ Merge Conflict Predicted</span>
+            <span class="meta-badge">${ahead} ahead · ${behind} behind</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-xs btn-steer"
+            data-request-rebase="${escapeHtml(worker)}"
+            title="Prefill @${escapeHtml(worker)} rebase instruction in composer"
+          >
+            Request Rebase (@${escapeHtml(worker)})
+          </button>
+        </div>
+        <div class="merge-banner-summary">
+          ${escapeHtml(mc.summary || `3-way merge simulation found ${conflicts.length} conflicting file(s) against main.`)}
+        </div>
+        ${conflictChips ? `<div class="conflict-files-list">${conflictChips}</div>` : ""}
+      `;
+    }
+    syncInspectorHeader(false);
+  }
+
+  async function loadMergeCheck() {
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    try {
+      const data = await apiRequest(`/api/members/check-merge?name=${encodeURIComponent(worker)}`);
+      if (state.inspectorWorker !== worker) return;
+      state.inspectorMergeCheck = data;
+      renderMergeCheckBanner(data);
+    } catch (_) {
+      if (state.inspectorWorker === worker) {
+        state.inspectorMergeCheck = null;
+        el.mergeReadinessBanner.classList.add("hidden");
+      }
     }
   }
 
@@ -1640,7 +1739,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
         ingestMessage(res.audit_message, false);
       }
       showToast(res.summary || `Merged @${worker} into main repo`, "ok");
-      await loadWorkerDiff();
+      await Promise.all([loadWorkerDiff(), loadMergeCheck()]);
     } catch (err) {
       showToast(`Merge failed: ${err.message}`, "error");
     } finally {
@@ -2653,7 +2752,29 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.inspectorModelForm.addEventListener("submit", handleModelSwitchSubmit);
     el.tabBtnDiff.addEventListener("click", () => switchInspectorTab("diff"));
     el.tabBtnLogs.addEventListener("click", () => switchInspectorTab("logs"));
-    el.refreshDiffBtn.addEventListener("click", loadWorkerDiff);
+    el.recheckMergeBtn.addEventListener("click", () => {
+      loadMergeCheck();
+      loadWorkerDiff();
+    });
+    el.refreshDiffBtn.addEventListener("click", () => {
+      loadWorkerDiff();
+      loadMergeCheck();
+    });
+    el.mergeReadinessBanner.addEventListener("click", (e) => {
+      const rebaseBtn = e.target.closest("[data-request-rebase]");
+      if (rebaseBtn) {
+        const w = rebaseBtn.dataset.requestRebase;
+        const files =
+          state.inspectorMergeCheck && Array.isArray(state.inspectorMergeCheck.conflicting_files)
+            ? state.inspectorMergeCheck.conflicting_files.join(", ")
+            : "conflicting files";
+        closeInspector();
+        insertIntoComposer(
+          `@${w} Pre-merge check detected conflicts with main in: ${files}. Please merge/rebase main in your worktree, resolve conflicts, commit, and re-notify.`,
+          true
+        );
+      }
+    });
     el.mergeWorktreeBtn.addEventListener("click", handleMergeWorktree);
     el.requestRevisionBtn.addEventListener("click", handleRequestRevision);
     el.refreshLogsBtn.addEventListener("click", loadWorkerLogs);

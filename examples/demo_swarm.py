@@ -27,6 +27,7 @@ from agent_swarm.runner import (
     run_environment_diagnostics,
 )
 from agent_swarm.store import SwarmStore
+from agent_swarm.tui import render_tui_snapshot
 from agent_swarm.web_server import SwarmWebServer
 
 _TASK_TAG_RE = re.compile(r"\[task:([a-z0-9][a-z0-9_-]{0,31})\]")
@@ -44,13 +45,13 @@ def _wait_until(predicate, timeout: float = 10.0, interval: float = 0.05) -> boo
 def _write_demo_svg(svg_path: Path) -> Path:
     svg_path.parent.mkdir(parents=True, exist_ok=True)
     svg_content = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="96" viewBox="0 0 400 96">\n'
-        '  <rect width="400" height="96" rx="12" fill="#0f172a"/>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="420" height="96" viewBox="0 0 420 96">\n'
+        '  <rect width="420" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v0.6.0</text>\n"
+        "agent-swarm v0.7.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
-        "FTS5 Search • Telemetry • HTML Report • Task DAG</text>\n"
+        "Terminal TUI • Pre-Merge Predictor • FTS5 • Task DAG</text>\n"
         "</svg>\n"
     )
     svg_path.write_text(svg_content, encoding="utf-8")
@@ -137,13 +138,13 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
     try:
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v0.6.0 Live Demo — Search, Telemetry & Task DAG")
+        store.set_title("Agent Swarm v0.7.0 Live Demo — TUI, Search & Task DAG")
         plan = {
             "goal": {
-                "title": "Two-Stage Acyclic DAG Release + Full Observability",
+                "title": "Two-Stage Acyclic DAG Release + Terminal TUI & Observability",
                 "line": (
-                    "Demonstrate automatic DAG dispatch, external join, FTS5 full-text search, "
-                    "per-worker turn telemetry, standalone HTML report export, and System Doctor."
+                    "Demonstrate automatic DAG dispatch, external join, terminal TUI snapshot, "
+                    "FTS5 search, turn telemetry, HTML report export, and System Doctor."
                 ),
             },
             "threads": [
@@ -168,7 +169,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             creator="coordinator",
         )
 
-        # 3. Start Live Local Web Dashboard (SSE + FTS5 Search + Telemetry + Tasks/DAG)
+        # 3. Start Live Local Web Dashboard
         try:
             web_server = SwarmWebServer(store, host="127.0.0.1", port=0)
             web_url = web_server.start_in_thread()
@@ -177,7 +178,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             web_url = f"(localhost bind skipped: {exc})"
 
         print("=" * 76)
-        print("AGENT SWARM v0.6.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v0.7.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -237,7 +238,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         t2 = store.create_task(
             task_id="t-docs",
             title="Generate verified release notes after t-api completes",
-            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.6.0\\n",
+            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.7.0\\n",
             assignee="docs",
             verifier="verifier",
             channel="main",
@@ -266,7 +267,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         )
         reviewer_thread.start()
 
-        # 6. Start SwarmRunner — auto-dispatches DAG stages and records per-turn telemetry!
+        # 6. Start SwarmRunner — auto-dispatches DAG stages and records per-turn telemetry
         runner = SwarmRunner(
             store,
             repo_root=demo_dir,
@@ -311,8 +312,19 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channel="main",
         )
 
-        # 7. Render Task DAG, Roster, Transcript, #seq Point-Read, FTS5 Search,
-        #    Turn Telemetry, Standalone HTML Export, Timeline, swarm.toml & Doctor
+        # 7. Render Terminal TUI Snapshot (v0.7.0), Task DAG, FTS5 Search, Telemetry & HTML Export
+        tui_frame = render_tui_snapshot(
+            store,
+            selected_worker="backend",
+            width=100,
+            height=26,
+            repo_root=demo_dir,
+        )
+        if "backend" not in tui_frame or "reviewer" not in tui_frame:
+            raise RuntimeError(f"Expected roster members in TUI snapshot:\n{tui_frame}")
+        print("\nTERMINAL TUI CONSOLE SNAPSHOT (v0.7.0 render_tui_snapshot 100x26):")
+        print(tui_frame)
+
         dag_graph = store.build_task_graph()
         print("\nTASK DAG PIPELINE (build_task_graph — auto-unblocked & completed):")
         task_map = {t["id"]: t for t in dag_graph.get("tasks", [])}
@@ -329,11 +341,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
         channels = store.list_channels(include_archived=False)
         active_members = store.list_members(include_killed=False)
-        print("\nBOARD TRANSCRIPT:")
         all_messages = store.read_messages(since=0, channel="*", limit=500)
-        for msg in all_messages:
-            compact_text = " ".join(msg.text.splitlines())
-            print(f"  #{msg.seq:<3} [{msg.channel:<4}] {msg.sender:<12}: {compact_text}")
 
         t_api_final = store.get_task("t-api")
         assert t_api_final is not None and t_api_final.result_seq is not None
@@ -343,45 +351,26 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             raise RuntimeError(
                 f"Expected exact point-read seqs {target_seqs}, got {[m.seq for m in point_msgs]}"
             )
-        print(f"\nEXACT #SEQ POINT-READ (read_messages(seqs={target_seqs})):")
-        for msg in point_msgs:
-            first_line = msg.text.splitlines()[0] if msg.text else ""
-            print(f"  #{msg.seq:<3} [{msg.channel:<4}] {msg.sender:<12}: {first_line}")
 
-        # v0.6.0: Full-Text Search across Messages & Artifacts
         search_hits = store.search_messages("SERVICE_STATUS", include_artifacts=True)
         if not search_hits:
             raise RuntimeError("Expected search_messages('SERVICE_STATUS') to return hits.")
-        print(f"\nFULL-TEXT SEARCH (v0.6.0 search_messages('SERVICE_STATUS') -> {len(search_hits)} hit(s)):")
-        for hit in search_hits[:3]:
-            print(
-                f"  [{hit.get('kind')}] #{hit.get('seq')} @{hit.get('sender')} "
-                f"on #{hit.get('channel')}: {str(hit.get('snippet', '')).splitlines()[0][:90]}"
-            )
 
-        # v0.6.0: Per-Worker Turn Telemetry
         telemetry = store.get_telemetry_summary()
         if int(telemetry.get("total_turns", 0)) < 3:
             raise RuntimeError(f"Expected >=3 recorded worker turns in telemetry, got: {telemetry}")
-        print("\nWORKER TURN TELEMETRY (v0.6.0 get_telemetry_summary):")
-        print(
-            f"  Total Turns={telemetry['total_turns']} | OK={telemetry['ok_turns']} | "
-            f"Avg Latency={telemetry['avg_duration_ms']:.1f}ms | Output={telemetry['total_output_chars']} chars"
-        )
-        for w_name, w_stats in sorted(telemetry.get("by_worker", {}).items()):
-            print(
-                f"    @{w_name:<10} turns={w_stats.get('total_turns', w_stats.get('turns', 0))} "
-                f"ok={w_stats.get('ok_turns', 0)} avg_ms={w_stats.get('avg_duration_ms', 0):.1f}"
-            )
 
-        # v0.6.0: Shareable Single-File HTML Run Report Export
         report_file = demo_dir / "reports" / "swarm-report.html"
         exported = export_swarm_report(store, fmt="html", output_path=report_file)
         if not exported.get("ok") or not report_file.is_file() or "<html" not in exported.get("content", "").lower():
             raise RuntimeError(f"HTML report export failed: {exported}")
+
         print(
-            f"\nSTANDALONE HTML REPORT (v0.6.0 export_swarm_report): "
-            f"{exported['path']} ({exported['bytes']} bytes)"
+            f"\nOBSERVABILITY & EXPORT SUMMARY:\n"
+            f"  FTS5 Search Hits : {len(search_hits)} hit(s) for 'SERVICE_STATUS'\n"
+            f"  Turn Telemetry   : {telemetry['total_turns']} turns, {telemetry['ok_turns']} OK, "
+            f"avg {telemetry['avg_duration_ms']:.1f}ms\n"
+            f"  HTML Run Report  : {exported['path']} ({exported['bytes']} bytes)"
         )
 
         timeline_items = store.list_timeline_items()
@@ -392,7 +381,6 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         if not backend_log.get("exists") or not str(backend_log.get("content", "")).strip():
             raise RuntimeError(f"Expected captured turn log for 'backend', got: {backend_log}")
 
-        # Declarative `swarm.toml` Export & Round-Trip Validation (including [[tasks]])
         export_cfg = {
             "title": store.get_title(),
             "quota_fallback": store.get_meta("quota_fallback") or "claude,gemini",
@@ -444,7 +432,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages, 2/2 DAG tasks done, "
-            f"{telemetry['total_turns']} telemetry turns, HTML report & FTS5 search verified, 0 errors)."
+            f"TUI snapshot, FTS5 search & HTML report verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:
@@ -467,7 +455,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run a self-contained Agent Swarm v0.6.0 showcase (FTS5 search, telemetry, HTML export, Task DAG)."
+        description="Run a self-contained Agent Swarm v0.7.0 showcase (Terminal TUI, FTS5 search, telemetry, Task DAG)."
     )
     parser.add_argument(
         "--dir",

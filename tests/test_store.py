@@ -742,6 +742,28 @@ Keep 100% Python 3.9 compatibility."""
         after_msg = self.store.post_message("coordinator", "Fresh post after full compaction")
         self.assertGreater(after_msg.seq, comp2["summary_seq"])
 
+    def test_v070_get_board_digest_snapshot(self) -> None:
+        self.store.set_title("v0.7.0 TUI Digest Swarm")
+        self.store.create_channel("tui-ch", topic="TUI feed")
+        self.store.add_member("tui-worker", brief="Render terminal panes", driver="mock", channels=["tui-ch"])
+        self.store.create_task("t-tui", title="Build TUI", assignee="tui-worker")
+        self.store.record_turn_telemetry("tui-worker", "mock", ok=True, duration_ms=55, unread_count=1, output_chars=40)
+        self.store.post_message("coordinator", "Main board update", channel="main")
+        self.store.post_message("tui-worker", "[done] TUI pane ready", channel="tui-ch")
+
+        digest = self.store.get_board_digest(channel="*", message_limit=20)
+        self.assertEqual(digest["title"], "v0.7.0 TUI Digest Swarm")
+        self.assertEqual(digest["head_seq"], self.store.head_seq())
+        self.assertTrue(any(m["name"] == "tui-worker" for m in digest["members"]))
+        self.assertTrue(any(c["name"] == "tui-ch" for c in digest["channels"]))
+        self.assertIn("pending", digest["task_counts"])
+        self.assertGreaterEqual(digest["telemetry"]["total_turns"], 1)
+        self.assertIn("stalled", digest["stall"])
+        self.assertGreaterEqual(len(digest["messages"]), 2)
+
+        ch_digest = self.store.get_board_digest(channel="tui-ch", message_limit=10)
+        self.assertTrue(all(m["channel"] == "tui-ch" for m in ch_digest["messages"]))
+
 
 if __name__ == "__main__":
     unittest.main()

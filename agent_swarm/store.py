@@ -2451,3 +2451,44 @@ class SwarmStore:
             "archive_path": archive_path,
             "summary_seq": summary_msg.seq,
         }
+
+    # ------------------------------------------------------------------
+    # Single-Call TUI & Dashboard Digest Snapshot (v0.7.0)
+    # ------------------------------------------------------------------
+
+    def get_board_digest(
+        self,
+        *,
+        channel: Optional[str] = None,
+        message_limit: int = 80,
+    ) -> dict[str, Any]:
+        """Return a complete render-ready board, roster, DAG, telemetry, and message digest."""
+        head = self.head_seq()
+        cap = max(1, int(message_limit))
+        conn = self._get_conn()
+
+        if channel is not None and channel != "" and channel != "*":
+            norm_ch = validate_channel_name(channel)
+            msg_rows = conn.execute(
+                "SELECT * FROM messages WHERE channel = ? ORDER BY seq DESC LIMIT ?",
+                (norm_ch, cap),
+            ).fetchall()
+        else:
+            msg_rows = conn.execute(
+                "SELECT * FROM messages ORDER BY seq DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+
+        recent_messages = [self._row_to_message(r).to_dict() for r in reversed(msg_rows)]
+
+        return {
+            "title": self.get_title(),
+            "db_path": str(self.db_path),
+            "head_seq": head,
+            "members": [m.to_dict() for m in self.list_members(include_killed=True)],
+            "channels": [c.to_dict() for c in self.list_channels(include_archived=False)],
+            "task_counts": self.build_task_graph().get("counts", {}),
+            "telemetry": self.get_telemetry_summary(recent_limit=5),
+            "stall": self.detect_stall(),
+            "messages": recent_messages,
+        }

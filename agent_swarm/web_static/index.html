@@ -567,6 +567,9 @@
           <span class="meta-badge">Loading workspace...</span>
         </div>
         <div class="inspector-actions">
+          <button type="button" class="btn btn-xs btn-subtle" id="recheckMergeBtn" title="Simulate non-destructive 3-way pre-merge conflict check">
+            Re-check Merge
+          </button>
           <button type="button" class="btn btn-xs btn-subtle" id="refreshDiffBtn" title="Reload Git status & patch">
             Refresh
           </button>
@@ -578,6 +581,8 @@
           </button>
         </div>
       </div>
+
+      <div class="merge-readiness-slot hidden" id="mergeReadinessBanner"></div>
 
       <div class="inspector-scroll" id="diffInspectorBody"></div>
     </div>

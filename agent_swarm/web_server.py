@@ -405,6 +405,10 @@ class SwarmWebServer:
                     self._handle_member_diff(query)
                     return
 
+                if route == "/api/members/check-merge":
+                    self._handle_member_check_merge(query)
+                    return
+
                 if route == "/api/members/logs":
                     self._handle_member_logs(query)
                     return
@@ -691,6 +695,52 @@ class SwarmWebServer:
                     )
                     res.setdefault("workspace_mode", ws_mode)
                     res.setdefault("member_status", member.status)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_member_check_merge(self, query: Dict[str, List[str]]) -> None:
+                name = ((query.get("name") or [""])[0] or "").strip().lstrip("@")
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "Query parameter 'name' is required"})
+                    return
+
+                store = server_owner.store
+                member = store.get_member(name)
+                if member is None:
+                    self._send_json(404, {"ok": False, "error": f"Member not found: {name}"})
+                    return
+
+                repo_root = _resolve_repo_root(store, member)
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    try:
+                        res = dict(handler.handle_tool("swarm", {"action": "check_merge", "name": name}))
+                    except ValueError as tool_exc:
+                        if "check_merge" not in str(tool_exc):
+                            raise
+                        from agent_swarm.workspaces import WorkspaceManager
+
+                        wm = WorkspaceManager(repo_root)
+                        res = dict(
+                            wm.check_merge(
+                                member.name,
+                                member.branch_name,
+                                member.workspace_path,
+                                mode=member.workspace_mode or "inherit",
+                            )
+                        )
+                    res.setdefault("ok", True)
                     self._send_json(200, res)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})

@@ -1183,6 +1183,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional file path to write the report (prints to stdout when omitted).",
     )
 
+    # check-merge
+    p_check_merge = sub.add_parser(
+        "check-merge",
+        parents=[common],
+        help="Predict 3-way git worktree merge readiness and conflicting files non-destructively.",
+    )
+    p_check_merge.add_argument("name", help="Worker name.")
+
+    # tui
+    p_tui = sub.add_parser(
+        "tui",
+        parents=[common],
+        help="Launch interactive zero-dependency curses TUI console (or render a framed snapshot).",
+    )
+    p_tui.add_argument(
+        "--channel",
+        "-c",
+        default="*",
+        help="Initial channel filter ('*' for all channels).",
+    )
+    p_tui.add_argument(
+        "--worker",
+        "-w",
+        default=None,
+        help="Initial selected worker name in roster inspector.",
+    )
+    p_tui.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="Render a single box-drawn TUI frame to stdout and exit.",
+    )
+    p_tui.add_argument("--width", type=int, default=110, help="Snapshot width in columns (default: 110).")
+    p_tui.add_argument("--height", type=int, default=32, help="Snapshot height in rows (default: 32).")
+    p_tui.add_argument(
+        "--refresh",
+        type=float,
+        default=0.5,
+        help="Live refresh interval in seconds for interactive TUI (default: 0.5).",
+    )
+
     return parser
 
 
@@ -2591,6 +2631,67 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_merge(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool("swarm", {"action": "check_merge", "name": args.name})
+    can_merge = bool(res.get("can_merge", True))
+    if args.json_output:
+        _print_json(res)
+        return 0 if can_merge else 2
+
+    verdict = "READY TO MERGE" if can_merge else "CONFLICTS PREDICTED"
+    print(f"[{verdict}] @{res.get('worker', args.name)} ({res.get('branch_name') or res.get('mode', 'inherit')})")
+    print(
+        f"Commits: +{res.get('commits_ahead', 0)} ahead / -{res.get('commits_behind', 0)} behind | "
+        f"fast_forward={'yes' if res.get('fast_forward') else 'no'}"
+    )
+    if res.get("summary"):
+        print(f"Summary: {res['summary']}")
+
+    conflicts = res.get("conflicting_files") or []
+    if conflicts:
+        print(f"\nConflicting Files ({len(conflicts)}):")
+        for path_str in conflicts:
+            print(f"  - {path_str}")
+    return 0 if can_merge else 2
+
+
+def _cmd_tui(args: argparse.Namespace) -> int:
+    from agent_swarm.tui import render_tui_snapshot, run_curses_tui
+
+    store, handler, repo_root = _build_context(args, auto_daemon=False, auto_web=False)
+    if args.snapshot or not sys.stdin.isatty() or not sys.stdout.isatty():
+        snap = render_tui_snapshot(
+            store,
+            channel=args.channel,
+            selected_worker=args.worker,
+            width=args.width,
+            height=args.height,
+            repo_root=repo_root,
+        )
+        if args.json_output:
+            _print_json(
+                {
+                    "ok": True,
+                    "width": args.width,
+                    "height": args.height,
+                    "channel": args.channel,
+                    "snapshot": snap,
+                }
+            )
+        else:
+            print(snap)
+        return 0
+
+    return run_curses_tui(
+        store,
+        handler,
+        initial_channel=args.channel,
+        selected_worker=args.worker,
+        refresh_sec=args.refresh,
+    )
+
+
 # ----------------------------------------------------------------------
 # Entrypoint
 # ----------------------------------------------------------------------
@@ -2632,6 +2733,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "supervise": _cmd_supervise,
         "kill": _cmd_kill,
         "merge": _cmd_merge,
+        "check-merge": _cmd_check_merge,
         "diff": _cmd_diff,
         "logs": _cmd_logs,
         "preset": _cmd_preset,
@@ -2647,6 +2749,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "stats": _cmd_stats,
         "compact": _cmd_compact,
         "export": _cmd_export,
+        "tui": _cmd_tui,
     }
 
     fn = dispatch.get(args.subcommand)

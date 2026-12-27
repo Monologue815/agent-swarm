@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
@@ -34,7 +34,9 @@ __all__ = [
     "parse_swarm_config_text",
     "read_worker_log",
     "render_swarm_config_template",
+    "render_tui_snapshot",
     "resolve_db_path",
+    "run_curses_tui",
     "run_environment_diagnostics",
     "send_desktop_notification",
     "validate_member_name",
@@ -75,6 +77,10 @@ def __getattr__(name: str) -> Any:
         from agent_swarm.mcp_server import MCPServer
 
         return MCPServer
+    if name in ("render_tui_snapshot", "run_curses_tui"):
+        from agent_swarm import tui
+
+        return getattr(tui, name)
     if name == "WorkspaceManager":
         from agent_swarm.workspaces import WorkspaceManager
 

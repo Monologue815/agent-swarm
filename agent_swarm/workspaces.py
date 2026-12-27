@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -350,7 +351,7 @@ class WorkspaceManager:
             patch = patch[:max_patch_chars]
             truncated = True
 
-        return {
+        result: Dict[str, Any] = {
             "ok": True,
             "worker": worker_name,
             "mode": norm_mode,
@@ -364,6 +365,271 @@ class WorkspaceManager:
             "patch": patch,
             "truncated": truncated,
         }
+        if norm_mode in ("worktree", "branch"):
+            result["merge_check"] = self.check_merge(
+                worker_name,
+                branch_name,
+                str(ws_path),
+                mode=norm_mode,
+            )
+        return result
+
+    def check_merge(
+        self,
+        worker_name: str,
+        branch_name: Optional[str] = None,
+        workspace_path: Optional[str] = None,
+        *,
+        mode: str = "worktree",
+    ) -> Dict[str, Any]:
+        """Simulates a 3-way merge in a temporary detached worktree outside repo_root without touching HEAD or working files."""
+        norm_mode = (mode or "worktree").strip().lower()
+        if workspace_path:
+            ws_path = Path(workspace_path).expanduser().resolve()
+        elif norm_mode == "worktree":
+            ws_path = (self.repo_root / ".swarm" / "worktrees" / worker_name).resolve()
+        elif norm_mode == "branch":
+            ws_path = (self.repo_root / ".swarm" / "clones" / worker_name).resolve()
+        else:
+            ws_path = self.repo_root
+
+        repo_status_res = self._run_git(["status", "--porcelain"], cwd=self.repo_root, check=False)
+        repo_status_files = (
+            self._parse_porcelain_status(repo_status_res.stdout, ignore_swarm_dir=True)
+            if repo_status_res.returncode == 0
+            else []
+        )
+        dirty_repo = len(repo_status_files) > 0
+
+        if norm_mode == "inherit" or (not branch_name and ws_path == self.repo_root):
+            return {
+                "ok": True,
+                "worker": worker_name,
+                "mode": norm_mode,
+                "branch_name": branch_name,
+                "can_merge": True,
+                "fast_forward": True,
+                "already_up_to_date": True,
+                "dirty_worker": False,
+                "dirty_repo": dirty_repo,
+                "commits_ahead": 0,
+                "commits_behind": 0,
+                "conflicting_files": [],
+                "changed_files": [entry["path"] for entry in repo_status_files],
+                "summary": "Shared workspace (inherit); no branch merge required.",
+            }
+
+        eff_branch = branch_name or f"swarm/{worker_name}"
+        base_head = self._head_commit(self.repo_root)
+        if base_head is None:
+            return {
+                "ok": False,
+                "worker": worker_name,
+                "mode": norm_mode,
+                "branch_name": eff_branch,
+                "can_merge": False,
+                "fast_forward": False,
+                "already_up_to_date": False,
+                "dirty_worker": False,
+                "dirty_repo": dirty_repo,
+                "commits_ahead": 0,
+                "commits_behind": 0,
+                "conflicting_files": [],
+                "changed_files": [],
+                "summary": f"Repository {self.repo_root} has no commits yet.",
+            }
+
+        dirty_worker = False
+        worker_status_files: List[Dict[str, str]] = []
+        if ws_path.exists() and ws_path != self.repo_root:
+            ws_stat = self._run_git(["status", "--porcelain"], cwd=ws_path, check=False)
+            if ws_stat.returncode == 0:
+                worker_status_files = self._parse_porcelain_status(ws_stat.stdout, ignore_swarm_dir=False)
+                dirty_worker = len(worker_status_files) > 0
+
+        temp_ref: Optional[str] = None
+        try:
+            if ws_path.exists() and (ws_path / ".git").is_dir():
+                temp_ref = f"refs/swarm-check/{worker_name}-{os.getpid()}"
+                fetch_res = self._run_git(
+                    [
+                        "fetch",
+                        "--quiet",
+                        str(ws_path),
+                        f"+refs/heads/{eff_branch}:{temp_ref}",
+                    ],
+                    cwd=self.repo_root,
+                    check=False,
+                )
+                target_ref = temp_ref if fetch_res.returncode == 0 else f"refs/heads/{eff_branch}"
+            else:
+                target_ref = f"refs/heads/{eff_branch}"
+
+            ver_res = self._run_git(
+                ["rev-parse", "--verify", f"{target_ref}^{{commit}}"],
+                cwd=self.repo_root,
+                check=False,
+            )
+            if ver_res.returncode != 0:
+                return {
+                    "ok": False,
+                    "worker": worker_name,
+                    "mode": norm_mode,
+                    "branch_name": eff_branch,
+                    "can_merge": False,
+                    "fast_forward": False,
+                    "already_up_to_date": False,
+                    "dirty_worker": dirty_worker,
+                    "dirty_repo": dirty_repo,
+                    "commits_ahead": 0,
+                    "commits_behind": 0,
+                    "conflicting_files": [],
+                    "changed_files": [],
+                    "summary": f"Branch {eff_branch!r} does not exist in {self.repo_root}.",
+                }
+            target_sha = ver_res.stdout.strip()
+
+            ahead_res = self._run_git(
+                ["rev-list", "--count", f"HEAD..{target_sha}"],
+                cwd=self.repo_root,
+                check=False,
+            )
+            commits_ahead = (
+                int(ahead_res.stdout.strip())
+                if (ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit())
+                else 0
+            )
+            behind_res = self._run_git(
+                ["rev-list", "--count", f"{target_sha}..HEAD"],
+                cwd=self.repo_root,
+                check=False,
+            )
+            commits_behind = (
+                int(behind_res.stdout.strip())
+                if (behind_res.returncode == 0 and behind_res.stdout.strip().isdigit())
+                else 0
+            )
+
+            already_up_to_date = commits_ahead == 0 and not dirty_worker
+            fast_forward = commits_behind == 0 and commits_ahead > 0
+
+            conflicting_files: List[str] = []
+            changed_set = {entry["path"] for entry in worker_status_files if entry.get("path")}
+            merge_ok = True
+
+            if commits_ahead > 0:
+                branch_diff = self._run_git(
+                    ["diff", "--name-only", f"HEAD...{target_sha}"],
+                    cwd=self.repo_root,
+                    check=False,
+                )
+                if branch_diff.returncode == 0 and branch_diff.stdout:
+                    for ln in branch_diff.stdout.splitlines():
+                        if ln.strip():
+                            changed_set.add(ln.strip())
+
+                with tempfile.TemporaryDirectory(prefix="swarm_merge_check_") as tmp_base:
+                    sim_wt = Path(tmp_base) / "sim"
+                    try:
+                        self._run_git(
+                            ["worktree", "add", "--quiet", "--detach", str(sim_wt), "HEAD"],
+                            cwd=self.repo_root,
+                            check=True,
+                        )
+                        prefix = self._git_commit_prefix_args(sim_wt)
+                        merge_sim = self._run_git(
+                            [*prefix, "merge", "--no-commit", "--no-ff", target_sha],
+                            cwd=sim_wt,
+                            check=False,
+                        )
+                        u_res = self._run_git(
+                            ["diff", "--name-only", "--diff-filter=U"],
+                            cwd=sim_wt,
+                            check=False,
+                        )
+                        conflicts = {
+                            ln.strip()
+                            for ln in (u_res.stdout or "").splitlines()
+                            if ln.strip()
+                        }
+                        if merge_sim.returncode != 0 and not conflicts:
+                            sim_stat = self._run_git(["status", "--porcelain"], cwd=sim_wt, check=False)
+                            for s_line in (sim_stat.stdout or "").splitlines():
+                                if len(s_line) >= 4 and (
+                                    "U" in s_line[:2] or s_line[:2] in ("AA", "DD")
+                                ):
+                                    conflicts.add(s_line[3:].strip())
+                        conflicting_files = sorted(conflicts)
+                        merge_ok = merge_sim.returncode == 0 and len(conflicting_files) == 0
+
+                        staged_res = self._run_git(
+                            ["diff", "--cached", "--name-only"],
+                            cwd=sim_wt,
+                            check=False,
+                        )
+                        if staged_res.returncode == 0 and staged_res.stdout:
+                            for ln in staged_res.stdout.splitlines():
+                                if ln.strip():
+                                    changed_set.add(ln.strip())
+                    finally:
+                        if sim_wt.exists():
+                            self._run_git(["merge", "--abort"], cwd=sim_wt, check=False)
+                            self._run_git(
+                                ["worktree", "remove", "--force", str(sim_wt)],
+                                cwd=self.repo_root,
+                                check=False,
+                            )
+                            if sim_wt.exists():
+                                shutil.rmtree(sim_wt, ignore_errors=True)
+                        self._run_git(["worktree", "prune"], cwd=self.repo_root, check=False)
+
+            can_merge = merge_ok and len(conflicting_files) == 0
+            changed_files = sorted(changed_set)
+
+            if not can_merge:
+                files_desc = ", ".join(conflicting_files) if conflicting_files else "merge tree"
+                summary = (
+                    f"Merge conflict predicted on {eff_branch} "
+                    f"({commits_ahead} ahead, {commits_behind} behind) in: {files_desc}."
+                )
+            elif already_up_to_date:
+                summary = f"Branch {eff_branch} is already up to date with HEAD."
+            elif commits_ahead == 0 and dirty_worker:
+                summary = (
+                    f"Branch {eff_branch} has {len(worker_status_files)} uncommitted file(s) "
+                    "ready to auto-commit on merge."
+                )
+            elif fast_forward:
+                summary = f"Fast-forward merge ready ({commits_ahead} commit(s) ahead, 0 behind)."
+                if dirty_worker:
+                    summary += f" ({len(worker_status_files)} uncommitted worker file(s) present.)"
+            else:
+                summary = (
+                    f"Clean 3-way merge ready ({commits_ahead} commit(s) ahead, "
+                    f"{commits_behind} behind)."
+                )
+                if dirty_worker:
+                    summary += f" ({len(worker_status_files)} uncommitted worker file(s) present.)"
+
+            return {
+                "ok": True,
+                "worker": worker_name,
+                "mode": norm_mode,
+                "branch_name": eff_branch,
+                "can_merge": can_merge,
+                "fast_forward": fast_forward,
+                "already_up_to_date": already_up_to_date,
+                "dirty_worker": dirty_worker,
+                "dirty_repo": dirty_repo,
+                "commits_ahead": commits_ahead,
+                "commits_behind": commits_behind,
+                "conflicting_files": conflicting_files,
+                "changed_files": changed_files,
+                "summary": summary,
+            }
+        finally:
+            if temp_ref:
+                self._run_git(["update-ref", "-d", temp_ref], cwd=self.repo_root, check=False)
 
     def merge_workspace(
         self,
