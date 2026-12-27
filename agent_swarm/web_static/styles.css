@@ -2360,6 +2360,154 @@ kbd,
   padding-top: 4px;
 }
 
+/* v0.4 System Doctor & swarm.toml Modals */
+.doctor-summary-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.doctor-repaired-banner,
+.config-result-banner {
+  padding: 8px 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+}
+
+.banner-ok {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: var(--status-waiting-bg);
+  color: var(--status-waiting);
+}
+
+.banner-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: var(--status-working-bg);
+  color: var(--status-working);
+}
+
+.banner-error {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: var(--status-killed-bg);
+  color: var(--status-killed);
+}
+
+.doctor-checks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.doctor-check-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 11px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.doctor-check-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.doctor-check-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.check-badge {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  text-transform: uppercase;
+}
+
+.check-ok {
+  color: var(--status-waiting);
+  background: var(--status-waiting-bg);
+}
+
+.check-warn {
+  color: var(--status-working);
+  background: var(--status-working-bg);
+}
+
+.check-error {
+  color: var(--status-killed);
+  background: var(--status-killed-bg);
+}
+
+.doctor-check-detail {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.doctor-drivers-list {
+  display: flex;
+  flex-direction: column;
+  padding: 7px 10px;
+  gap: 5px;
+}
+
+.doctor-driver-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.doctor-driver-path {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.config-toml-textarea {
+  width: 100%;
+  min-height: 300px;
+  resize: vertical;
+  background: var(--bg-terminal);
+  color: #e2ecf9;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  outline: none;
+}
+
+.config-toml-textarea:focus {
+  border-color: var(--border-focus);
+}
+
 /* Toasts */
 .toast-container {
   position: fixed;

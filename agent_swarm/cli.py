@@ -18,6 +18,7 @@ from agent_swarm.mcp_server import MCPServer
 from agent_swarm.tools import (
     PRESETS,
     VALID_CHANNEL_OPS,
+    VALID_CONFIG_OPS,
     VALID_DRIVERS,
     SwarmToolHandler,
 )
@@ -552,6 +553,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_up.add_argument("--host", default="127.0.0.1", help="Web dashboard bind host.")
     p_up.add_argument("--port", type=int, default=0, help="Web dashboard port (0 = auto).")
+    p_up.add_argument(
+        "--from-config",
+        default=None,
+        help="Optional declarative swarm.toml file to apply on startup.",
+    )
 
     # down
     sub.add_parser(
@@ -998,6 +1004,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Configuration scope ('user' or 'project').",
     )
 
+    # doctor
+    p_doctor = sub.add_parser(
+        "doctor",
+        parents=[common],
+        help="Run environment, driver, Codex App, SQLite WAL, and daemon health checks.",
+    )
+    p_doctor.add_argument(
+        "--repair",
+        action="store_true",
+        help="Automatically clean stale daemon PIDs and reset crashed working workers.",
+    )
+
+    # config
+    p_config = sub.add_parser(
+        "config",
+        parents=[common],
+        help="Initialize, validate, apply, or export declarative swarm.toml configurations.",
+    )
+    p_config.add_argument(
+        "op",
+        choices=list(VALID_CONFIG_OPS),
+        help="Config operation: init, validate, apply, or export.",
+    )
+    p_config.add_argument(
+        "--file",
+        "-f",
+        default=None,
+        help="Path to swarm.toml file (defaults to <repo>/swarm.toml).",
+    )
+    p_config.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting an existing swarm.toml file on init or export.",
+    )
+
     return parser
 
 
@@ -1067,7 +1108,18 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_up(args: argparse.Namespace) -> int:
-    store, _, repo_root = _build_context(args, auto_daemon=False, auto_web=False)
+    store, cfg_handler, repo_root = _build_context(args, auto_daemon=False, auto_web=False)
+    applied_cfg: Optional[dict[str, Any]] = None
+    if getattr(args, "from_config", None):
+        applied_cfg = cfg_handler.handle_tool(
+            "swarm",
+            {
+                "action": "config",
+                "op": "apply",
+                "config_path": args.from_config,
+            },
+        )
+
     runner_pid: Optional[int] = None
     web_url: Optional[str] = None
     warnings: list[str] = []
@@ -1096,6 +1148,13 @@ def _cmd_up(args: argparse.Namespace) -> int:
         "web_url": web_url,
         "open_board": web_url or f"agent-swarm watch --db {store.db_path}",
     }
+    if applied_cfg is not None:
+        payload["applied_config"] = {
+            "path": applied_cfg.get("path"),
+            "added_workers": applied_cfg.get("added_workers", []),
+            "skipped_workers": applied_cfg.get("skipped_workers", []),
+            "created_channels": applied_cfg.get("created_channels", []),
+        }
     if warnings:
         payload["warnings"] = warnings
 
@@ -1103,6 +1162,11 @@ def _cmd_up(args: argparse.Namespace) -> int:
         _print_json(payload)
     else:
         print(f"Swarm DB:       {store.db_path}")
+        if applied_cfg is not None:
+            print(
+                f"Applied Config: {applied_cfg.get('path')} "
+                f"(+{len(applied_cfg.get('added_workers', []))} workers)"
+            )
         print(f"Runner PID:     {runner_pid or '(not running)'}")
         print(f"Web Dashboard:  {web_url or '(disabled or unavailable)'}")
         print(f"Terminal Watch: agent-swarm watch --db {shlex.quote(str(store.db_path))}")
@@ -1953,6 +2017,102 @@ def _cmd_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool(
+        "swarm",
+        {
+            "action": "doctor",
+            "repair": bool(args.repair),
+            "home_dir": str(_home_dir()),
+        },
+    )
+    if args.json_output:
+        _print_json(res)
+        return 0 if res.get("ok", True) else 1
+
+    py_ver = res.get("python_version") or "?"
+    sq_ver = res.get("sqlite_version") or "?"
+    overall = "HEALTHY" if res.get("ok", True) else "ISSUES DETECTED"
+    print(f"Agent Swarm Doctor [{overall}] (Python {py_ver}, SQLite {sq_ver})")
+    print()
+
+    rows: list[list[str]] = []
+    for chk in res.get("checks", []):
+        st = str(chk.get("status") or "ok").upper()
+        badge = f"[{st}]"
+        rows.append(
+            [
+                badge,
+                str(chk.get("id") or ""),
+                str(chk.get("summary") or ""),
+                str(chk.get("detail") or ""),
+            ]
+        )
+    if rows:
+        print(_format_table(["STATUS", "CHECK", "SUMMARY", "DETAIL"], rows))
+
+    repaired = res.get("repaired") or []
+    if repaired:
+        print(f"\nRepaired ({len(repaired)}):")
+        for item in repaired:
+            print(f"  - {item}")
+    return 0 if res.get("ok", True) else 1
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    op = str(args.op).strip().lower()
+    is_apply = op == "apply"
+    _, handler, _ = _build_context(
+        args,
+        auto_daemon=None if is_apply else False,
+        auto_web=None if is_apply else False,
+    )
+    tool_args: dict[str, Any] = {
+        "action": "config",
+        "op": op,
+        "overwrite": bool(args.overwrite),
+    }
+    if args.file:
+        tool_args["config_path"] = args.file
+    if op == "export":
+        tool_args["write"] = bool(args.file or args.overwrite)
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    if op == "init":
+        print(f"Initialized swarm configuration template at {res['path']}")
+    elif op == "validate":
+        cfg = res["config"]
+        w_cnt = len(cfg.get("workers") or [])
+        c_cnt = len(cfg.get("channels") or [])
+        print(
+            f"Valid swarm.toml ({res.get('path') or 'inline'}): "
+            f"title={cfg.get('title')!r}, channels={c_cnt}, workers={w_cnt}"
+        )
+    elif op == "apply":
+        added = res.get("added_workers") or []
+        skipped = res.get("skipped_workers") or []
+        print(f"Applied config ({res.get('path') or 'inline'}): {res.get('title')}")
+        print(
+            f"Workers: +{len(added)} added"
+            + (f" ({', '.join(added)})" if added else "")
+            + (f", {len(skipped)} existing skipped ({', '.join(skipped)})" if skipped else "")
+        )
+        print(f"Board:   {res.get('open_board')}")
+    elif op == "export":
+        if res.get("written") and res.get("path"):
+            print(f"Exported swarm configuration to {res['path']}")
+        else:
+            sys.stdout.write(str(res.get("toml") or ""))
+            if not str(res.get("toml") or "").endswith("\n"):
+                sys.stdout.write("\n")
+    return 0
+
+
 # ----------------------------------------------------------------------
 # Entrypoint
 # ----------------------------------------------------------------------
@@ -2002,6 +2162,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         "mcp": _cmd_mcp,
         "web": _cmd_web,
         "install": _cmd_install,
+        "doctor": _cmd_doctor,
+        "config": _cmd_config,
     }
 
     fn = dispatch.get(args.subcommand)

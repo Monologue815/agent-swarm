@@ -78,6 +78,17 @@
           <span>Presets</span>
         </button>
 
+        <button class="btn btn-sm btn-subtle mono" id="openConfigBtn" type="button" title="Export, validate, or apply declarative swarm.toml">
+          <span>swarm.toml</span>
+        </button>
+
+        <button class="btn btn-sm btn-subtle" id="openDoctorBtn" type="button" title="Run environment, driver, Codex App & daemon health diagnostics">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M1.5 8h3l1.8-4.5 3.2 9 2-4.5h3" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Doctor</span>
+        </button>
+
         <div class="join-copy-group">
           <input
             type="text"
@@ -503,6 +514,82 @@
         </div>
       </div>
       <div class="media-modal-body" id="mediaModalBody"></div>
+    </div>
+  </div>
+
+  <!-- System Doctor Diagnostics & Self-Repair Modal (v0.4) -->
+  <div class="modal-backdrop hidden" id="doctorModal">
+    <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="doctorModalTitle">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="doctorModalTitle">System Doctor &amp; Self-Repair</h3>
+          <p class="modal-subtitle">Environment, CLI driver binaries, Codex.app desktop config, SQLite WAL &amp; daemon health</p>
+        </div>
+        <div class="inspector-actions">
+          <button type="button" class="btn btn-xs btn-subtle" id="refreshDoctorBtn">Refresh</button>
+          <button type="button" class="btn btn-xs btn-merge" id="doctorRepairBtn" title="Clear dead daemon PIDs and reset orphaned crashed workers">
+            Self-Repair Stale State
+          </button>
+          <button class="btn-mini" id="closeDoctorModalBtn" type="button" title="Close (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="modal-body" id="doctorModalBody">
+        <div class="doctor-summary-bar" id="doctorSummaryBar">
+          <span class="meta-badge">Running diagnostics...</span>
+        </div>
+        <div class="doctor-repaired-banner hidden" id="doctorRepairedBanner"></div>
+        <div class="doctor-checks-list" id="doctorChecksList"></div>
+        <div class="diff-section-box">
+          <div class="diff-section-title">DISCOVERED CLI AGENT DRIVERS</div>
+          <div class="doctor-drivers-list" id="doctorDriversList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Declarative swarm.toml Export / Validate / Apply Modal (v0.4) -->
+  <div class="modal-backdrop hidden" id="configModal">
+    <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="configModalTitle">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="configModalTitle">Declarative Team Config (<code>swarm.toml</code>)</h3>
+          <p class="modal-subtitle">Export current swarm topology or validate &amp; idempotently apply a reproducible <code>swarm.toml</code></p>
+        </div>
+        <button class="btn-mini" id="closeConfigModalBtn" type="button" title="Close (Esc)">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="config-toolbar">
+          <div class="inspector-actions">
+            <button type="button" class="btn btn-xs btn-subtle" id="reloadExportTomlBtn" title="Generate TOML from live swarm state">
+              Export Current Swarm
+            </button>
+            <button type="button" class="btn btn-xs btn-subtle" id="copyConfigTomlBtn">
+              Copy TOML
+            </button>
+            <button type="button" class="btn btn-xs btn-subtle" id="downloadConfigTomlBtn">
+              Download swarm.toml
+            </button>
+          </div>
+          <div class="inspector-actions">
+            <button type="button" class="btn btn-xs btn-subtle" id="validateConfigBtn">
+              Validate
+            </button>
+            <button type="button" class="btn btn-xs btn-primary" id="applyConfigBtn">
+              Apply to Swarm
+            </button>
+          </div>
+        </div>
+
+        <div class="config-result-banner hidden" id="configResultBanner"></div>
+
+        <textarea
+          id="configTomlTextarea"
+          class="config-toml-textarea"
+          rows="16"
+          spellcheck="false"
+          placeholder="# Loading swarm.toml..."
+        ></textarea>
+      </div>
     </div>
   </div>
 

@@ -318,6 +318,55 @@ class TestSwarmWebServer(unittest.TestCase):
         self.assertEqual(updated_member.driver, "claude")
         self.assertEqual(self.store.get_meta("quota_fallback"), "claude,mock")
 
+    def test_v040_doctor_and_config_export_apply_endpoints(self) -> None:
+        # 1. GET /api/doctor & POST /api/doctor/repair
+        exited = subprocess.Popen([sys.executable, "-c", "pass"])
+        exited.wait(timeout=5)
+        self.store.add_member("web-wedged", brief="Stuck worker", mode="spawn", driver="mock")
+        self.store.update_member("web-wedged", status="working", pid=exited.pid)
+
+        status, _, raw_doc = self._get("/api/doctor")
+        self.assertEqual(status, 200)
+        doc = json.loads(raw_doc.decode("utf-8"))
+        self.assertIn("checks", doc)
+
+        r_status, r_doc = self._post_json("/api/doctor/repair", {})
+        self.assertEqual(r_status, 200, f"Web doctor repair failed: {r_doc}")
+        healed = self.store.get_member("web-wedged")
+        assert healed is not None
+        self.assertEqual(healed.status, "waiting")
+        self.assertIsNone(healed.pid)
+
+        # 2. GET /api/config/export
+        status, _, raw_exp = self._get("/api/config/export")
+        self.assertEqual(status, 200)
+        exp = json.loads(raw_exp.decode("utf-8"))
+        self.assertTrue(exp["ok"])
+        self.assertIn("web-worker", exp["toml"])
+
+        # 3. POST /api/config/apply: 400 on invalid TOML, 200 on valid TOML
+        bad_status, _ = self._post_json("/api/config/apply", {"op": "validate", "toml": "invalid = [1, 2"})
+        self.assertEqual(bad_status, 400)
+
+        good_toml = (
+            'title = "Web Applied Config"\n\n'
+            "[[channels]]\n"
+            'name = "web-cfg"\n'
+            'topic = "Applied from browser"\n\n'
+            "[[workers]]\n"
+            'name = "web-cfg-worker"\n'
+            'driver = "mock"\n'
+            'channels = ["web-cfg"]\n'
+            'brief = "Created from Web swarm.toml modal"\n'
+        )
+        ok_status, ok_resp = self._post_json(
+            "/api/config/apply",
+            {"op": "apply", "toml": good_toml, "auto_daemon": False},
+        )
+        self.assertIn(ok_status, (200, 201), f"Web config apply failed: {ok_resp}")
+        self.assertTrue(ok_resp.get("ok", True))
+        self.assertIsNotNone(self.store.get_member("web-cfg-worker"))
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         try:

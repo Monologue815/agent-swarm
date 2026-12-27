@@ -27,6 +27,8 @@ VALID_ACTIONS = (
     "preset",
     "interrupt",
     "timeline",
+    "doctor",
+    "config",
     "model",
     "kill",
     "title",
@@ -37,6 +39,8 @@ VALID_ACTIONS = (
 VALID_DRIVERS = ("codex", "claude", "gemini", "command", "mock", "external")
 VALID_WORKSPACES = ("inherit", "worktree", "branch")
 VALID_CHANNEL_OPS = ("create", "list", "subscribe", "unsubscribe", "archive")
+VALID_CONFIG_OPS = ("init", "validate", "apply", "export")
+VALID_ALL_OPS = tuple(dict.fromkeys(list(VALID_CHANNEL_OPS) + list(VALID_CONFIG_OPS)))
 
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -237,6 +241,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'preset' lists or launches a heterogeneous multi-agent team preset (e.g. 'codex-claude-cross'); "
             "'interrupt' soft-interrupts an active worker turn with SIGINT and optionally posts a '[steer]' redirection; "
             "'timeline' lists Screenshot and Artifact items posted across the board; "
+            "'doctor' runs environment, driver, Codex App, SQLite WAL, and stale daemon/worker health checks (with optional self-repair); "
+            "'config' initializes, validates, applies, or exports declarative swarm.toml configurations; "
             "'model' switches a member's model/driver (recording handoff memory across drivers) and configures quota_fallback; "
             "'kill' permanently stops a worker (or numbered group) and cleans up its isolated workspace; "
             "'title' gets or sets the swarm title; "
@@ -251,7 +257,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "merge, preset, interrupt, timeline, model, kill, title, channel, or plan."
+                        "merge, preset, interrupt, timeline, doctor, config, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -361,8 +367,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "op": {
                     "type": "string",
-                    "enum": list(VALID_CHANNEL_OPS),
-                    "description": "Channel sub-operation when action='channel': create, list, subscribe, unsubscribe, or archive.",
+                    "enum": list(VALID_ALL_OPS),
+                    "description": (
+                        "Sub-operation for action='channel' (create, list, subscribe, unsubscribe, archive) "
+                        "or action='config' (init, validate, apply, export)."
+                    ),
+                },
+                "repair": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Self-repair stale daemon PIDs and reset crashed workers on action='doctor'.",
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Path to swarm.toml file for action='config' (defaults to <repo_root>/swarm.toml).",
+                },
+                "toml_text": {
+                    "type": "string",
+                    "description": "Inline swarm.toml content for action='config' (op='validate' or 'apply').",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow overwriting config_path on action='config' (op='init' or 'export').",
                 },
                 "member": {
                     "type": "string",
@@ -711,6 +738,10 @@ class SwarmToolHandler:
             return self._action_interrupt(args)
         if action == "timeline":
             return self._action_timeline(args)
+        if action == "doctor":
+            return self._action_doctor(args)
+        if action == "config":
+            return self._action_config(args)
         if action == "model":
             return self._action_model(args)
         if action == "title":
@@ -1286,6 +1317,282 @@ class SwarmToolHandler:
             "channel": channel or "*",
             "items": items,
             "count": len(items),
+        }
+
+    def _action_doctor(self, args: dict[str, Any]) -> dict[str, Any]:
+        from agent_swarm.runner import run_environment_diagnostics
+
+        repair = bool(args.get("repair", False))
+        home_dir = args.get("home_dir")
+        diag = run_environment_diagnostics(
+            self.store,
+            self.repo_root,
+            repair=repair,
+            home_dir=home_dir,
+        )
+        resp = dict(diag)
+        resp.setdefault("ok", True)
+        resp["action"] = "doctor"
+        return resp
+
+    def _resolve_config_path(self, args: dict[str, Any]) -> tuple[Path, bool]:
+        raw_path = args.get("config_path") or args.get("file") or args.get("path")
+        explicit = raw_path is not None and str(raw_path).strip() != ""
+        if explicit:
+            candidate = Path(str(raw_path).strip()).expanduser()
+            if not candidate.is_absolute():
+                candidate = (self.repo_root / candidate).resolve()
+            else:
+                candidate = candidate.resolve()
+            return candidate, True
+        return (self.repo_root / "swarm.toml").resolve(), False
+
+    def _action_config(self, args: dict[str, Any]) -> dict[str, Any]:
+        from agent_swarm.protocol import (
+            dump_swarm_config_toml,
+            load_swarm_config,
+            parse_swarm_config_text,
+            render_swarm_config_template,
+        )
+
+        op = str(args.get("op") or "validate").strip().lower()
+        if op not in VALID_CONFIG_OPS:
+            raise ValueError(
+                f"Invalid config op {op!r}; expected one of {', '.join(VALID_CONFIG_OPS)}"
+            )
+
+        target_path, explicit_path = self._resolve_config_path(args)
+        overwrite = bool(args.get("overwrite", False))
+        raw_toml = (
+            args.get("toml_text")
+            if args.get("toml_text") is not None
+            else args.get("toml")
+        )
+
+        if op == "init":
+            if target_path.exists() and not overwrite:
+                raise ValueError(
+                    f"Config file already exists at {target_path}; pass overwrite=True (--overwrite) to replace it"
+                )
+            title = (
+                str(args.get("title") or self.store.get_title() or "Project Swarm").strip()
+                or "Project Swarm"
+            )
+            content = render_swarm_config_template(title=title)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(content, encoding="utf-8")
+            return {
+                "ok": True,
+                "action": "config",
+                "op": "init",
+                "path": str(target_path),
+                "toml": content,
+            }
+
+        if op == "validate":
+            if raw_toml is not None:
+                cfg = parse_swarm_config_text(str(raw_toml))
+                src_path: Optional[str] = None
+            else:
+                if not target_path.is_file():
+                    raise ValueError(f"Swarm config file not found: {target_path}")
+                cfg = load_swarm_config(target_path)
+                src_path = str(target_path)
+            return {
+                "ok": True,
+                "action": "config",
+                "op": "validate",
+                "path": src_path,
+                "config": cfg,
+            }
+
+        if op == "apply":
+            if raw_toml is not None:
+                cfg = parse_swarm_config_text(str(raw_toml))
+                src_path = None
+            else:
+                if not target_path.is_file():
+                    raise ValueError(f"Swarm config file not found: {target_path}")
+                cfg = load_swarm_config(target_path)
+                src_path = str(target_path)
+
+            if cfg.get("title"):
+                self.store.set_title(str(cfg["title"]))
+            if cfg.get("quota_fallback"):
+                self.store.set_meta("quota_fallback", str(cfg["quota_fallback"]))
+            if cfg.get("stall_timeout") is not None and float(cfg.get("stall_timeout") or 0) > 0:
+                self.store.set_meta("stall_timeout", str(cfg["stall_timeout"]))
+            if isinstance(cfg.get("plan"), dict):
+                self.store.set_plan(cfg["plan"])
+
+            existing_ch = {c.name: c for c in self.store.list_channels(include_archived=True)}
+            created_channels: list[str] = []
+            skipped_channels: list[str] = []
+            for ch_spec in cfg.get("channels") or []:
+                if not isinstance(ch_spec, dict):
+                    continue
+                ch_name = str(ch_spec.get("name") or "").strip().lstrip("#")
+                if not ch_name or ch_name == "main":
+                    continue
+                if ch_name in existing_ch:
+                    skipped_channels.append(ch_name)
+                else:
+                    rec = self.store.create_channel(
+                        ch_name,
+                        topic=str(ch_spec.get("topic") or ""),
+                        creator=self.caller,
+                    )
+                    existing_ch[ch_name] = rec
+                    created_channels.append(ch_name)
+
+            added_workers: list[str] = []
+            skipped_workers: list[str] = []
+            added_records: list[dict[str, Any]] = []
+
+            for w_spec in cfg.get("workers") or []:
+                if not isinstance(w_spec, dict):
+                    continue
+                w_name = str(w_spec.get("name") or "").strip()
+                if not w_name:
+                    continue
+                w_tasks = w_spec.get("tasks") if isinstance(w_spec.get("tasks"), list) and w_spec.get("tasks") else None
+                w_n = int(w_spec["n"]) if w_spec.get("n") is not None and int(w_spec["n"]) > 1 else None
+
+                common_add: dict[str, Any] = {
+                    "brief": str(w_spec.get("brief") or ""),
+                    "workspace": str(w_spec.get("workspace") or "inherit"),
+                }
+                if w_spec.get("driver"):
+                    common_add["driver"] = str(w_spec["driver"])
+                if w_spec.get("model"):
+                    common_add["model"] = str(w_spec["model"])
+                if w_spec.get("channels"):
+                    common_add["channels"] = list(w_spec["channels"])
+                if w_spec.get("fork"):
+                    common_add["fork"] = str(w_spec["fork"])
+
+                if w_tasks is not None:
+                    expanded = [
+                        (f"{w_name}-{idx}", self._combine_task_brief(str(slice_txt), common_add["brief"]))
+                        for idx, slice_txt in enumerate(w_tasks, start=1)
+                    ]
+                    if all(self.store.get_member(en) is None for en, _ in expanded):
+                        res = self._action_add(dict(common_add, name=w_name, tasks=[str(t) for t in w_tasks]))
+                        for rec_d in res.get("added", []):
+                            added_workers.append(rec_d["name"])
+                            added_records.append(rec_d)
+                    else:
+                        for en, eb in expanded:
+                            if self.store.get_member(en) is not None:
+                                skipped_workers.append(en)
+                            else:
+                                res = self._action_add(dict(common_add, name=en, brief=eb))
+                                for rec_d in res.get("added", []):
+                                    added_workers.append(rec_d["name"])
+                                    added_records.append(rec_d)
+                elif w_n is not None:
+                    expanded_names = [f"{w_name}-{idx}" for idx in range(1, w_n + 1)]
+                    if all(self.store.get_member(en) is None for en in expanded_names):
+                        res = self._action_add(dict(common_add, name=w_name, n=w_n))
+                        for rec_d in res.get("added", []):
+                            added_workers.append(rec_d["name"])
+                            added_records.append(rec_d)
+                    else:
+                        for en in expanded_names:
+                            if self.store.get_member(en) is not None:
+                                skipped_workers.append(en)
+                            else:
+                                res = self._action_add(dict(common_add, name=en))
+                                for rec_d in res.get("added", []):
+                                    added_workers.append(rec_d["name"])
+                                    added_records.append(rec_d)
+                else:
+                    if self.store.get_member(w_name) is not None:
+                        skipped_workers.append(w_name)
+                    else:
+                        res = self._action_add(dict(common_add, name=w_name))
+                        for rec_d in res.get("added", []):
+                            added_workers.append(rec_d["name"])
+                            added_records.append(rec_d)
+
+            svc = self._ensure_services()
+            return {
+                "ok": True,
+                "action": "config",
+                "op": "apply",
+                "path": src_path,
+                "title": self.store.get_title(),
+                "config": cfg,
+                "created_channels": created_channels,
+                "skipped_channels": skipped_channels,
+                "added_workers": added_workers,
+                "skipped_workers": skipped_workers,
+                "added": added_records,
+                "head_seq": self.store.head_seq(),
+                "runner_pid": svc["runner_pid"],
+                "web_url": svc["web_url"],
+                "open_board": svc["open_board"],
+            }
+
+        # op == "export"
+        raw_stall = self.store.get_meta("stall_timeout")
+        try:
+            stall_val = float(raw_stall) if raw_stall else 0.0
+        except ValueError:
+            stall_val = 0.0
+
+        export_channels = [
+            {"name": c.name, "topic": c.topic}
+            for c in self.store.list_channels(include_archived=False)
+            if c.name != "main"
+        ]
+        export_workers: list[dict[str, Any]] = []
+        for m in self.store.list_members(include_killed=False):
+            w_dict: dict[str, Any] = {
+                "name": m.name,
+                "driver": m.driver,
+                "workspace": m.workspace_mode,
+                "brief": m.brief,
+            }
+            if m.model:
+                w_dict["model"] = m.model
+            non_main = [ch for ch in (m.channels or []) if ch != "main"]
+            if non_main:
+                w_dict["channels"] = non_main
+            fork_meta = self.store.get_fork_info(m.name)
+            if isinstance(fork_meta, dict) and fork_meta.get("source"):
+                w_dict["fork"] = str(fork_meta["source"])
+            export_workers.append(w_dict)
+
+        export_cfg: dict[str, Any] = {
+            "title": self.store.get_title(),
+            "quota_fallback": self.store.get_meta("quota_fallback") or "",
+            "stall_timeout": stall_val,
+            "plan": self.store.get_plan(),
+            "channels": export_channels,
+            "workers": export_workers,
+        }
+        toml_str = dump_swarm_config_toml(export_cfg)
+
+        should_write = bool(args.get("write") or overwrite or explicit_path)
+        written_path: Optional[str] = None
+        if should_write:
+            if target_path.exists() and not overwrite:
+                raise ValueError(
+                    f"Config file already exists at {target_path}; pass overwrite=True (--overwrite) to replace it"
+                )
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(toml_str, encoding="utf-8")
+            written_path = str(target_path)
+
+        return {
+            "ok": True,
+            "action": "config",
+            "op": "export",
+            "path": written_path,
+            "written": written_path is not None,
+            "config": export_cfg,
+            "toml": toml_str,
         }
 
     def _unique_member_name(self, base_name: str) -> str:

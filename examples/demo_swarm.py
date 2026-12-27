@@ -13,8 +13,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from agent_swarm.protocol import MessageRecord, resolve_db_path
-from agent_swarm.runner import SwarmRunner, read_worker_log
+from agent_swarm.protocol import (
+    MessageRecord,
+    dump_swarm_config_toml,
+    parse_swarm_config_text,
+    resolve_db_path,
+)
+from agent_swarm.runner import (
+    SwarmRunner,
+    read_worker_log,
+    run_environment_diagnostics,
+)
 from agent_swarm.store import SwarmStore
 from agent_swarm.web_server import SwarmWebServer
 
@@ -43,9 +52,9 @@ def _write_demo_svg(svg_path: Path) -> Path:
         '  <rect width="360" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v0.3.0</text>\n"
+        "agent-swarm v0.4.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
-        "QA Verified • Timeline &amp; #seq Point-Read</text>\n"
+        "QA Verified • swarm.toml &amp; Doctor</text>\n"
         "</svg>\n"
     )
     svg_path.write_text(svg_content, encoding="utf-8")
@@ -117,13 +126,13 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
     try:
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v0.3.0 Live Demo — Native-Swarm Parity")
+        store.set_title("Agent Swarm v0.4.0 Live Demo — Declarative & Self-Healing Swarm")
         plan = {
             "goal": {
-                "title": "Modular Service, Visual Timeline & Native-Parity Showcase",
+                "title": "Modular Service, swarm.toml Config & Doctor Showcase",
                 "line": (
-                    "Demonstrate auto-spawned workers, external terminal join, #seq point-reads, "
-                    "SVG Screenshot timeline, live turn logs, and SSE Web Dashboard."
+                    "Demonstrate auto-spawned workers, external join, #seq point-reads, "
+                    "SVG timeline, declarative swarm.toml export, and System Doctor."
                 ),
             },
             "threads": [
@@ -153,7 +162,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             creator="coordinator",
         )
 
-        # 3. Start Live Local Web Dashboard (SSE + Timeline + Diff/Logs/Steer)
+        # 3. Start Live Local Web Dashboard (SSE + Doctor + swarm.toml + Timeline)
         try:
             web_server = SwarmWebServer(store, host="127.0.0.1", port=0)
             web_url = web_server.start_in_thread()
@@ -162,7 +171,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             web_url = f"(localhost bind skipped: {exc})"
 
         print("=" * 76)
-        print("AGENT SWARM v0.3.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v0.4.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -188,7 +197,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         store.add_member(
             "docs",
             brief=(
-                "write:RELEASE_NOTES.md:# Agent Swarm Demo v0.3.0\\n\n"
+                "write:RELEASE_NOTES.md:# Agent Swarm Demo v0.4.0\\n\n"
                 "Draft release notes in RELEASE_NOTES.md."
             ),
             mode="spawn",
@@ -199,7 +208,6 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         )
 
         # 5. Register External Joined Terminal (`reviewer`) & Auto-Spawned QA `verifier`
-        #    starting at current board head so they wake on actual peer handoffs
         store.join_member(
             "reviewer",
             driver="external",
@@ -298,7 +306,8 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channel="main",
         )
 
-        # 8. Render Plan, Channels, Roster, Transcript, #seq Point-Read, Visual Timeline & Live Logs
+        # 8. Render Plan, Channels, Roster, Transcript, #seq Point-Read, Timeline, Logs,
+        #    Declarative swarm.toml Export/Round-Trip, and System Doctor Diagnostics
         channels = store.list_channels(include_archived=False)
         print("\nPLAN OVERVIEW:")
         print(f"  Goal: {plan['goal']['title']} — {plan['goal']['line']}")
@@ -314,7 +323,8 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print("\nROSTER STATUS:")
         print(f"  {'NAME':<12} {'STATUS':<10} {'MODE':<10} {'DRIVER':<10} {'SEEN':<6} CHANNELS")
         print(f"  {'-' * 12} {'-' * 10} {'-' * 10} {'-' * 10} {'-' * 6} {'-' * 16}")
-        for m in store.list_members(include_killed=True):
+        active_members = store.list_members(include_killed=False)
+        for m in active_members:
             ch_list = ",".join(m.channels) if m.channels else "main"
             print(
                 f"  {m.name:<12} {m.status:<10} {m.mode:<10} "
@@ -333,7 +343,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             raise RuntimeError(
                 f"Expected exact point-read seqs {target_seqs}, got {[m.seq for m in point_msgs]}"
             )
-        print(f"\nEXACT #SEQ POINT-READ (v0.3.0 read_messages(seqs={target_seqs})):")
+        print(f"\nEXACT #SEQ POINT-READ (read_messages(seqs={target_seqs})):")
         for msg in point_msgs:
             first_line = msg.text.splitlines()[0] if msg.text else ""
             print(f"  #{msg.seq:<3} [{msg.channel:<4}] {msg.sender:<12}: {first_line}")
@@ -341,7 +351,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         timeline_items = store.list_timeline_items()
         if not timeline_items or not any(item.get("kind") == "screenshot" for item in timeline_items):
             raise RuntimeError(f"Expected screenshot item in timeline, got: {timeline_items}")
-        print("\nVISUAL SCREENSHOT & ARTIFACT TIMELINE (v0.3.0 list_timeline_items):")
+        print("\nVISUAL SCREENSHOT & ARTIFACT TIMELINE (list_timeline_items):")
         for item in timeline_items:
             print(
                 f"  #{item['seq']}[{item['index']}] ({item['kind']}) "
@@ -353,13 +363,58 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         if not backend_log.get("exists") or not str(backend_log.get("content", "")).strip():
             raise RuntimeError(f"Expected captured turn log for 'backend', got: {backend_log}")
         print(f"  Log File : {backend_log['log_path']} ({backend_log['lines']} line(s))")
-        for log_line in str(backend_log["content"]).strip().splitlines()[:8]:
+        for log_line in str(backend_log["content"]).strip().splitlines()[:6]:
             print(f"    {log_line}")
+
+        # v0.4.0: Declarative `swarm.toml` Export & Round-Trip Validation
+        export_cfg = {
+            "title": store.get_title(),
+            "quota_fallback": store.get_meta("quota_fallback") or "claude,gemini",
+            "stall_timeout": 120.0,
+            "plan": store.get_plan(),
+            "channels": [
+                {"name": c.name, "topic": c.topic}
+                for c in channels
+                if c.name != "main"
+            ],
+            "workers": [
+                {
+                    "name": m.name,
+                    "driver": m.driver,
+                    "workspace": m.workspace_mode,
+                    "channels": list(m.channels),
+                    "brief": m.brief or f"Role {m.name}",
+                }
+                for m in active_members
+                if m.mode == "spawn"
+            ],
+        }
+        toml_snapshot = dump_swarm_config_toml(export_cfg)
+        parsed_roundtrip = parse_swarm_config_text(toml_snapshot)
+        if len(parsed_roundtrip.get("workers", [])) != 3:
+            raise RuntimeError(f"Unexpected swarm.toml worker count: {parsed_roundtrip}")
+        print("\nDECLARATIVE CONFIG SNAPSHOT (v0.4.0 dump_swarm_config_toml round-trip OK):")
+        for toml_line in toml_snapshot.strip().splitlines()[:10]:
+            print(f"    {toml_line}")
+
+        # v0.4.0: Environment & Store Health Diagnostics (`doctor`)
+        diag = run_environment_diagnostics(
+            store=store,
+            repo_root=demo_dir,
+            repair=False,
+            home_dir=demo_dir,
+        )
+        if not diag.get("ok") or not diag.get("store_health", {}).get("ok"):
+            raise RuntimeError(f"Environment diagnostics reported error: {diag}")
+        print("\nSYSTEM DOCTOR DIAGNOSTICS (v0.4.0 run_environment_diagnostics):")
+        for chk in diag.get("checks", []):
+            badge = str(chk.get("status", "ok")).upper()
+            print(f"  [{badge:<4}] {chk.get('id', ''):<14}: {chk.get('summary', '')}")
 
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages, "
-            f"{len(timeline_items)} timeline item(s), exact #seq point-read & logs verified, 0 errors)."
+            f"{len(timeline_items)} timeline item(s), swarm.toml & doctor verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:
@@ -382,7 +437,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run a self-contained Agent Swarm v0.3.0 showcase (timeline, #seq point-read, logs, web UI)."
+        description="Run a self-contained Agent Swarm v0.4.0 showcase (swarm.toml, doctor, timeline, web UI)."
     )
     parser.add_argument(
         "--dir",

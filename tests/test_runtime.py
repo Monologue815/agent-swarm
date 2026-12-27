@@ -26,6 +26,7 @@ from agent_swarm.runner import (
     SwarmRunner,
     interrupt_member_process,
     read_worker_log,
+    run_environment_diagnostics,
 )
 from agent_swarm.store import SwarmStore
 from agent_swarm.workspaces import WorkspaceManager
@@ -724,6 +725,60 @@ class TestAdaptersAndRunner(unittest.TestCase):
         self.assertIsInstance(step_res, dict)
         run_res = sup.run_until_done(timeout=2.0, max_turns=3)
         self.assertIsInstance(run_res, dict)
+
+    def test_v040_environment_diagnostics_and_self_repair_doctor(self) -> None:
+        fake_home = self.root / "doctor_home"
+        fake_home.mkdir()
+
+        # Spawn a short-lived process and wait for exit so we have a guaranteed dead PID
+        exited_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        exited_proc.wait(timeout=5)
+        dead_pid = exited_proc.pid
+
+        # Simulate stale daemon metadata and a crashed working member stuck with dead_pid
+        self.store.set_meta("runner_pid", str(dead_pid))
+        self.store.set_meta("web_pid", str(dead_pid))
+        self.store.add_member("wedged-worker", brief="Was working before crash", mode="spawn", driver="mock")
+        self.store.update_member("wedged-worker", status="working", pid=dead_pid)
+
+        # Populate valid Codex desktop config + dual skills under fake_home
+        (fake_home / ".codex" / "skills" / "swarm").mkdir(parents=True)
+        (fake_home / ".agents" / "skills" / "swarm").mkdir(parents=True)
+        (fake_home / ".codex" / "config.toml").write_text(
+            '[mcp_servers.agent_swarm]\ncommand = "agent-swarm"\nargs = ["mcp"]\n\n'
+            '[mcp_servers.agent_swarm.env]\nPATH = "/opt/homebrew/bin:/usr/bin"\n',
+            encoding="utf-8",
+        )
+        (fake_home / ".codex" / "skills" / "swarm" / "SKILL.md").write_text("# Swarm\n", encoding="utf-8")
+        (fake_home / ".agents" / "skills" / "swarm" / "SKILL.md").write_text("# Swarm\n", encoding="utf-8")
+
+        diag_before = run_environment_diagnostics(
+            self.store,
+            repo_root=self.root,
+            repair=False,
+            home_dir=fake_home,
+        )
+        check_ids = {c["id"] for c in diag_before["checks"]}
+        for expected_id in ("python", "git", "drivers", "codex_desktop", "store", "daemons"):
+            self.assertIn(expected_id, check_ids)
+        codex_chk = next(c for c in diag_before["checks"] if c["id"] == "codex_desktop")
+        self.assertEqual(codex_chk["status"], "ok", f"Expected codex_desktop ok: {codex_chk}")
+
+        # Now run with repair=True and confirm wedged-worker and stale runner_pid are self-healed!
+        diag_repaired = run_environment_diagnostics(
+            self.store,
+            repo_root=self.root,
+            repair=True,
+            home_dir=fake_home,
+        )
+        self.assertTrue(diag_repaired["ok"], f"Doctor repair failed: {diag_repaired}")
+        self.assertGreaterEqual(len(diag_repaired["repaired"]), 1)
+
+        healed = self.store.get_member("wedged-worker")
+        assert healed is not None
+        self.assertEqual(healed.status, "waiting")
+        self.assertIsNone(healed.pid)
+        self.assertFalse(self.store.get_meta("runner_pid"))
 
 
 if __name__ == "__main__":

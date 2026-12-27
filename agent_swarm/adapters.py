@@ -248,6 +248,13 @@ class BaseAdapter:
     app_bundle_candidates: Sequence[str] = ()
     description: str = ""
 
+    @staticmethod
+    def _is_executable_file(path_str: str) -> bool:
+        try:
+            return os.path.isfile(path_str) and os.access(path_str, os.X_OK)
+        except OSError:
+            return False
+
     def resolve_binary_path(self) -> Optional[str]:
         gui_path = build_gui_safe_path()
         if self.env_override_var:
@@ -256,7 +263,7 @@ class BaseAdapter:
                 tokens = shlex.split(override)
                 if tokens:
                     first = os.path.expanduser(tokens[0])
-                    if os.path.isfile(first) and os.access(first, os.X_OK):
+                    if self._is_executable_file(first):
                         return first
                     found = shutil.which(first, path=gui_path)
                     if found:
@@ -269,7 +276,7 @@ class BaseAdapter:
 
         for raw_candidate in self.app_bundle_candidates:
             candidate = os.path.expanduser(raw_candidate)
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            if self._is_executable_file(candidate):
                 return candidate
 
         return None

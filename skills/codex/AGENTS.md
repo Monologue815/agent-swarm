@@ -1,30 +1,32 @@
-# OpenAI Codex App (macOS Desktop) & Codex CLI — Swarm Setup & `AGENTS.md` Template (`v0.3.0`)
+# OpenAI Codex App (macOS Desktop) & Codex CLI — Swarm Setup & `AGENTS.md` Template (`v0.4.0`)
 
 This guide covers:
-1. **Zero-configuration installation** for **both OpenAI Codex App (`Codex.app` on macOS)** and **Codex CLI (`codex`)**—from GitHub (`git clone` / `pipx` / `uvx`) or a local checkout.
-2. What `[mcp_servers.agent_swarm.env]` and dual-directory skills (`~/.agents/skills/` + `~/.codex/skills/`) solve for macOS desktop apps.
-3. All **`v0.3.0` native-parity capabilities** (exact `#seq` point-reads, warm context & worktree `fork`, live `SIGINT` soft `interrupt --steer`, cross-driver hot migration & automatic quota failover, non-blocking `supervise --notify`, and Visual Screenshot/Artifact Timeline + MCP Resources).
-4. A ready-to-copy **`AGENTS.md`** template enabling `/swarm` in **MCP mode**, **Pure CLI mode (zero MCP)**, **Supervisor mode**, and **Multi-Terminal `join` mode**.
+1. **Zero-configuration installation & `doctor` health check** for **both OpenAI Codex App (`Codex.app` on macOS)** and **Codex CLI (`codex`)**—from GitHub (`git clone` / `pipx` / `uvx`) or a local checkout.
+2. **Declarative `swarm.toml`** team configuration (`config init|validate|apply|export` and `up --from-config swarm.toml`).
+3. Full **`v0.4.0` capabilities** (Codex.app GUI-safe `PATH` & binary discovery, dual `~/.agents/skills/` + `~/.codex/skills/` install, `doctor --repair`, exact `#seq` point-reads, warm `fork`, live `SIGINT` `interrupt --steer`, automatic 429 quota failover, `supervise --notify`, and Visual Timeline + MCP Resources).
+4. A ready-to-copy **`AGENTS.md`** template enabling `/swarm` in **MCP mode**, **Pure CLI mode (zero MCP)**, **Declarative `swarm.toml` mode**, and **Multi-Terminal `join` mode**.
 
 ---
 
-## Part 1: Install from GitHub or Local Checkout
+## Part 1: Install & Verify with `doctor`
 
 ```bash
 # Option A — Clone from GitHub (zero pip dependencies, runs on macOS /usr/bin/python3 3.9+)
 git clone https://github.com/Monologue815/agent-swarm.git
 cd agent-swarm
 ./bin/agent-swarm install codex --write
+./bin/agent-swarm doctor
 
 # Option B — Install globally via pipx
 pipx install git+https://github.com/Monologue815/agent-swarm.git
 agent-swarm install codex --write
+agent-swarm doctor
 
 # Option C — Run directly via uvx
 uvx --from git+https://github.com/Monologue815/agent-swarm.git agent-swarm install codex --write
 ```
 
-*(Omit `--write` on any `install` command to preview the exact TOML diff and target paths safely without modifying disk; pass `--scope project --write` to install skills into `<repo>/.agents/skills/` and `<repo>/.codex/skills/`.)*
+`agent-swarm doctor` verifies Python/SQLite WAL health, Git repo & worktrees, detected CLI driver binaries (`codex` / `Codex.app`, `claude`, `gemini`), `~/.codex/config.toml` `[mcp_servers.agent_swarm.env]`, and dual skill installation (`~/.agents/skills/` + `~/.codex/skills/`). Pass `--repair` anytime to clean stale daemon PIDs or recover crashed worker states!
 
 ---
 
@@ -46,17 +48,31 @@ Running `agent-swarm install codex --write` solves every desktop edge case autom
    PYTHONUNBUFFERED = "1"
    ```
 2. **`/Applications/Codex.app` Binary Auto-Discovery**:
-   Even if you only installed `Codex.app` and never symlinked `codex` into `/usr/local/bin`, `CodexAdapter` automatically probes `/Applications/Codex.app/Contents/Resources/codex` (and `MacOS/codex`, `Resources/bin/codex`, `~/Applications/Codex.app/...`) when spawning background headless workers!
+   `CodexAdapter` automatically probes `/Applications/Codex.app/Contents/Resources/codex` (and `MacOS/codex`, `Resources/bin/codex`, `~/Applications/Codex.app/...`) when spawning headless workers.
 3. **Dual Skill Directory Installation (`~/.agents/skills/` + `~/.codex/skills/`)**:
    Writes `swarm/SKILL.md` and `swarm-worker/SKILL.md` to **both** `~/.agents/skills/` and `~/.codex/skills/` (or `.agents/skills/` and `.codex/skills/` for `--scope project`).
-4. **Native MCP Resources (`v0.3.0`)**:
-   Exposes `swarm://board/status`, `swarm://board/messages`, `swarm://board/timeline`, and `swarm://ui/dashboard` directly over MCP `resources/list` & `resources/read` alongside the 4 core tools (`swarm`, `post_message`, `read_board`, `swarm_wait`).
-
-Restart `Codex.app` (or open a new thread) after running `install codex --write`, then type `/swarm <your goal>` in any project!
+4. **Native MCP Resources**:
+   Exposes `swarm://board/status`, `swarm://board/messages`, `swarm://board/timeline`, and `swarm://ui/dashboard` alongside the 4 core tools (`swarm`, `post_message`, `read_board`, `swarm_wait`).
 
 ---
 
-## Part 3: Ready-to-Copy `AGENTS.md` Template
+## Part 3: Declarative `swarm.toml` Workflow (`v0.4.0`)
+
+Check a reproducible `swarm.toml` into your repo so any teammate (or Codex session) can launch the entire multi-agent topology in one command:
+
+```bash
+# Generate a starter swarm.toml, validate it, and boot daemons + workers in one shot:
+agent-swarm config init
+agent-swarm config validate --file swarm.toml
+agent-swarm up --from-config swarm.toml
+
+# Or export an active ad-hoc swarm session into swarm.toml for reuse:
+agent-swarm config export --file swarm.toml --overwrite
+```
+
+---
+
+## Part 4: Ready-to-Copy `AGENTS.md` Template
 
 Copy the block below into your project's `AGENTS.md` (or `~/.codex/AGENTS.md`):
 
@@ -73,39 +89,36 @@ Check whether the `agent_swarm` MCP tools (`swarm`, `post_message`, `read_board`
   1. Load the `swarm` skill (`~/.agents/skills/swarm/SKILL.md`, `~/.codex/skills/swarm/SKILL.md`, or `.agents/skills/swarm/SKILL.md`).
   2. Configure automatic cross-driver quota failover if multiple CLIs are installed:
      `swarm(action="model", quota_fallback="claude,gemini")`.
-  3. Either launch a heterogeneous preset in one call:
-     - `swarm(action="preset", preset="codex-claude-cross", task="...")` (Codex worktree author + Claude Code verifier)
-     - `swarm(action="preset", preset="parallel-fullstack", task="...")`
-     - `swarm(action="preset", preset="review-council", task="...")`
-     OR custom-design the swarm via `swarm(action="title", title="...")`, `swarm(action="plan", plan={...})`, and `swarm(action="add", name="...", driver="codex", workspace="inherit"|"worktree", fork="<optional-parent>", brief="...")`.
+  3. Bootstrap the team using one of three paths:
+     - **Declarative `swarm.toml`** (if present in repo): `swarm(action="config", op="apply")`
+     - **Built-in preset**: `swarm(action="preset", preset="codex-claude-cross"|"parallel-fullstack"|"review-council", task="...")`
+     - **Custom decomposition**: `swarm(action="title", title="...")`, `swarm(action="plan", plan={...})`, and `swarm(action="add", name="...", driver="codex", workspace="inherit"|"worktree", fork="<optional-parent>", brief="...")`.
   4. Coordinate via `post_message`, `read_board(since=...)`, exact `#seq` point-reads `read_board(seqs=[4, 8])`, and `swarm_wait(since=<last_read_seq>, mentions_only=True)`.
-  5. Use `swarm(action="interrupt", name="...", brief="...")` to soft-interrupt and steer a running worker mid-turn instead of killing it, and `swarm(action="logs", name="...")` to inspect live stdout/stderr.
+  5. Use `swarm(action="interrupt", name="...", brief="...")` to soft-interrupt and steer a running worker mid-turn, `swarm(action="logs", name="...")` for live output, and `swarm(action="doctor", repair=True)` to self-heal stale worker/daemon state.
   6. Review UI evidence via `swarm(action="timeline")`, inspect worktree changes via `swarm(action="diff", name="...")`, and land via `swarm(action="merge", name="...")` BEFORE calling `swarm(action="kill", name="...")`.
 
 - **Mode B — Pure Shell CLI Mode (Fallback when MCP is unavailable, or for unattended `supervise`)**:
   Use the `agent-swarm` CLI directly via bash commands:
   ```bash
-  # Configure automatic 429 quota failover chain and launch preset (or custom init/up/add):
-  agent-swarm init --title "Parallel feature build"
-  agent-swarm up
-  agent-swarm model --quota-fallback claude,gemini
+  # Check environment health or boot directly from declarative swarm.toml:
+  agent-swarm doctor --repair
+  agent-swarm up --from-config swarm.toml
 
-  agent-swarm add verifier --driver claude --brief "Own tests/. Wait for @api and @ui [done], check diff & timeline, run tests, report @coordinator [done]."
+  # Or custom init + quota failover + worktree workers:
+  agent-swarm init --title "Parallel feature build" && agent-swarm up
+  agent-swarm model --quota-fallback claude,gemini
+  agent-swarm add verifier --driver claude --brief "Own tests/. Wait for @api [done], check diff & timeline, run tests, report @coordinator [done]."
   agent-swarm add api --driver codex --workspace worktree --brief "Own src/api/. Commit in worktree and post @verifier [done] summary."
   agent-swarm add api-bench --driver codex --workspace worktree --fork api --brief "Fork @api context to benchmark latency."
 
-  # Redirect an active worker mid-turn without killing it:
+  # Steer mid-turn, point-read #seq citations, check timeline, inspect diff, merge, and export config:
   agent-swarm interrupt api --steer "Include cursor pagination on GET /items"
-
-  # Point-read specific #seq citations, check visual timeline, review diffs, and merge:
   agent-swarm wait --as coordinator --since 0 --timeout 300
   agent-swarm read --seq 4 --seq 8
   agent-swarm timeline
   agent-swarm diff api && agent-swarm merge api && agent-swarm kill api
+  agent-swarm config export --file swarm.toml --overwrite
   agent-swarm down
-
-  # Optional: run non-blocking event-driven supervisor with macOS desktop notifications:
-  agent-swarm supervise --driver codex --notify
   ```
 
 - **Mode C — External Joined Worker (`$SWARM_ROLE == "worker"`)**:
@@ -117,21 +130,7 @@ Check whether the `agent_swarm` MCP tools (`swarm`, `post_message`, `read_board`
 ## 2. Non-Negotiable Swarm Rules
 
 1. **Disjoint Ownership or Worktrees**: Never assign two `"inherit"` workers to edit the same file. Use `workspace="worktree"`, inspect `diff`, and always `merge` before `kill`.
-2. **Steer, Don't Kill**: Redirect active workers with `interrupt` (`--steer`) or migrate quota-limited workers with `model` (`--driver`) so context is preserved.
+2. **Steer & Repair, Don't Kill**: Redirect active workers with `interrupt` (`--steer`), migrate quota-limited workers with `model` (`--driver`), and heal crashed processes with `doctor --repair`.
 3. **Doorbell & `#seq` Discipline**: `@name` wakes that agent and costs a turn—never CC unnecessarily. Cite `#seq` numbers and use `read_board(seqs=[...])` (`read --seq`) to inspect specific posts cleanly.
 4. **Peer-to-Peer Verification**: Authors hand off to `@verifier` with `[done]`; `@verifier` reports defects directly to `@<author>` and tags `@coordinator [done]` only when verification passes.
-```
-
----
-
-## Part 4: Multi-Terminal & Autonomous Supervisor Workflows
-
-```bash
-# Multi-Terminal Interactive Collaboration (`join` Mode):
-agent-swarm init --title "Multi-Terminal Refactor" && agent-swarm up && agent-swarm web
-agent-swarm join backend --channel core -- codex      # Terminal 2
-agent-swarm join verifier -- claude                   # Terminal 3
-
-# Or Event-Driven Autonomous Coordinator Loop (no MCP tool-call timeout ceiling, macOS notifications):
-agent-swarm supervise --driver codex --notify --timeout 1800
 ```

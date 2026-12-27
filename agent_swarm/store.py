@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -1327,3 +1328,66 @@ class SwarmStore:
                     }
                 )
         return items
+
+    # ------------------------------------------------------------------
+    # Database Health Check (v0.4.0)
+    # ------------------------------------------------------------------
+
+    def health_check(self) -> dict[str, Any]:
+        """Inspect SQLite integrity, WAL mode, roster/channel counts, and dir writability."""
+        conn = self._get_conn()
+        try:
+            qc_rows = conn.execute("PRAGMA quick_check;").fetchall()
+            integrity = "; ".join(str(r[0]) for r in qc_rows) if qc_rows else "unknown"
+        except sqlite3.Error as exc:
+            integrity = f"error: {exc}"
+
+        try:
+            jm_row = conn.execute("PRAGMA journal_mode;").fetchone()
+            journal_mode = str(jm_row[0]).lower() if jm_row else "unknown"
+        except sqlite3.Error as exc:
+            journal_mode = f"error: {exc}"
+
+        db_exists = self.db_path.is_file()
+        db_size_bytes = int(self.db_path.stat().st_size) if db_exists else 0
+        head = self.head_seq()
+
+        member_counts: dict[str, int] = {
+            "waiting": 0,
+            "working": 0,
+            "stopped": 0,
+            "killed": 0,
+        }
+        status_rows = conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM members GROUP BY status"
+        ).fetchall()
+        for row in status_rows:
+            st = str(row["status"])
+            if st in member_counts:
+                member_counts[st] = int(row["cnt"])
+
+        ch_row = conn.execute("SELECT COUNT(*) AS cnt FROM channels").fetchone()
+        channel_count = int(ch_row["cnt"]) if ch_row is not None else 0
+
+        dirs_writable = True
+        for sub in ("artifacts", "logs"):
+            target_dir = self.db_path.parent / sub
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                if not os.access(str(target_dir), os.W_OK | os.X_OK):
+                    dirs_writable = False
+            except OSError:
+                dirs_writable = False
+
+        ok = bool(db_exists and integrity == "ok" and dirs_writable)
+        return {
+            "ok": ok,
+            "integrity": integrity,
+            "journal_mode": journal_mode,
+            "db_path": str(self.db_path),
+            "db_size_bytes": db_size_bytes,
+            "head_seq": head,
+            "member_counts": member_counts,
+            "channel_count": channel_count,
+            "dirs_writable": dirs_writable,
+        }

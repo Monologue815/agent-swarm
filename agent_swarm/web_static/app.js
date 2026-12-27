@@ -84,6 +84,8 @@
     stallBadge: document.getElementById("stallBadge"),
     stallBadgeText: document.getElementById("stallBadgeText"),
     openPresetsBtn: document.getElementById("openPresetsBtn"),
+    openConfigBtn: document.getElementById("openConfigBtn"),
+    openDoctorBtn: document.getElementById("openDoctorBtn"),
     joinNameInput: document.getElementById("joinNameInput"),
     copyJoinBtn: document.getElementById("copyJoinBtn"),
     copyJoinLabel: document.getElementById("copyJoinLabel"),
@@ -171,6 +173,27 @@
     mediaJumpMsgBtn: document.getElementById("mediaJumpMsgBtn"),
     closeMediaModalBtn: document.getElementById("closeMediaModalBtn"),
     mediaModalBody: document.getElementById("mediaModalBody"),
+
+    // Doctor Modal (v0.4)
+    doctorModal: document.getElementById("doctorModal"),
+    refreshDoctorBtn: document.getElementById("refreshDoctorBtn"),
+    doctorRepairBtn: document.getElementById("doctorRepairBtn"),
+    closeDoctorModalBtn: document.getElementById("closeDoctorModalBtn"),
+    doctorSummaryBar: document.getElementById("doctorSummaryBar"),
+    doctorRepairedBanner: document.getElementById("doctorRepairedBanner"),
+    doctorChecksList: document.getElementById("doctorChecksList"),
+    doctorDriversList: document.getElementById("doctorDriversList"),
+
+    // Config swarm.toml Modal (v0.4)
+    configModal: document.getElementById("configModal"),
+    closeConfigModalBtn: document.getElementById("closeConfigModalBtn"),
+    reloadExportTomlBtn: document.getElementById("reloadExportTomlBtn"),
+    copyConfigTomlBtn: document.getElementById("copyConfigTomlBtn"),
+    downloadConfigTomlBtn: document.getElementById("downloadConfigTomlBtn"),
+    validateConfigBtn: document.getElementById("validateConfigBtn"),
+    applyConfigBtn: document.getElementById("applyConfigBtn"),
+    configResultBanner: document.getElementById("configResultBanner"),
+    configTomlTextarea: document.getElementById("configTomlTextarea"),
 
     toastContainer: document.getElementById("toastContainer"),
   };
@@ -1347,6 +1370,196 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.presetsModal.classList.add("hidden");
   }
 
+  /* ---------- v0.4 System Doctor Modal ---------- */
+
+  function renderDoctorReport(report, wasRepairCall) {
+    const checks = Array.isArray(report.checks) ? report.checks : [];
+    const hasErr = checks.some((c) => c.status === "error") || report.ok === false;
+    const hasWarn = checks.some((c) => c.status === "warn");
+
+    const overallCls = hasErr ? "check-error" : hasWarn ? "check-warn" : "check-ok";
+    const overallText = hasErr
+      ? "ERRORS DETECTED"
+      : hasWarn
+      ? "HEALTHY WITH WARNINGS"
+      : "ALL SYSTEMS HEALTHY";
+
+    el.doctorSummaryBar.innerHTML = `
+      <span class="check-badge ${overallCls}">${overallText}</span>
+      ${report.python_version ? `<span class="meta-badge">Python ${escapeHtml(report.python_version)}</span>` : ""}
+      ${report.sqlite_version ? `<span class="meta-badge">SQLite ${escapeHtml(report.sqlite_version)}</span>` : ""}
+    `;
+
+    const repaired = Array.isArray(report.repaired) ? report.repaired : [];
+    if (repaired.length > 0) {
+      el.doctorRepairedBanner.className = "doctor-repaired-banner banner-ok";
+      el.doctorRepairedBanner.textContent = `Self-repaired (${repaired.length}): ${repaired.join(" · ")}`;
+      el.doctorRepairedBanner.classList.remove("hidden");
+    } else if (wasRepairCall) {
+      el.doctorRepairedBanner.className = "doctor-repaired-banner banner-ok";
+      el.doctorRepairedBanner.textContent = "Self-repair check complete: no stale daemon metadata or orphaned worker PIDs found.";
+      el.doctorRepairedBanner.classList.remove("hidden");
+    } else {
+      el.doctorRepairedBanner.classList.add("hidden");
+    }
+
+    el.doctorChecksList.innerHTML = checks
+      .map((c) => {
+        const st = c.status === "error" ? "error" : c.status === "warn" ? "warn" : "ok";
+        return `
+          <div class="doctor-check-card">
+            <div class="doctor-check-top">
+              <span class="doctor-check-title">
+                <span class="check-badge check-${st}">${escapeHtml(st)}</span>
+                <span>${escapeHtml(c.id || "check")} — ${escapeHtml(c.summary || "")}</span>
+              </span>
+            </div>
+            ${c.detail ? `<div class="doctor-check-detail">${escapeHtml(c.detail)}</div>` : ""}
+          </div>
+        `;
+      })
+      .join("");
+
+    const drivers = Array.isArray(report.drivers) ? report.drivers : [];
+    el.doctorDriversList.innerHTML = drivers.length
+      ? drivers
+          .map((d) => {
+            const avail = Boolean(d.available);
+            const name = d.driver || d.name || "driver";
+            const binPath = d.binary_path || d.command || (avail ? "built-in" : "not found on PATH");
+            return `
+              <div class="doctor-driver-row">
+                <span>
+                  <span class="check-badge ${avail ? "check-ok" : "check-warn"}">${avail ? "ready" : "missing"}</span>
+                  <strong>${escapeHtml(name)}</strong>
+                </span>
+                <span class="doctor-driver-path" title="${escapeHtml(binPath)}">${escapeHtml(binPath)}</span>
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="doctor-check-detail">No driver details returned.</div>`;
+  }
+
+  async function loadDoctorDiagnostics() {
+    el.doctorSummaryBar.innerHTML = `<span class="meta-badge">Running environment diagnostics...</span>`;
+    try {
+      const resp = await fetch("/api/doctor");
+      const data = await resp.json();
+      renderDoctorReport(data, false);
+    } catch (err) {
+      el.doctorSummaryBar.innerHTML = `<span class="check-badge check-error">Doctor error: ${escapeHtml(err.message)}</span>`;
+    }
+  }
+
+  async function runDoctorSelfRepair() {
+    el.doctorRepairBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/doctor/repair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = await resp.json();
+      renderDoctorReport(data, true);
+      const snap = await apiRequest("/api/state");
+      applyStateSnapshot(snap);
+      showToast("Completed Doctor self-repair pass", "ok");
+    } catch (err) {
+      showToast(`Repair failed: ${err.message}`, "error");
+    } finally {
+      el.doctorRepairBtn.disabled = false;
+    }
+  }
+
+  function openDoctorModal() {
+    el.doctorModal.classList.remove("hidden");
+    el.doctorRepairedBanner.classList.add("hidden");
+    loadDoctorDiagnostics();
+  }
+
+  function closeDoctorModal() {
+    el.doctorModal.classList.add("hidden");
+  }
+
+  /* ---------- v0.4 Declarative swarm.toml Modal ---------- */
+
+  function setConfigBanner(text, level) {
+    if (!text) {
+      el.configResultBanner.classList.add("hidden");
+      return;
+    }
+    const cls = level === "error" ? "banner-error" : level === "warn" ? "banner-warn" : "banner-ok";
+    el.configResultBanner.className = `config-result-banner ${cls}`;
+    el.configResultBanner.textContent = text;
+    el.configResultBanner.classList.remove("hidden");
+  }
+
+  async function loadExportedConfigToml() {
+    setConfigBanner("", "");
+    try {
+      const res = await apiRequest("/api/config/export");
+      el.configTomlTextarea.value = res.toml || "";
+    } catch (err) {
+      setConfigBanner(`Export failed: ${err.message}`, "error");
+    }
+  }
+
+  function openConfigModal() {
+    el.configModal.classList.remove("hidden");
+    loadExportedConfigToml();
+  }
+
+  function closeConfigModal() {
+    el.configModal.classList.add("hidden");
+  }
+
+  async function handleValidateOrApplyConfig(op) {
+    const toml = el.configTomlTextarea.value;
+    if (!toml.trim()) {
+      setConfigBanner("Enter or export a non-empty swarm.toml configuration first.", "error");
+      return;
+    }
+    el.validateConfigBtn.disabled = true;
+    el.applyConfigBtn.disabled = true;
+    try {
+      const res = await apiRequest("/api/config/apply", {
+        method: "POST",
+        body: { toml, op },
+      });
+      if (op === "validate") {
+        const cfg = res.config || {};
+        const wCount = Array.isArray(cfg.workers) ? cfg.workers.length : 0;
+        const cCount = Array.isArray(cfg.channels) ? cfg.channels.length : 0;
+        setConfigBanner(
+          `Valid swarm.toml · title="${cfg.title || ""}" · ${wCount} worker(s) · ${cCount} channel(s)`,
+          "ok"
+        );
+      } else {
+        const added = Array.isArray(res.added_workers) ? res.added_workers.length : 0;
+        const skipped = Array.isArray(res.skipped_workers) ? res.skipped_workers.length : 0;
+        setConfigBanner(
+          `Applied swarm.toml · added ${added} worker(s), skipped ${skipped} existing worker(s)`,
+          "ok"
+        );
+        const [snap, msgPayload] = await Promise.all([
+          apiRequest("/api/state"),
+          apiRequest(`/api/messages?since=${state.sseCursor}&channel=*&limit=300`),
+        ]);
+        applyStateSnapshot(snap);
+        for (const m of msgPayload.messages || []) {
+          ingestMessage(m, false);
+        }
+        showToast("Applied swarm.toml configuration", "ok");
+      }
+    } catch (err) {
+      setConfigBanner(err.message, "error");
+    } finally {
+      el.validateConfigBtn.disabled = false;
+      el.applyConfigBtn.disabled = false;
+    }
+  }
+
   /* ---------- Rendering: Message Board ---------- */
 
   function messageMatchesFilter(msg) {
@@ -1623,12 +1836,56 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       if (e.key === "Escape") {
         if (!el.mediaLightboxModal.classList.contains("hidden")) {
           closeMediaModal();
+        } else if (!el.doctorModal.classList.contains("hidden")) {
+          closeDoctorModal();
+        } else if (!el.configModal.classList.contains("hidden")) {
+          closeConfigModal();
         } else if (!el.presetsModal.classList.contains("hidden")) {
           closePresetsModal();
         } else if (state.inspectorOpen) {
           closeInspector();
         }
       }
+    });
+
+    // Doctor Modal events
+    el.openDoctorBtn.addEventListener("click", openDoctorModal);
+    el.closeDoctorModalBtn.addEventListener("click", closeDoctorModal);
+    el.refreshDoctorBtn.addEventListener("click", loadDoctorDiagnostics);
+    el.doctorRepairBtn.addEventListener("click", runDoctorSelfRepair);
+    el.doctorModal.addEventListener("click", (e) => {
+      if (e.target === el.doctorModal) closeDoctorModal();
+    });
+
+    // swarm.toml Config Modal events
+    el.openConfigBtn.addEventListener("click", openConfigModal);
+    el.closeConfigModalBtn.addEventListener("click", closeConfigModal);
+    el.reloadExportTomlBtn.addEventListener("click", loadExportedConfigToml);
+    el.validateConfigBtn.addEventListener("click", () => handleValidateOrApplyConfig("validate"));
+    el.applyConfigBtn.addEventListener("click", () => handleValidateOrApplyConfig("apply"));
+    el.configModal.addEventListener("click", (e) => {
+      if (e.target === el.configModal) closeConfigModal();
+    });
+    el.copyConfigTomlBtn.addEventListener("click", async () => {
+      const txt = el.configTomlTextarea.value;
+      try {
+        await navigator.clipboard.writeText(txt);
+      } catch (_) {
+        el.configTomlTextarea.select();
+        document.execCommand("copy");
+      }
+      showToast("Copied swarm.toml to clipboard", "ok");
+    });
+    el.downloadConfigTomlBtn.addEventListener("click", () => {
+      const blob = new Blob([el.configTomlTextarea.value || ""], { type: "application/toml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "swarm.toml";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
 
     // Media Lightbox events

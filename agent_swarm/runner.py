@@ -5,10 +5,12 @@ import concurrent.futures
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -16,6 +18,7 @@ from typing import Any, Dict, List, Optional, Union
 from agent_swarm.adapters import (
     PACKAGE_ROOT,
     AdapterResult,
+    build_gui_safe_path,
     get_adapter,
     is_quota_error,
     list_available_drivers,
@@ -203,6 +206,332 @@ def send_desktop_notification(
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _probe_web_health(web_url: str, timeout: float = 0.4) -> bool:
+    target = f"{web_url.rstrip('/')}/api/health"
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 200)) == 200
+    except Exception:
+        return False
+
+
+def run_environment_diagnostics(
+    store: Optional[SwarmStore] = None,
+    repo_root: Optional[Union[str, Path]] = None,
+    *,
+    repair: bool = False,
+    home_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Runs comprehensive environment, driver, Codex desktop, SQLite, and daemon diagnostics with optional self-repair."""
+    resolved_home = (
+        Path(home_dir).expanduser().resolve()
+        if home_dir is not None
+        else Path.home().resolve()
+    )
+    if repo_root is not None:
+        resolved_repo = Path(repo_root).expanduser().resolve()
+    elif store is not None:
+        resolved_repo = _infer_repo_root(store.db_path)
+    else:
+        resolved_repo = Path.cwd().resolve()
+
+    checks: List[Dict[str, Any]] = []
+    repaired: List[str] = []
+
+    # 1. Python & SQLite check
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    sq_ver = sqlite3.sqlite_version
+    py_ok = (sys.version_info.major, sys.version_info.minor) >= (3, 9)
+    checks.append(
+        {
+            "id": "python",
+            "status": "ok" if py_ok else "error",
+            "summary": f"Python {py_ver} (SQLite {sq_ver})",
+            "detail": f"executable={sys.executable}",
+        }
+    )
+
+    # 2. Git & worktrees check
+    git_env = dict(os.environ)
+    git_env["PATH"] = build_gui_safe_path(existing_path=git_env.get("PATH", ""))
+    git_bin = shutil.which("git", path=git_env["PATH"])
+    if not git_bin:
+        checks.append(
+            {
+                "id": "git",
+                "status": "error",
+                "summary": "git executable not found on PATH",
+                "detail": f"PATH={git_env['PATH']}",
+            }
+        )
+    else:
+        ver_proc = subprocess.run(
+            [git_bin, "--version"],
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        git_ver = (ver_proc.stdout or ver_proc.stderr or "git").strip().splitlines()[0]
+        inside_repo = False
+        has_name = False
+        has_email = False
+        if resolved_repo.exists():
+            in_res = subprocess.run(
+                [git_bin, "rev-parse", "--is-inside-work-tree"],
+                cwd=str(resolved_repo),
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            inside_repo = in_res.returncode == 0 and in_res.stdout.strip() == "true"
+            name_res = subprocess.run(
+                [git_bin, "config", "--get", "user.name"],
+                cwd=str(resolved_repo),
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            email_res = subprocess.run(
+                [git_bin, "config", "--get", "user.email"],
+                cwd=str(resolved_repo),
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            has_name = name_res.returncode == 0 and bool(name_res.stdout.strip())
+            has_email = email_res.returncode == 0 and bool(email_res.stdout.strip())
+
+        wt_root = resolved_repo / ".swarm" / "worktrees"
+        wt_count = (
+            len([p for p in wt_root.iterdir() if p.is_dir()])
+            if wt_root.is_dir()
+            else 0
+        )
+        checks.append(
+            {
+                "id": "git",
+                "status": "ok" if inside_repo else "warn",
+                "summary": f"{git_ver}; git_repo={'yes' if inside_repo else 'no'}, active_worktrees={wt_count}",
+                "detail": (
+                    f"repo_root={resolved_repo}, "
+                    f"identity={'configured' if (has_name and has_email) else 'fallback'}"
+                ),
+            }
+        )
+
+    # 3. CLI Agent Drivers check
+    drivers = list_available_drivers()
+    avail_drivers = [d for d in drivers if d.get("available")]
+    checks.append(
+        {
+            "id": "drivers",
+            "status": "ok" if avail_drivers else "error",
+            "summary": (
+                f"{len(avail_drivers)}/{len(drivers)} drivers available "
+                f"({', '.join(str(d['driver']) for d in avail_drivers)})"
+            ),
+            "detail": "; ".join(
+                f"{d['driver']}={d.get('binary_path') or 'missing'}" for d in drivers
+            ),
+        }
+    )
+
+    # 4. Codex Desktop / CLI MCP & dual-skills integration check (sandbox PermissionError-safe)
+    codex_cfg = resolved_home / ".codex" / "config.toml"
+    has_mcp = False
+    has_env_path = False
+    has_codex_skill = False
+    has_agents_skill = False
+    codex_probe_err: Optional[str] = None
+    try:
+        if codex_cfg.is_file():
+            cfg_text = codex_cfg.read_text(encoding="utf-8", errors="replace")
+            has_mcp = "[mcp_servers.agent_swarm]" in cfg_text
+            has_env_path = "[mcp_servers.agent_swarm.env]" in cfg_text and "PATH" in cfg_text
+    except OSError as exc:
+        codex_probe_err = str(exc)
+
+    try:
+        has_codex_skill = (resolved_home / ".codex" / "skills" / "swarm" / "SKILL.md").is_file()
+    except OSError as exc:
+        codex_probe_err = codex_probe_err or str(exc)
+
+    try:
+        has_agents_skill = (resolved_home / ".agents" / "skills" / "swarm" / "SKILL.md").is_file()
+    except OSError as exc:
+        codex_probe_err = codex_probe_err or str(exc)
+
+    codex_ready = has_mcp and has_env_path and has_codex_skill and has_agents_skill
+    codex_detail = (
+        f"home={resolved_home}, mcp_section={has_mcp}, gui_env_path={has_env_path}, "
+        f"codex_skill={has_codex_skill}, agents_skill={has_agents_skill}"
+    )
+    if codex_probe_err:
+        codex_detail += f", probe_note={codex_probe_err}"
+    checks.append(
+        {
+            "id": "codex_desktop",
+            "status": "ok" if codex_ready else "warn",
+            "summary": (
+                "Codex MCP + GUI PATH + dual skills configured"
+                if codex_ready
+                else "Codex desktop config incomplete (run: agent-swarm install codex --write)"
+            ),
+            "detail": codex_detail,
+        }
+    )
+
+    # 5. Store SQLite health check
+    store_health: Optional[Dict[str, Any]] = None
+    if store is not None:
+        if hasattr(store, "health_check"):
+            store_health = store.health_check()
+        else:
+            store_health = {
+                "ok": True,
+                "integrity": "ok",
+                "journal_mode": "wal",
+                "db_path": str(store.db_path),
+                "db_size_bytes": store.db_path.stat().st_size if store.db_path.exists() else 0,
+                "head_seq": store.head_seq(),
+                "member_counts": {},
+                "channel_count": len(store.list_channels()),
+                "dirs_writable": True,
+            }
+        store_ok = bool(store_health.get("ok", False))
+        checks.append(
+            {
+                "id": "store",
+                "status": "ok" if store_ok else "error",
+                "summary": (
+                    f"SQLite {store_health.get('journal_mode', 'wal')} "
+                    f"integrity={store_health.get('integrity', 'unknown')} "
+                    f"(head #{store_health.get('head_seq', 0)})"
+                ),
+                "detail": (
+                    f"db_path={store_health.get('db_path', store.db_path)}, "
+                    f"dirs_writable={store_health.get('dirs_writable', True)}"
+                ),
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "store",
+                "status": "warn",
+                "summary": "No SwarmStore attached",
+                "detail": "Pass a SwarmStore or --db to verify SQLite WAL integrity.",
+            }
+        )
+
+    # 6. Daemons & Orphaned Working Members check (+ self-repair when repair=True)
+    if store is None:
+        checks.append(
+            {
+                "id": "daemons",
+                "status": "warn",
+                "summary": "No SwarmStore attached for daemon inspection",
+                "detail": "",
+            }
+        )
+    else:
+        stale_issues: List[str] = []
+
+        raw_runner_pid = store.get_meta("runner_pid")
+        runner_alive = bool(
+            raw_runner_pid and raw_runner_pid.isdigit() and _is_pid_alive(int(raw_runner_pid))
+        )
+        if raw_runner_pid and not runner_alive:
+            if repair:
+                store.set_meta("runner_pid", None)
+                repaired.append(f"cleared dead runner_pid ({raw_runner_pid})")
+                raw_runner_pid = None
+            else:
+                stale_issues.append(f"dead runner_pid={raw_runner_pid}")
+
+        raw_web_pid = store.get_meta("web_pid")
+        raw_web_url = store.get_meta("web_url")
+        web_alive = bool(
+            raw_web_pid and raw_web_pid.isdigit() and _is_pid_alive(int(raw_web_pid))
+        )
+        if raw_web_pid and not web_alive:
+            if repair:
+                store.set_meta("web_pid", None)
+                repaired.append(f"cleared dead web_pid ({raw_web_pid})")
+                raw_web_pid = None
+                if raw_web_url and not _probe_web_health(raw_web_url):
+                    store.set_meta("web_url", None)
+                    repaired.append(f"cleared unreachable web_url ({raw_web_url})")
+                    raw_web_url = None
+            else:
+                stale_issues.append(f"dead web_pid={raw_web_pid}")
+        elif raw_web_url and not web_alive and not _probe_web_health(raw_web_url):
+            if repair:
+                store.set_meta("web_url", None)
+                repaired.append(f"cleared unreachable web_url ({raw_web_url})")
+                raw_web_url = None
+            else:
+                stale_issues.append(f"unreachable web_url={raw_web_url}")
+
+        for m in store.list_members(include_killed=False):
+            if m.mode == "spawn" and m.status == "working" and m.pid is not None:
+                if not _is_pid_alive(int(m.pid)):
+                    if repair:
+                        store.update_member(m.name, status="waiting", pid=None)
+                        repaired.append(
+                            f"reset orphaned working member {m.name} (dead pid={m.pid}) to waiting"
+                        )
+                    else:
+                        stale_issues.append(
+                            f"orphaned working member {m.name} (dead pid={m.pid})"
+                        )
+
+        if stale_issues:
+            checks.append(
+                {
+                    "id": "daemons",
+                    "status": "warn",
+                    "summary": f"{len(stale_issues)} stale daemon/worker entry(ies) detected (run doctor --repair)",
+                    "detail": "; ".join(stale_issues),
+                }
+            )
+        elif repaired:
+            checks.append(
+                {
+                    "id": "daemons",
+                    "status": "ok",
+                    "summary": f"Self-repaired {len(repaired)} stale daemon/worker entry(ies)",
+                    "detail": "; ".join(repaired),
+                }
+            )
+        else:
+            r_label = f"alive({raw_runner_pid})" if runner_alive else "idle"
+            w_label = f"alive({raw_web_pid})" if web_alive else "idle"
+            checks.append(
+                {
+                    "id": "daemons",
+                    "status": "ok",
+                    "summary": f"runner={r_label}, web={w_label}, orphaned_workers=0",
+                    "detail": f"web_url={raw_web_url or 'none'}",
+                }
+            )
+
+    overall_ok = all(c["status"] != "error" for c in checks)
+    return {
+        "ok": overall_ok,
+        "checks": checks,
+        "repaired": repaired,
+        "drivers": drivers,
+        "store_health": store_health,
+        "python_version": py_ver,
+        "sqlite_version": sq_ver,
+    }
 
 
 class SwarmRunner:

@@ -1,41 +1,31 @@
-# Agent Swarm (`agent-swarm`) `v0.3.0`
+# Agent Swarm (`agent-swarm`) `v0.4.0`
 
-> **零第三方依赖、原生级体验的通用多智能体协同引擎** —— 为 **OpenAI Codex App (macOS 桌面端)**、**OpenAI Codex CLI**、Claude Code、Gemini CLI、Cursor 以及任意具备 Shell 执行能力的编码 Agent 注入完整原生 `/swarm` 体验：共享消息板、`#seq` 精准点读、热上下文与分支 `fork`、运行中 `SIGINT` 软中断纠偏 (`interrupt --steer`)、跨驱动热迁移与 429 自动故障转移、事件驱动 `supervise` 督导器、多终端联机与可视化时间轴 SSE Web 看板。
+> **零第三方依赖、原生级体验的通用多智能体协同引擎** —— 为 **OpenAI Codex App (macOS 桌面端)**、**OpenAI Codex CLI**、Claude Code、Gemini CLI、Cursor 以及任意具备 Shell 执行能力的编码 Agent 注入完整原生 `/swarm` 体验：声明式 `swarm.toml` 团队编排、一键 `doctor --repair` 环境自愈、共享消息板、`#seq` 精准点读、热上下文与分支 `fork`、运行中 `SIGINT` 软中断纠偏 (`interrupt --steer`)、跨驱动 429 自动故障转移、事件驱动 `supervise` 督导器、多终端联机与可视化时间轴 SSE Web 看板。
 
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Monologue815%2Fagent--swarm-181717?logo=github)](https://github.com/Monologue815/agent-swarm)
-[![Release](https://img.shields.io/badge/Release-v0.3.0-2563EB)](https://github.com/Monologue815/agent-swarm/releases)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-2563EB)](https://github.com/Monologue815/agent-swarm/releases)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20(stdlib%20only)-3776AB?logo=python&logoColor=white)](https://github.com/Monologue815/agent-swarm)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
 
 ---
 
-## 为什么需要 Agent Swarm？
+## 核心特性总览 (Why Agent Swarm?)
 
-主流桌面与终端编码 Agent（尤其是 **OpenAI Codex App / Codex CLI**）单兵能力极强，但在复杂工程中往往缺少**原生多智能体协同原语**。
+主流桌面与终端编码 Agent（尤其是 **OpenAI Codex App / Codex CLI**）单兵编码能力极强，但在复杂工程中缺少**可复现、可观测、可自愈的多智能体协同基础设施**。
 
-`agent-swarm` 用 **100% Python 标准库（兼容 macOS 自带 Python 3.9+，零 `pip` 第三方依赖，无需 Node/npm 构建）** 实现了对标甚至超越内置 Swarm 的全套多智能体基础设施：
+`agent-swarm` 用 **100% Python 标准库（兼容 macOS 自带 Python 3.9+，零 `pip` 第三方依赖，无需 Node/npm 构建）** 提供了开箱即用的完整 `/swarm` 引擎：
 
-### `v0.3.0` 六大原生级核心升级 (Native-Swarm Parity)
-
-1. **`#seq` 精准点读（Exact `#seq` Point-Read）**：
-   - `read_board(seqs=[4, 8])` / `agent-swarm read --seq 4 --seq 8`：当协作者引用 `#4`、`#8` 时，无需拉取整段历史消息流，零上下文膨胀精准调取目标消息！
-2. **热上下文与 Git 分支克隆派生（Warm Context & Worktree Forking）**：
-   - `add --fork <member|coordinator>` / `swarm(action="add", fork="...")`：新 Worker 自动继承父节点的上下文记忆摘要（Claude 驱动更原生支持 `--fork-session` 会话级分叉），且在 `worktree`/`branch` 模式下直接从父节点的 Git 分支点切出新工作树！
-3. **回合内软中断与实时转向（In-Turn Soft Interrupt & Real-Time Steering）**：
-   - `agent-swarm interrupt <worker> --steer "改用 FTS5 全文索引"` & Web 看板一键 **Interrupt / Steer** 按钮：向正在运行的 CLI 进程组发送 `SIGINT` 优雅打断当前回合（不销毁成员、不产生误报 `[error]`），并立即携带 `[steer]` 新指令无缝重启下一回合！
-4. **跨驱动热迁移与 429 配额自动故障转移（Cross-Driver Hot Migration & Quota Auto-Failover）**：
-   - `agent-swarm model <worker> --driver claude --quota-fallback claude,gemini`（或 `SWARM_QUOTA_FALLBACK=claude,gemini`）：当 Codex 遭遇 `429 / insufficient_quota` 限流时，引擎自动生成交接记忆摘要（Handoff Memory），将未完成的当前任务无缝热切换到 Claude 或 Gemini 继续执行！
-5. **非阻塞事件驱动协调督导器（Event-Driven Coordinator Supervisor）**：
-   - `agent-swarm supervise --driver codex --notify`：彻底突破部分宿主 MCP 单次工具调用超时上限！以轻量事件循环监听 `@coordinator` 唤醒事件自动驱动协调回合，并支持 macOS 通知中心原生桌面弹窗提醒（`--notify`）。
-6. **可视化截图/产物时间轴 + MCP 原生资源（Visual Timeline & MCP Resources）**：
-   - 消息内包含 `Screenshot: <path> | <caption>`、`Artifact: <path> | <caption>` 或超长消息自动归档均实时汇入 **Timeline 时间轴画廊**（Web 看板缩略图灯箱预览 + 行内媒体卡片 + `agent-swarm timeline`），同时通过 MCP `resources/list` 与 `resources/read` 暴露 `swarm://ui/dashboard` 等四大资源。
-
-### 全栈基座能力（`v0.1` – `v0.3`）
-
+- **声明式 `swarm.toml` 团队编排 (`v0.4.0`)**：支持将标题、429 故障转移链、全局作战图 `[plan]`、频道 `[[channels]]` 与异构 Worker 拓扑 `[[workers]]` 写入纯标准库解析的 `swarm.toml`（`config init|validate|apply|export` 及 `agent-swarm up --from-config swarm.toml` 幂等拉起，Web 看板亦支持一键导出与在线编辑应用）。
+- **环境诊断与孤儿状态一键自愈 (`agent-swarm doctor --repair` — `v0.4.0`)**：自动体检 Python / SQLite WAL 完整性、Git 配置与 Worktree、五大驱动二进制路径、`Codex.app` 桌面配置与双目录技能，并一键清理失效守护进程 PID、将意外崩溃卡在 `working` 的死进程 Worker 自动恢复为 `waiting`！
 - **OpenAI Codex App (macOS 桌面端) + Codex CLI 零配置打通**：自动注入 GUI 安全 `PATH`（含 `/opt/homebrew/bin`）、自动探测 `/Applications/Codex.app` 内置二进制、双目录同步安装 `~/.agents/skills/` 与 `~/.codex/skills/`。
-- **MCP + 纯 Shell CLI 双模 1:1 对等**：无论是否开启 MCP，仅凭 Bash + `SKILL.md` 即可获得 100% 完整编排能力。
-- **异构跨模型预设战队 (`preset`)**：一行命令拉起 `codex-claude-cross`（Codex 写 + Claude 审）、`parallel-fullstack`、`review-council`。
-- **后台自动唤醒 (`spawn`) + 多终端联机 (`join`) 双执行模式** + **Web 看板 Worktree Git Diff 审查、一键 Merge 与实时日志抽屉**。
+- **原生级协同原语 (`v0.3.0+`)**：
+  - **`#seq` 精准点读**：`read_board(seqs=[4, 8])` / `agent-swarm read --seq 4 --seq 8`，零上下文膨胀调取引用记录；
+  - **热上下文与 Git 分支 `fork`**：`add --fork <member|coordinator>` 继承上下文摘要、Claude `--fork-session` 与父节点 Worktree 分支点；
+  - **运行中 `SIGINT` 软中断实时纠偏**：`agent-swarm interrupt <worker> --steer "..."` 不杀成员、不报假错、毫秒级注入新指令；
+  - **跨驱动热迁移与 429 配额自动故障转移**：`SWARM_QUOTA_FALLBACK=claude,gemini` 遇限流自动携带 Handoff Memory 切驱动续跑；
+  - **非阻塞事件驱动督导器**：`agent-swarm supervise --driver codex --notify`（带 macOS 原生桌面通知）；
+  - **可视化 `Screenshot:` / `Artifact:` 时间轴 + MCP 原生资源**（`swarm://ui/dashboard` 等）。
+- **双模无缝接入（MCP + 纯 Shell CLI） + 双执行架构（后台 `spawn` + 多终端 `join`） + 实时 SSE Web 看板（Git Diff 审查、一键 Merge、实时日志流）**。
 
 ---
 
@@ -45,18 +35,19 @@
 flowchart TB
     subgraph Operators["Coordinator, Supervisor & Human Operators"]
         CodexApp["OpenAI Codex.app / Codex CLI<br/>Claude Code / Cursor"]
-        Supervisor["Event-Driven Supervisor<br/>(agent-swarm supervise --notify)"]
-        Browser["Live SSE Web Dashboard<br/>(Timeline Gallery • Diff & Merge • Steer • Driver Switcher)"]
+        Config["Declarative swarm.toml<br/>(config init|validate|apply|export)"]
+        Supervisor["Event-Driven Supervisor & Doctor<br/>(supervise --notify • doctor --repair)"]
+        Browser["Live SSE Web Dashboard<br/>(Timeline • Diff & Merge • Steer • Doctor • swarm.toml)"]
     end
 
     subgraph Interfaces["Dual-Mode Access + MCP Resources"]
         MCP["MCP stdio Server<br/>Tools: swarm / post_message / read_board(seqs) / swarm_wait<br/>Resources: swarm://board/* & swarm://ui/dashboard"]
-        CLI["Shell CLI (agent-swarm)<br/>(init|up|preset|add --fork|interrupt --steer|diff|logs|timeline|supervise...)"]
-        HTTP["HTTP + SSE Server<br/>(/api/events, /api/timeline, /api/media, /api/members/interrupt|model|diff|merge)"]
+        CLI["Shell CLI (agent-swarm)<br/>(up --from-config|doctor|config|preset|add --fork|interrupt|diff|logs...)"]
+        HTTP["HTTP + SSE Server<br/>(/api/events, /api/doctor, /api/config/*, /api/timeline, /api/members/*)"]
     end
 
     subgraph Core["SQLite WAL Shared State (.swarm/)"]
-        Store[("swarm.db + artifacts/ + logs/<br/>Messages (#seq & Point-Read) • Warm Fork & Handoff Memory<br/>Screenshot/Artifact Timeline • Stall Watchdog")]
+        Store[("swarm.db + artifacts/ + logs/<br/>Messages (#seq) • Health Check • Warm Fork & Handoff<br/>Screenshot/Artifact Timeline • Stall Watchdog")]
     end
 
     subgraph Execution["Dual Worker Execution & Resilience"]
@@ -65,6 +56,8 @@ flowchart TB
         External["External Joined Terminals<br/>(agent-swarm join reviewer -- codex)"]
     end
 
+    Config --> CLI
+    Config --> Browser
     CodexApp --> MCP
     CodexApp --> CLI
     Supervisor <--> Store
@@ -79,27 +72,6 @@ flowchart TB
     External <--> CLI
 ```
 
-```text
-+---------------------------------------------------------------------------------+
-| Codex.app / Codex CLI / Supervisor (--notify)   Live Web UI (Timeline/Diff/Steer)|
-+-------------------+------------------------------------------+------------------+
-                    | MCP Tools+Resources OR `agent-swarm` CLI | HTTP / SSE
-                    v                                          v
-+---------------------------------------------------------------------------------+
-|            SQLite WAL Shared State (.swarm/swarm.db + logs/ + artifacts/)       |
-|   • Exact #seq Point-Read & #Channels   • Warm Fork & Cross-Driver Handoff      |
-|   • Screenshot / Artifact Timeline      • Live Logs & >8KB Auto-Offload         |
-+-------------------+------------------------------------------+------------------+
-                    | Auto-wakes mode="spawn"                  | mode="external"
-                    v                                          v
-+------------------------------------------+  +-----------------------------------+
-| SwarmRunner + Quota Failover + Watchdog  |  | Multi-Terminal `join` Agents      |
-| -> SIGINT Soft-Interrupt & `[steer]`     |  | -> Terminal 2: join backend       |
-| -> Auto-Failover (codex -> claude -> ..) |  | -> Terminal 3: join reviewer      |
-| -> Branch-Forked Git Worktrees & `merge` |  | (woken via swarm_wait / wait)     |
-+------------------------------------------+  +-----------------------------------+
-```
-
 ---
 
 ## 安装与 30 秒快速上手 (Installation & Quickstart)
@@ -110,28 +82,28 @@ flowchart TB
 git clone https://github.com/Monologue815/agent-swarm.git
 cd agent-swarm
 
-# 1. 运行自包含 v0.3.0 全链路离线演示（含派生 + 外部 Join + #seq 点读 + SVG 截图时间轴 + 实时日志）
+# 1. 运行自包含 v0.4.0 全链路离线演示（含派生 + Join + #seq 点读 + SVG 时间轴 + swarm.toml 导出 + Doctor 体检）
 /usr/bin/python3 examples/demo_swarm.py
-# 想在浏览器中交互体验 Timeline 画廊、Interrupt/Steer、Git Diff 合并与 Presets？加上 --keep-web：
+# 想在浏览器中亲自体验 Timeline 画廊、Doctor 诊断、swarm.toml 在线导入导出与 Diff 合并？加上 --keep-web：
 /usr/bin/python3 examples/demo_swarm.py --keep-web
 
-# 2. 一键接入 OpenAI Codex App (macOS 桌面端) 与 Codex CLI（不加 --write 可先安全预览）
-./bin/agent-swarm install codex
+# 2. 一键接入 OpenAI Codex App (macOS 桌面端) 与 Codex CLI，并运行 Doctor 环境体检
 ./bin/agent-swarm install codex --write
+./bin/agent-swarm doctor
 
-# 3. 在任意 Git 仓库启动 Swarm 守护进程与实时看板
-./bin/agent-swarm init --title "Feature Swarm"
-./bin/agent-swarm up
+# 3. 生成声明式 swarm.toml 并一键拉起整支队伍与实时 Web 看板
+./bin/agent-swarm config init
+./bin/agent-swarm up --from-config swarm.toml
 ```
 
 ### 方式二：通过 `pipx` 或 `uvx` 全局安装 / 即时调用
 
 ```bash
 pipx install git+https://github.com/Monologue815/agent-swarm.git
-agent-swarm install codex --write
+agent-swarm install codex --write && agent-swarm doctor
 
 # 或使用 uvx 免安装单次直接执行：
-uvx --from git+https://github.com/Monologue815/agent-swarm.git agent-swarm install codex --write
+uvx --from git+https://github.com/Monologue815/agent-swarm.git agent-swarm doctor
 ```
 
 ---
@@ -140,137 +112,179 @@ uvx --from git+https://github.com/Monologue815/agent-swarm.git agent-swarm insta
 
 ### 1. OpenAI Codex App (macOS 桌面端 `Codex.app`) & Codex CLI 零配置接入
 
-**OpenAI Codex App (`Codex.app`)** 与 **`codex` CLI** 共享 `~/.codex/config.toml` 与 `~/.agents/skills/`。执行一条命令即可彻底打通桌面端与命令行：
+**OpenAI Codex App (`Codex.app`)** 与 **`codex` CLI** 共享 `~/.codex/config.toml` 与 `~/.agents/skills/`。执行一条命令即可打通桌面端与命令行：
 
 ```bash
 ./bin/agent-swarm install codex --write
+./bin/agent-swarm doctor
 ```
 
-安装器自动完成三项 macOS 桌面级适配：
-1. **注入 GUI 安全环境变量 `[mcp_servers.agent_swarm.env]`**：补齐 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.cargo/bin` 与 `agent-swarm/bin`，解决 Dock 启动 `Codex.app` 找不到 Homebrew 工具链（`codex`、`claude`、`git`）的痛点；
-2. **`/Applications/Codex.app` 内置二进制自动探测**：即使未将 `codex` 放入全局 `PATH`，也能自动发现桌面端应用包内的 `codex` 可执行文件派生后台 Worker；
-3. **双目录同步安装技能**：同时写入 `~/.agents/skills/` 与 `~/.codex/skills/`（`--scope project` 则写入 `.agents/skills/` 与 `.codex/skills/`），新版 `Codex.app` 与 `codex` CLI 均开箱识别 `/swarm`。（可复制的 `AGENTS.md` 模板见 [`skills/codex/AGENTS.md`](skills/codex/AGENTS.md)。）
+- **GUI 安全 `PATH` 自动注入**：在 `[mcp_servers.agent_swarm.env]` 中自动补齐 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 等目录，确保从 macOS Dock 启动的 `Codex.app` 始终能找到 `codex`、`claude`、`git`；
+- **`/Applications/Codex.app` 内置二进制自动探测**：无需手动配置软链即可发现桌面应用包内的 `codex` 二进制；
+- **双技能目录同步安装**：同时写入 `~/.agents/skills/` 与 `~/.codex/skills/`（`--scope project` 则写入 `.agents/skills/` 与 `.codex/skills/`）。可复制的项目提示词模板详见 [`skills/codex/AGENTS.md`](skills/codex/AGENTS.md)。
 
-> **其他主流客户端一键安装**：
-> ```bash
-> ./bin/agent-swarm install claude --write   # Claude Code (.mcp.json + skills)
-> ./bin/agent-swarm install cursor --write   # Cursor (.cursor/mcp.json + skills)
-> ./bin/agent-swarm install generic          # 打印通用 MCP JSON 配置
-> ```
+> 其他客户端安装：`./bin/agent-swarm install claude --write`（Claude Code）、`./bin/agent-swarm install cursor --write`（Cursor）、`./bin/agent-swarm install generic`。
 
 ---
 
-### 2. 热上下文与分支分叉 (`--fork`) + 运行中软中断转向 (`interrupt --steer`)
+### 2. 声明式团队编排配置 (`swarm.toml` — `v0.4.0`)
 
-在真实多智能体协作中，经常需要**基于某个正在推进的分支派生子调查员**，或在发现 Worker 方向偏离时**不杀进程、不丢上下文地实时纠偏**：
+除了通过自然语言 `/swarm` 动态编排外，你可以将团队的黄金多智能体拓扑保存为仓库根目录下的 **`swarm.toml`**，实现像 `docker-compose` 一样可版本化管理、幂等复现的多 Agent 编排：
+
+```toml
+title = "OAuth2 Full-Stack Release"
+quota_fallback = "claude,gemini"
+stall_timeout = 180
+
+[plan.goal]
+title = "Ship OAuth2 PKCE Flow"
+line = "Codex isolated worktree authors + Claude Code independent verifier"
+
+[[plan.threads]]
+name = "Implementation (#dev)"
+summary = "Backend & UI slices in isolated git worktrees"
+workers = ["backend", "frontend"]
+
+[[plan.threads]]
+name = "Verification"
+summary = "Cross-model unit & integration QA"
+workers = ["verifier"]
+
+[[channels]]
+name = "dev"
+topic = "OAuth endpoints, schema & UI integration"
+
+[[workers]]
+name = "verifier"
+driver = "claude"
+workspace = "inherit"
+channels = ["dev"]
+brief = """
+负责 tests/。等待 @backend 与 @frontend 提交 [done] 后审查 diff 与 timeline，运行 unittest，全绿后汇报 @coordinator [done]。
+"""
+
+[[workers]]
+name = "backend"
+driver = "codex"
+workspace = "worktree"
+channels = ["dev"]
+brief = """
+负责 src/auth/。在独立 worktree 中完成代码与 git commit，完成后通知 @verifier [done]。
+"""
+
+[[workers]]
+name = "frontend"
+driver = "codex"
+workspace = "worktree"
+channels = ["dev"]
+brief = """
+负责 ui/auth/。完成后附带 Screenshot: 行展示界面预览，在 worktree 内 commit 并通知 @verifier [done]。
+"""
+```
+
+常用 `config` 命令（同样支持 MCP `swarm(action="config", op=...)` 与 Web 看板顶部 **`swarm.toml`** 弹窗）：
 
 ```bash
-# 1. 派生主开发节点 @api（独立 git worktree: swarm/api）
-./bin/agent-swarm add api --driver codex --workspace worktree \
-  --brief "实现 REST 接口层并提交到 worktree。"
+# 生成带注释的 swarm.toml 初始模板
+./bin/agent-swarm config init
 
-# 2. 热分叉 (Warm Fork)：从 @api 的上下文摘要与当前 Git 分支点直接派生 @api-bench！
-#    （若父子均为 claude 驱动，还会自动启用 `claude --resume <id> --fork-session`）
-./bin/agent-swarm add api-bench --driver codex --workspace worktree --fork api \
-  --brief "基于 @api 的设计与分支代码编写基准压测，完成后汇报 @verifier [done]。"
+# 校验 TOML 语法、成员名与频道合法性
+./bin/agent-swarm config validate --file swarm.toml
 
-# 3. 软中断实时转向 (Soft Interrupt & Steer)：
-#    发现正在运行的 @api 需要调整方案？无需 kill！优雅发送 SIGINT 并立即注入 [steer] 新指令：
-./bin/agent-swarm interrupt api --steer "分页参数请统一改为 cursor 模式，不要用 offset。"
+# 幂等应用配置（已存在的频道与同名 Worker 会自动安全跳过，可随时增量扩容新成员！）
+./bin/agent-swarm config apply --file swarm.toml
+
+# 或在启动后台守护进程与 Web 看板的同时一键加载 swarm.toml
+./bin/agent-swarm up --from-config swarm.toml
+
+# 将当前正在运行的任意 Swarm 实时反序列化导出为可复用的 swarm.toml！
+./bin/agent-swarm config export --file swarm.toml --overwrite
 ```
 
 ---
 
-### 3. 跨驱动热迁移、429 自动故障转移与异构战队预设 (`model` & `preset`)
+### 3. 环境体检与故障一键自愈 (`agent-swarm doctor --repair` — `v0.4.0`)
 
-再也不用担心单一模型配额耗尽导致整支 Swarm 半途卡死：
+当切换开发机、升级 CLI 或笔记本休眠唤醒导致后台进程异常中断时，运行 `doctor` 即可一站式排查并修复：
 
 ```bash
-# 设置全局 429 配额故障转移链（也可通过环境变量 export SWARM_QUOTA_FALLBACK=claude,gemini 设置）
+# 运行完整环境与数据库诊断（加 --json 可输出结构化报告）
+./bin/agent-swarm doctor
+
+# 自动清理失效的 runner_pid / web_pid，并将死进程卡在 working 状态的孤儿 Worker 重置回 waiting！
+./bin/agent-swarm doctor --repair
+```
+
+检查范围涵盖：`python`（版本与 SQLite 版本）、`git`（仓库状态、`user.name`/`email`、活跃 Worktree 数量）、`drivers`（`codex`/`Codex.app`、`claude`、`gemini`、`command`、`mock` 解析路径）、`codex_desktop`（`config.toml` GUI `PATH` 与双目录 `SKILL.md`）、`store`（SQLite WAL 模式、`PRAGMA quick_check` 完整性、日志与归档目录可写性）以及 `daemons`（守护进程存活与孤儿 Worker PID 自愈）。Web 看板顶部点击 **`Doctor`** 按钮同样支持可视化体检与一键 **`Self-Repair Stale State`**。
+
+---
+
+### 4. 热分叉 (`--fork`)、软中断转向 (`interrupt --steer`) 与 429 自动故障转移
+
+```bash
+# 1. 设置 429 配额耗尽自动故障转移链（codex 限流时自动带 Handoff Memory 切到 claude -> gemini 续跑！）
 ./bin/agent-swarm model --quota-fallback claude,gemini
 
-# 当某个 Codex Worker 遇到 429 / insufficient_quota 时：
-# SwarmRunner 自动生成 Handoff Memory 交接摘要，将其无缝切换至 claude 并立即重跑未读任务！
-
-# 也可随时手动跨驱动热迁移任意成员（例如从 codex 切到 claude 指定模型，自动携带历史上下文摘要）：
-./bin/agent-swarm model api claude-sonnet-4-20250514 --driver claude
-
-# 一键启动内置异构跨模型战队预设（Codex 独立 Worktree 主写 + Claude 独立交叉验证）：
+# 2. 一键拉起内置异构战队预设（codex-claude-cross / parallel-fullstack / review-council）
 ./bin/agent-swarm preset list
-./bin/agent-swarm preset apply codex-claude-cross \
-  --task "实现带限流与单元测试的 Webhook 签名校验模块"
+./bin/agent-swarm preset apply codex-claude-cross --task "重构鉴权中间件并补齐边界测试"
+
+# 3. 热分叉 (Warm Fork)：继承 @implementer 的上下文记忆摘要与当前 Worktree 分支点派生子任务
+./bin/agent-swarm add perf-probe --driver codex --workspace worktree --fork implementer \
+  --brief "基于 @implementer 当前分支压测并发吞吐并汇报 @verifier [done]。"
+
+# 4. 运行中软中断实时纠偏 (Soft Interrupt & Steer)：优雅 SIGINT 打断并立即注入新方向
+./bin/agent-swarm interrupt implementer --steer "Token 校验请统一使用常量时间比较 hmac.compare_digest。"
 ```
 
 ---
 
-### 4. `#seq` 精准点读、Worktree Diff 审查与可视化时间轴 (`read --seq` / `diff` / `timeline`)
+### 5. `#seq` 精准点读、Worktree Diff 审查、可视化时间轴与自主督导
 
 ```bash
-# 精准点读 #4 和 #9 两篇关键消息（不拉取无关刷屏记录，极大节省上下文 Token！）
+# 精准点读 #4 和 #9（零上下文浪费）
 ./bin/agent-swarm read --seq 4 --seq 9
-# 等价写法：./bin/agent-swarm read --seqs 4,9  或 MCP: read_board(seqs=[4, 9])
 
-# Worker 在开发 UI / 图表或输出报告时，在消息中附带独立行即可自动进入时间轴：
-./bin/agent-swarm post --as ui-worker "@verifier [done] 登录页响应式布局已完成
-Screenshot: /abs/path/to/login_preview.png | 暗色模式登录卡片预览"
-
-# 查看全队产出的所有截图与归档产物时间轴
+# 查看所有 Screenshot: / Artifact: / 超长归档构成的可视化时间轴
 ./bin/agent-swarm timeline
 
-# 追踪实时输出日志、审查 Worktree Git Diff 并安全合并回主分支（切记：先 merge，后 kill！）
-./bin/agent-swarm logs api --lines 100
-./bin/agent-swarm diff api
-./bin/agent-swarm merge api && ./bin/agent-swarm kill api
+# 查看 Worker 实时输出日志、审查 Worktree Unified Diff 并安全合入（切记：先 merge，后 kill！）
+./bin/agent-swarm logs implementer --lines 100
+./bin/agent-swarm diff implementer
+./bin/agent-swarm merge implementer && ./bin/agent-swarm kill implementer
+
+# 长耗时任务开启非阻塞事件驱动协调督导（带 macOS 原生通知中心提醒）
+./bin/agent-swarm supervise --driver codex --notify --timeout 1800
+
+# 或多终端交互式联机接入同一消息板
+./bin/agent-swarm join reviewer --channel dev -- claude
 ```
-
----
-
-### 5. 非阻塞事件驱动督导器 (`supervise`) 与多终端联机 (`join`)
-
-- **事件驱动自主督导模式 (`agent-swarm supervise`)**：
-  在长耗时大型任务中，无需让宿主聊天窗口一直阻塞在单次 `wait` 调用上——直接在终端开启事件驱动督导循环，每当 Worker 汇报 `@coordinator` 时自动拉起协调回合，并通过 macOS 系统通知中心实时弹窗播报进度，直至产出 `[done]`：
-  ```bash
-  ./bin/agent-swarm supervise --driver codex --notify --timeout 1800
-  ```
-- **多终端交互式联机 (`agent-swarm join`)**：
-  ```bash
-  ./bin/agent-swarm init --title "Live Co-op" && ./bin/agent-swarm up
-  ./bin/agent-swarm join backend --channel core -- codex   # 终端 2：交互式 Codex
-  ./bin/agent-swarm join reviewer --channel core -- claude # 终端 3：交互式 Claude
-  ./bin/agent-swarm watch                                  # 终端 4：实时流监控
-  ```
 
 ---
 
 ### 6. 实时 SSE Web 看板 (`agent-swarm web`) 与 MCP 原生资源
 
-```bash
-./bin/agent-swarm web
-# 或指定端口前台运行：
-./bin/agent-swarm web --host 127.0.0.1 --port 8765 --foreground
-```
-
-`v0.3.0` 看板集成了完整的可视化观测与热操控台：
-- **Overview & Visual Timeline 双标签抽屉**：一键在 **Plan & Threads** 作战图与 **Timeline** 截图/产物画廊间切换；支持图片缩略图灯箱放大、Markdown/文本归档在线预览（基于严格白名单校验的 `/api/media?seq=...&index=...` 安全接口），消息气泡内自动渲染行内媒体预览卡片！
-- **实时 `Interrupt / Steer` 与跨驱动切换器**：在正在运行的成员卡片或 **Worker Inspector 抽屉**中一键打断并下发新转向指令，或一键切换 `codex` / `claude` / `gemini` / `command` / `mock` 驱动与模型。
-- **Git Diff & 1-Click Merge + Live Logs**：语法高亮查看 Worktree Unified Diff、一键合入主分支、一键 `Request Revision` 打回修改，以及 1.5s 自动刷新的终端日志流。
-- **MCP Resources 原生暴露**：支持 MCP Resource 的客户端可直接读取 `swarm://board/status`、`swarm://board/messages`、`swarm://board/timeline` 以及内嵌 HTML 视图 `swarm://ui/dashboard`。
+运行 `./bin/agent-swarm web` 打开浏览器控制台，集成了：
+- **`Doctor` 自愈体检弹窗 & `swarm.toml` 在线导入/导出弹窗 (`v0.4.0`)**：一键复制/下载当前 Swarm 的 `swarm.toml`，或在线粘贴校验并一键 `Apply to Swarm`；一键体检并修复孤儿状态。
+- **Overview & Visual Timeline 双标签抽屉**：**Plan & Threads** 全局作战图 + **Timeline** 截图缩略图灯箱与归档预览（基于严格白名单校验的 `/api/media?seq=...&index=...` 安全接口）。
+- **Worker Inspector 抽屉**：实时 **`Interrupt / Steer`** 转向控制、跨驱动模型热切换器、语法着色 **Git Diff & 1-Click Merge**、**`Request Revision`** 打回修改，以及 1.5s 自动刷新的 **Live Logs** 终端流。
+- **MCP Resources**：原生暴露 `swarm://board/status`、`swarm://board/messages`、`swarm://board/timeline` 与 `swarm://ui/dashboard`。
 
 ---
 
-### 7. 自定义驱动扩展 (`SWARM_CUSTOM_CMD`) 与环境变量速查
+### 7. 环境变量速查表
 
 | 环境变量 | 作用与默认值 |
 | :--- | :--- |
 | `SWARM_DB` | SQLite 消息板路径（默认 `<repo>/.swarm/swarm.db`） |
 | `SWARM_AGENT_NAME` | 当前会话 Agent 名称（默认 `coordinator`） |
 | `SWARM_DEFAULT_DRIVER` | `add` 默认驱动（默认 `codex`） |
-| `SWARM_QUOTA_FALLBACK` | 429 配额耗尽时的自动故障转移驱动链（例如 `claude,gemini`） |
+| `SWARM_QUOTA_FALLBACK` | 429 配额耗尽自动故障转移驱动链（例如 `claude,gemini`） |
 | `SWARM_STALL_TIMEOUT` | 停滞看门狗触发秒数（默认 `0` 关闭，如设 `120` 则全员空闲 120s 自动投递 `[stall]`） |
 | `SWARM_CODEX_CMD` | 自定义 Codex 命令（默认自动探测 GUI 安全 `PATH` 与 `/Applications/Codex.app`） |
 | `SWARM_CLAUDE_CMD` | 自定义 Claude Code 命令（默认 `claude`） |
 | `SWARM_GEMINI_CMD` | 自定义 Gemini CLI 命令（默认 `gemini`） |
-| `SWARM_CUSTOM_CMD` | `--driver command` 自定义脚本命令（标准输入接收 Prompt，自动注入 `SWARM_*` 环境变量） |
+| `SWARM_CUSTOM_CMD` | `--driver command` 自定义脚本命令（`stdin` 接收 Prompt，自动注入 `SWARM_*` 环境变量） |
 
 ---
 
@@ -283,23 +297,23 @@ Swarm/
 ├── bin/
 │   └── agent-swarm                 # 免安装可执行 CLI 启动器
 ├── agent_swarm/
-│   ├── __init__.py                 # 包导出与版本号 (0.3.0)
-│   ├── protocol.py                 # 数据模型、@mention 与 Screenshot:/Artifact: 解析器
-│   ├── store.py                    # SQLite WAL 消息板、seqs 点读、Fork/Handoff 摘要与 Timeline
+│   ├── __init__.py                 # 包导出与版本号 (0.4.0)
+│   ├── protocol.py                 # 数据模型、@mention/Screenshot 解析与纯标准库 swarm.toml 解析/生成器
+│   ├── store.py                    # SQLite WAL 消息板、health_check、seqs 点读、Fork/Handoff 与 Timeline
 │   ├── workspaces.py               # Git Worktree (含 base_ref 分支派生)、Diff 审查与自动合并
 │   ├── adapters.py                 # Codex.app 探测、Claude --fork-session、可中断进程组与五大适配器
-│   ├── runner.py                   # 后台调度器、SIGINT 软中断、429 自动故障转移与 CoordinatorSupervisor
-│   ├── tools.py                    # MCP/CLI 统一处理器 (含 fork / interrupt / timeline / preset)
+│   ├── runner.py                   # 调度器、run_environment_diagnostics (doctor --repair)、故障转移与督导器
+│   ├── tools.py                    # MCP/CLI 统一处理器 (含 doctor / config / fork / interrupt / timeline / preset)
 │   ├── mcp_server.py               # 零依赖 JSON-RPC 2.0 MCP stdio 服务器 (Tools + Resources)
-│   ├── cli.py                      # 全功能 CLI (含 read --seq / interrupt / timeline / supervise / install)
-│   ├── web_server.py               # 本地 HTTP + SSE 服务 (/api/timeline, /api/media, /api/members/*)
-│   └── web_static/                 # 单页实时看板 (Timeline 画廊、Steer 操控、Diff 合并与实时日志)
+│   ├── cli.py                      # 全功能 CLI (含 doctor / config / up --from-config / supervise / install)
+│   ├── web_server.py               # 本地 HTTP + SSE 服务 (/api/doctor/*, /api/config/*, /api/timeline, /api/media)
+│   └── web_static/                 # 单页实时看板 (Doctor 弹窗、swarm.toml 导入导出、Timeline、Diff 与 Steer)
 ├── skills/
-│   ├── swarm-coordinator/SKILL.md  # Coordinator 编排技能（含 seqs / fork / interrupt / timeline）
+│   ├── swarm-coordinator/SKILL.md  # Coordinator 编排技能（含 config / doctor / seqs / fork / interrupt）
 │   ├── swarm-worker/SKILL.md       # Worker & External Join 协作技能
 │   └── codex/AGENTS.md             # OpenAI Codex.app + Codex CLI 零配置指南与 AGENTS.md 模板
 ├── examples/
-│   └── demo_swarm.py               # Python 3.9+ 自包含端到端演示（含 SVG 截图时间轴 + seqs 点读 + 日志）
+│   └── demo_swarm.py               # Python 3.9+ 自包含演示（含 swarm.toml 导出 + Doctor 诊断 + Timeline + 点读）
 └── tests/                          # 标准库 unittest 全链路测试套件
 ```
 

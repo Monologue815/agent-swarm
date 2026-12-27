@@ -11,8 +11,13 @@ from agent_swarm.protocol import (
     ChannelRecord,
     MemberRecord,
     MessageRecord,
+    dump_swarm_config_toml,
+    load_swarm_config,
     parse_mentions,
     parse_screenshots,
+    parse_simple_toml,
+    parse_swarm_config_text,
+    render_swarm_config_template,
     resolve_db_path,
     validate_member_name,
 )
@@ -462,6 +467,85 @@ class TestSwarmStore(unittest.TestCase):
         self.assertIsNotNone(self.store.get_handoff_info("parent-w"))
         self.store.clear_handoff_info("parent-w")
         self.assertIsNone(self.store.get_handoff_info("parent-w"))
+
+    def test_v040_toml_parser_config_roundtrip_and_store_health_check(self) -> None:
+        # 1. parse_simple_toml: comments, tables, subtables, [[array_of_tables]], multiline triple-quoted strings, arrays
+        sample_toml = '''
+        # Top-level swarm config comment
+        title = "Declarative Swarm #1" # inline comment
+        quota_fallback = "claude,mock"
+        stall_timeout = 90.5
+
+        [plan.goal]
+        title = "Ship v0.4.0"
+        line = "Declarative swarm.toml & self-repairing doctor"
+
+        [[channels]]
+        name = "arch"
+        topic = "Architecture design"
+
+        [[workers]]
+        name = "backend-1"
+        driver = "mock"
+        workspace = "worktree"
+        channels = [
+            "arch",
+            "main",
+        ]
+        brief = """Implement declarative config loader.
+Keep 100% Python 3.9 compatibility."""
+        '''
+        parsed_raw = parse_simple_toml(sample_toml)
+        self.assertEqual(parsed_raw["title"], "Declarative Swarm #1")
+        self.assertEqual(parsed_raw["plan"]["goal"]["title"], "Ship v0.4.0")
+        self.assertEqual(len(parsed_raw["channels"]), 1)
+        self.assertEqual(parsed_raw["workers"][0]["channels"], ["arch", "main"])
+        self.assertIn("Python 3.9", parsed_raw["workers"][0]["brief"])
+
+        # Malformed TOML raises ValueError
+        with self.assertRaises(ValueError):
+            parse_simple_toml("broken = [1, 2")
+
+        # 2. Normalized config parsing, template rendering, and dump -> parse round-trip
+        norm = parse_swarm_config_text(sample_toml)
+        self.assertEqual(norm["title"], "Declarative Swarm #1")
+        self.assertEqual(norm["quota_fallback"], "claude,mock")
+        self.assertAlmostEqual(float(norm["stall_timeout"]), 90.5, places=1)
+        self.assertEqual(norm["channels"][0]["name"], "arch")
+        self.assertEqual(norm["workers"][0]["name"], "backend-1")
+
+        dumped = dump_swarm_config_toml(norm)
+        roundtripped = parse_swarm_config_text(dumped)
+        self.assertEqual(roundtripped["title"], norm["title"])
+        self.assertEqual(roundtripped["quota_fallback"], norm["quota_fallback"])
+        self.assertEqual(len(roundtripped["channels"]), 1)
+        self.assertEqual(roundtripped["workers"][0]["name"], "backend-1")
+
+        tpl = render_swarm_config_template(title="Template Swarm")
+        tpl_cfg = parse_swarm_config_text(tpl)
+        self.assertEqual(tpl_cfg["title"], "Template Swarm")
+
+        toml_file = Path(self.tmpdir.name) / "swarm.toml"
+        toml_file.write_text(dumped, encoding="utf-8")
+        loaded_from_disk = load_swarm_config(toml_file)
+        self.assertEqual(loaded_from_disk["title"], "Declarative Swarm #1")
+
+        # 3. SwarmStore.health_check()
+        self.store.create_channel("ops", topic="Operations")
+        self.store.add_member("w-alive", brief="Active", driver="mock")
+        self.store.add_member("w-dead", brief="To kill", driver="mock")
+        self.store.kill_member("w-dead")
+
+        hc = self.store.health_check()
+        self.assertTrue(hc["ok"], f"Store health_check failed: {hc}")
+        self.assertEqual(hc["integrity"].lower(), "ok")
+        self.assertEqual(hc["journal_mode"].lower(), "wal")
+        self.assertGreater(hc["db_size_bytes"], 0)
+        self.assertEqual(hc["head_seq"], self.store.head_seq())
+        self.assertGreaterEqual(hc["member_counts"].get("waiting", 0), 1)
+        self.assertGreaterEqual(hc["member_counts"].get("killed", 0), 1)
+        self.assertGreaterEqual(hc["channel_count"], 2)
+        self.assertTrue(hc["dirs_writable"])
 
 
 if __name__ == "__main__":

@@ -571,6 +571,72 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertEqual(r_sup.returncode, 0, f"supervise --once failed: {r_sup.stderr}\n{r_sup.stdout}")
         self._run_cli("down")
 
+    def test_v040_doctor_and_declarative_swarm_toml_config_lifecycle(self) -> None:
+        from agent_swarm.store import SwarmStore
+        from agent_swarm.tools import SwarmToolHandler
+
+        cfg_path = self.root / "swarm.toml"
+
+        # 1. config init (and overwrite protection)
+        r_init = self._run_cli("config", "init", "--file", str(cfg_path))
+        self.assertEqual(r_init.returncode, 0, f"config init failed: {r_init.stderr}\n{r_init.stdout}")
+        self.assertTrue(cfg_path.exists())
+
+        r_init_dup = self._run_cli("config", "init", "--file", str(cfg_path))
+        self.assertNotEqual(r_init_dup.returncode, 0, "config init without --overwrite must refuse existing file")
+
+        r_init_ow = self._run_cli("config", "init", "--file", str(cfg_path), "--overwrite")
+        self.assertEqual(r_init_ow.returncode, 0)
+
+        # 2. Write declarative swarm.toml, validate, and apply idempotently
+        custom_toml = (
+            'title = "Declarative CLI Swarm"\n'
+            'quota_fallback = "claude,mock"\n\n'
+            "[plan.goal]\n"
+            'title = "Declarative Rollout"\n'
+            'line = "Test swarm.toml apply & export"\n\n'
+            "[[channels]]\n"
+            'name = "platform"\n'
+            'topic = "Platform engineering"\n\n'
+            "[[workers]]\n"
+            'name = "toml-worker"\n'
+            'driver = "mock"\n'
+            'channels = ["platform"]\n'
+            'brief = "Execute platform checklist"\n'
+        )
+        cfg_path.write_text(custom_toml, encoding="utf-8")
+
+        r_val = self._run_cli("config", "validate", "--file", str(cfg_path))
+        self.assertEqual(r_val.returncode, 0, f"config validate failed: {r_val.stderr}\n{r_val.stdout}")
+
+        r_apply = self._run_cli("config", "apply", "--file", str(cfg_path))
+        self.assertEqual(r_apply.returncode, 0, f"config apply failed: {r_apply.stderr}\n{r_apply.stdout}")
+        self._run_cli("down")
+
+        store = SwarmStore(self.db_path)
+        self.assertEqual(store.get_title(), "Declarative CLI Swarm")
+        self.assertEqual(store.get_meta("quota_fallback"), "claude,mock")
+        self.assertIsNotNone(store.get_member("toml-worker"))
+        self.assertTrue(any(c.name == "platform" for c in store.list_channels()))
+
+        # Second apply via SwarmToolHandler is idempotent (skips already-added worker without error)
+        handler = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
+        apply2 = handler.handle_tool("swarm", {"action": "config", "op": "apply", "config_path": str(cfg_path)})
+        self.assertTrue(apply2.get("ok", True))
+        self.assertIn("toml-worker", apply2.get("skipped_workers", []))
+
+        # 3. config export & doctor --repair
+        r_exp = self._run_cli("config", "export")
+        self.assertEqual(r_exp.returncode, 0, f"config export failed: {r_exp.stderr}\n{r_exp.stdout}")
+        self.assertIn("toml-worker", r_exp.stdout)
+
+        doc_tool = handler.handle_tool("swarm", {"action": "doctor", "repair": True})
+        self.assertTrue(doc_tool.get("ok", True))
+        self.assertTrue(doc_tool.get("checks"))
+
+        r_doc = self._run_cli("doctor", "--repair")
+        self.assertEqual(r_doc.returncode, 0, f"doctor --repair failed: {r_doc.stderr}\n{r_doc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

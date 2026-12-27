@@ -377,6 +377,14 @@ class SwarmWebServer:
                     self._handle_get_presets()
                     return
 
+                if route == "/api/doctor":
+                    self._handle_doctor(query)
+                    return
+
+                if route == "/api/config/export":
+                    self._handle_config_export()
+                    return
+
                 if route == "/api/events":
                     self._handle_events(query)
                     return
@@ -417,6 +425,14 @@ class SwarmWebServer:
 
                 if route == "/api/presets/apply":
                     self._handle_apply_preset()
+                    return
+
+                if route == "/api/doctor/repair":
+                    self._handle_doctor_repair()
+                    return
+
+                if route == "/api/config/apply":
+                    self._handle_config_apply()
                     return
 
                 if route == "/api/title":
@@ -848,6 +864,132 @@ class SwarmWebServer:
                         auto_web=False,
                     )
                     res = dict(handler.handle_tool("swarm", tool_args))
+                    res.setdefault("ok", True)
+                    server_owner._track_spawned_runner(before_runner_pid)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_doctor(self, query: Dict[str, List[str]]) -> None:
+                raw_repair = ((query.get("repair") or ["0"])[0] or "0").strip().lower()
+                repair_flag = raw_repair in ("1", "true", "yes", "on")
+                store = server_owner.store
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    res = dict(handler.handle_tool("swarm", {"action": "doctor", "repair": repair_flag}))
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_doctor_repair(self) -> None:
+                # Consume any optional request body cleanly (supports empty POST or JSON {}).
+                length_str = self.headers.get("Content-Length", "0")
+                try:
+                    length = int(length_str)
+                except ValueError:
+                    length = 0
+                if length > 0:
+                    _ = self.rfile.read(min(length, 2 * 1024 * 1024))
+
+                store = server_owner.store
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    res = dict(handler.handle_tool("swarm", {"action": "doctor", "repair": True}))
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_config_export(self) -> None:
+                store = server_owner.store
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    res = dict(handler.handle_tool("swarm", {"action": "config", "op": "export"}))
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_config_apply(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                op = str(body.get("op") or "apply").strip().lower()
+                if op not in ("apply", "validate"):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"Invalid config op {op!r}; expected 'apply' or 'validate'"},
+                    )
+                    return
+
+                raw_toml = body.get("toml") if body.get("toml") is not None else body.get("toml_text")
+                if not isinstance(raw_toml, str) or not raw_toml.strip():
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "Field 'toml' must be a non-empty swarm.toml string"},
+                    )
+                    return
+
+                auto_daemon = bool(body.get("auto_daemon", op == "apply"))
+                store = server_owner.store
+                before_runner_pid = store.get_meta("runner_pid")
+
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=auto_daemon,
+                        auto_web=False,
+                    )
+                    res = dict(
+                        handler.handle_tool(
+                            "swarm",
+                            {
+                                "action": "config",
+                                "op": op,
+                                "toml_text": raw_toml,
+                            },
+                        )
+                    )
                     res.setdefault("ok", True)
                     server_owner._track_spawned_runner(before_runner_pid)
                     self._send_json(200, res)

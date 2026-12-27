@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import re
@@ -231,3 +232,729 @@ class ChannelRecord:
             "subscribers": list(self.subscribers),
             "created_at": self.created_at,
         }
+
+
+# ------------------------------------------------------------------
+# Zero-Dependency Pure-Python 3.9 TOML Subset Parser & swarm.toml
+# ------------------------------------------------------------------
+
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_TOML_INT_RE = re.compile(r"^[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*)$")
+_TOML_FLOAT_RE = re.compile(
+    r"^[+-]?(?:[0-9][0-9_]*\.[0-9_]*(?:[eE][+-]?[0-9_]+)?|[0-9][0-9_]*[eE][+-]?[0-9_]+)$"
+)
+
+
+class _TomlParser:
+    def __init__(self, text: str) -> None:
+        self.text = text.replace("\r\n", "\n").replace("\r", "\n")
+        self.n = len(self.text)
+        self.pos = 0
+        self.line = 1
+
+    def _err(self, msg: str, line: Optional[int] = None) -> ValueError:
+        ln = line if line is not None else self.line
+        return ValueError(f"TOML syntax error on line {ln}: {msg}")
+
+    def _peek(self, count: int = 1) -> str:
+        return self.text[self.pos : self.pos + count]
+
+    def _advance(self, count: int = 1) -> str:
+        chunk = self.text[self.pos : self.pos + count]
+        self.line += chunk.count("\n")
+        self.pos += len(chunk)
+        return chunk
+
+    def _skip_inline_ws(self) -> None:
+        while self.pos < self.n and self.text[self.pos] in (" ", "\t"):
+            self.pos += 1
+
+    def _skip_ws_and_comments(self) -> None:
+        while self.pos < self.n:
+            ch = self.text[self.pos]
+            if ch in (" ", "\t", "\n"):
+                self._advance(1)
+            elif ch == "#":
+                while self.pos < self.n and self.text[self.pos] != "\n":
+                    self.pos += 1
+            else:
+                break
+
+    def _skip_rest_of_line(self) -> None:
+        self._skip_inline_ws()
+        if self.pos < self.n and self.text[self.pos] == "#":
+            while self.pos < self.n and self.text[self.pos] != "\n":
+                self.pos += 1
+        if self.pos < self.n:
+            if self.text[self.pos] != "\n":
+                raise self._err(f"unexpected trailing characters {self.text[self.pos]!r}")
+            self._advance(1)
+
+    def parse(self) -> dict[str, Any]:
+        root: dict[str, Any] = {}
+        current: dict[str, Any] = root
+
+        while True:
+            self._skip_ws_and_comments()
+            if self.pos >= self.n:
+                break
+
+            if self._peek(2) == "[[":
+                hdr_line = self.line
+                self._advance(2)
+                path = self._parse_key_path()
+                self._skip_inline_ws()
+                if self._peek(2) != "]]":
+                    raise self._err("expected closing ']]' for array of tables", hdr_line)
+                self._advance(2)
+                self._skip_rest_of_line()
+                current = self._ensure_array_table(root, path, hdr_line)
+            elif self._peek(1) == "[":
+                hdr_line = self.line
+                self._advance(1)
+                path = self._parse_key_path()
+                self._skip_inline_ws()
+                if self._peek(1) != "]":
+                    raise self._err("expected closing ']' for table header", hdr_line)
+                self._advance(1)
+                self._skip_rest_of_line()
+                current = self._ensure_table(root, path, hdr_line)
+            else:
+                kv_line = self.line
+                key_path = self._parse_key_path()
+                self._skip_inline_ws()
+                if self._peek(1) != "=":
+                    raise self._err("expected '=' after key", kv_line)
+                self._advance(1)
+                self._skip_inline_ws()
+                val = self._parse_value()
+                self._skip_rest_of_line()
+                self._assign_dotted(current, key_path, val, kv_line)
+
+        return root
+
+    def _ensure_table(self, root: dict[str, Any], path: list[str], line: int) -> dict[str, Any]:
+        target: dict[str, Any] = root
+        for part in path:
+            if part not in target:
+                target[part] = {}
+            existing = target[part]
+            if isinstance(existing, list):
+                if not existing or not isinstance(existing[-1], dict):
+                    raise self._err(f"cannot open subtable under non-table list {part!r}", line)
+                target = existing[-1]
+            elif isinstance(existing, dict):
+                target = existing
+            else:
+                raise self._err(f"key {part!r} already defined as non-table", line)
+        return target
+
+    def _ensure_array_table(
+        self, root: dict[str, Any], path: list[str], line: int
+    ) -> dict[str, Any]:
+        target: dict[str, Any] = root
+        for part in path[:-1]:
+            if part not in target:
+                target[part] = {}
+            existing = target[part]
+            if isinstance(existing, list):
+                if not existing or not isinstance(existing[-1], dict):
+                    raise self._err(f"invalid array-of-tables parent {part!r}", line)
+                target = existing[-1]
+            elif isinstance(existing, dict):
+                target = existing
+            else:
+                raise self._err(f"key {part!r} already defined as scalar", line)
+
+        last = path[-1]
+        if last not in target:
+            target[last] = []
+        arr = target[last]
+        if not isinstance(arr, list):
+            raise self._err(f"cannot append array table to non-list key {last!r}", line)
+        new_item: dict[str, Any] = {}
+        arr.append(new_item)
+        return new_item
+
+    def _assign_dotted(
+        self, target: dict[str, Any], path: list[str], value: Any, line: int
+    ) -> None:
+        cur = target
+        for part in path[:-1]:
+            if part not in cur:
+                cur[part] = {}
+            elif not isinstance(cur[part], dict):
+                raise self._err(f"key {part!r} is not a table", line)
+            cur = cur[part]
+        leaf = path[-1]
+        if leaf in cur:
+            raise self._err(f"duplicate key {leaf!r}", line)
+        cur[leaf] = value
+
+    def _parse_key_path(self) -> list[str]:
+        parts: list[str] = []
+        while True:
+            self._skip_inline_ws()
+            if self.pos >= self.n:
+                raise self._err("expected key name")
+            ch = self.text[self.pos]
+            if ch == '"':
+                key = self._parse_basic_string(multiline=False)
+            elif ch == "'":
+                key = self._parse_literal_string(multiline=False)
+            else:
+                start = self.pos
+                while self.pos < self.n and (
+                    self.text[self.pos].isalnum() or self.text[self.pos] in ("_", "-")
+                ):
+                    self.pos += 1
+                key = self.text[start : self.pos]
+                if not key:
+                    raise self._err(f"invalid key character {ch!r}")
+            parts.append(key)
+            self._skip_inline_ws()
+            if self._peek(1) == ".":
+                self._advance(1)
+                continue
+            break
+        return parts
+
+    def _parse_value(self) -> Any:
+        if self.pos >= self.n:
+            raise self._err("expected value")
+        if self._peek(3) == '"""':
+            return self._parse_basic_string(multiline=True)
+        if self._peek(3) == "'''":
+            return self._parse_literal_string(multiline=True)
+        ch = self.text[self.pos]
+        if ch == '"':
+            return self._parse_basic_string(multiline=False)
+        if ch == "'":
+            return self._parse_literal_string(multiline=False)
+        if ch == "[":
+            return self._parse_array()
+        if ch == "{":
+            return self._parse_inline_table()
+        return self._parse_scalar()
+
+    def _parse_basic_string(self, *, multiline: bool) -> str:
+        start_line = self.line
+        delim = '"""' if multiline else '"'
+        self._advance(len(delim))
+        if multiline and self._peek(1) == "\n":
+            self._advance(1)
+
+        out: list[str] = []
+        escapes = {
+            "b": "\b",
+            "t": "\t",
+            "n": "\n",
+            "f": "\f",
+            "r": "\r",
+            '"': '"',
+            "'": "'",
+            "\\": "\\",
+        }
+        while self.pos < self.n:
+            if multiline and self._peek(3) == '"""':
+                self._advance(3)
+                return "".join(out)
+            if not multiline and self.text[self.pos] == '"':
+                self._advance(1)
+                return "".join(out)
+            ch = self.text[self.pos]
+            if not multiline and ch == "\n":
+                raise self._err("unterminated string literal", start_line)
+            if ch == "\\":
+                self._advance(1)
+                if self.pos >= self.n:
+                    raise self._err("unterminated escape sequence", start_line)
+                esc = self.text[self.pos]
+                if multiline and esc in (" ", "\t", "\n"):
+                    while self.pos < self.n and self.text[self.pos] in (" ", "\t", "\n"):
+                        self._advance(1)
+                    continue
+                if esc in escapes:
+                    out.append(escapes[esc])
+                    self._advance(1)
+                elif esc in ("u", "U"):
+                    width = 4 if esc == "u" else 8
+                    self._advance(1)
+                    hex_digits = self._peek(width)
+                    if len(hex_digits) < width or not all(
+                        c in "0123456789abcdefABCDEF" for c in hex_digits
+                    ):
+                        raise self._err(f"invalid unicode escape \\{esc}{hex_digits}")
+                    self._advance(width)
+                    out.append(chr(int(hex_digits, 16)))
+                else:
+                    raise self._err(f"unsupported escape sequence '\\{esc}'")
+            else:
+                out.append(self._advance(1))
+        raise self._err("unterminated string literal", start_line)
+
+    def _parse_literal_string(self, *, multiline: bool) -> str:
+        start_line = self.line
+        delim = "'''" if multiline else "'"
+        self._advance(len(delim))
+        if multiline and self._peek(1) == "\n":
+            self._advance(1)
+
+        out: list[str] = []
+        while self.pos < self.n:
+            if multiline and self._peek(3) == "'''":
+                self._advance(3)
+                return "".join(out)
+            if not multiline and self.text[self.pos] == "'":
+                self._advance(1)
+                return "".join(out)
+            if not multiline and self.text[self.pos] == "\n":
+                raise self._err("unterminated literal string", start_line)
+            out.append(self._advance(1))
+        raise self._err("unterminated literal string", start_line)
+
+    def _parse_array(self) -> list[Any]:
+        start_line = self.line
+        self._advance(1)
+        items: list[Any] = []
+        while True:
+            self._skip_ws_and_comments()
+            if self.pos >= self.n:
+                raise self._err("unterminated array", start_line)
+            if self.text[self.pos] == "]":
+                self._advance(1)
+                return items
+            items.append(self._parse_value())
+            self._skip_ws_and_comments()
+            if self.pos >= self.n:
+                raise self._err("unterminated array", start_line)
+            if self.text[self.pos] == ",":
+                self._advance(1)
+                continue
+            if self.text[self.pos] == "]":
+                self._advance(1)
+                return items
+            raise self._err("expected ',' or ']' in array")
+
+    def _parse_inline_table(self) -> dict[str, Any]:
+        start_line = self.line
+        self._advance(1)
+        tbl: dict[str, Any] = {}
+        while True:
+            self._skip_inline_ws()
+            if self.pos >= self.n or self.text[self.pos] == "\n":
+                raise self._err("unterminated inline table", start_line)
+            if self.text[self.pos] == "}":
+                self._advance(1)
+                return tbl
+            kv_line = self.line
+            kpath = self._parse_key_path()
+            self._skip_inline_ws()
+            if self._peek(1) != "=":
+                raise self._err("expected '=' in inline table", kv_line)
+            self._advance(1)
+            self._skip_inline_ws()
+            val = self._parse_value()
+            self._assign_dotted(tbl, kpath, val, kv_line)
+            self._skip_inline_ws()
+            if self._peek(1) == ",":
+                self._advance(1)
+                continue
+            if self._peek(1) == "}":
+                self._advance(1)
+                return tbl
+            raise self._err("expected ',' or '}' in inline table", start_line)
+
+    def _parse_scalar(self) -> Any:
+        val_line = self.line
+        start = self.pos
+        while self.pos < self.n and self.text[self.pos] not in (" ", "\t", "\n", "#", ",", "]", "}"):
+            self.pos += 1
+        token = self.text[start : self.pos]
+        if not token:
+            raise self._err("expected value", val_line)
+        if token == "true":
+            return True
+        if token == "false":
+            return False
+        if _TOML_INT_RE.match(token):
+            cleaned = token.replace("_", "")
+            try:
+                return int(cleaned, 0)
+            except ValueError as exc:
+                raise self._err(f"invalid integer {token!r}", val_line) from exc
+        if _TOML_FLOAT_RE.match(token):
+            cleaned = token.replace("_", "")
+            try:
+                return float(cleaned)
+            except ValueError as exc:
+                raise self._err(f"invalid float {token!r}", val_line) from exc
+        raise self._err(f"invalid value {token!r}", val_line)
+
+
+def parse_simple_toml(text: str) -> dict[str, Any]:
+    """Parse a TOML document using the built-in zero-dependency Python 3.9 parser."""
+    if not isinstance(text, str):
+        raise ValueError("TOML input must be a string")
+    return _TomlParser(text).parse()
+
+
+def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("Swarm config root must be a mapping/table")
+
+    swarm_sec = raw.get("swarm")
+    if swarm_sec is not None and not isinstance(swarm_sec, dict):
+        raise ValueError("'swarm' section must be a table")
+    sec = swarm_sec or {}
+
+    raw_title = raw.get("title", sec.get("title", ""))
+    if raw_title is not None and not isinstance(raw_title, str):
+        raise ValueError("'title' must be a string")
+    title = str(raw_title or "")
+
+    raw_qf = raw.get("quota_fallback", sec.get("quota_fallback", ""))
+    if isinstance(raw_qf, list):
+        quota_fallback = ",".join(str(x).strip() for x in raw_qf if str(x).strip())
+    elif raw_qf is None or isinstance(raw_qf, str):
+        quota_fallback = str(raw_qf or "")
+    else:
+        raise ValueError("'quota_fallback' must be a string or list of driver names")
+
+    raw_stall = raw.get("stall_timeout", sec.get("stall_timeout", 0.0))
+    if isinstance(raw_stall, bool) or not isinstance(raw_stall, (int, float)):
+        if raw_stall is None:
+            raw_stall = 0.0
+        else:
+            raise ValueError("'stall_timeout' must be a number")
+    stall_timeout = float(raw_stall)
+    if stall_timeout < 0:
+        raise ValueError("'stall_timeout' must be >= 0")
+
+    raw_plan = raw.get("plan", sec.get("plan"))
+    if raw_plan is not None and not isinstance(raw_plan, dict):
+        raise ValueError("'plan' must be a table/object")
+    plan: Optional[dict[str, Any]] = json.loads(json.dumps(raw_plan)) if raw_plan is not None else None
+
+    raw_channels = raw.get("channels", sec.get("channels", []))
+    if not isinstance(raw_channels, list):
+        raise ValueError("'channels' must be an array of tables")
+    channels: list[dict[str, Any]] = []
+    seen_channels: set[str] = set()
+    for idx, ch in enumerate(raw_channels):
+        if not isinstance(ch, dict) or "name" not in ch:
+            raise ValueError(f"channels[{idx}] must be a table with a 'name' field")
+        ch_name = validate_channel_name(ch["name"])
+        if ch_name in seen_channels:
+            raise ValueError(f"Duplicate channel {ch_name!r} in config")
+        seen_channels.add(ch_name)
+        topic = ch.get("topic", "")
+        if topic is not None and not isinstance(topic, str):
+            raise ValueError(f"channels[{idx}].topic must be a string")
+        channels.append({"name": ch_name, "topic": str(topic or "")})
+
+    raw_workers = raw.get("workers", sec.get("workers", []))
+    if not isinstance(raw_workers, list):
+        raise ValueError("'workers' must be an array of tables")
+    workers: list[dict[str, Any]] = []
+    seen_workers: set[str] = set()
+    for idx, w in enumerate(raw_workers):
+        if not isinstance(w, dict) or "name" not in w:
+            raise ValueError(f"workers[{idx}] must be a table with a 'name' field")
+        w_name = validate_member_name(w["name"])
+        if w_name in seen_workers:
+            raise ValueError(f"Duplicate worker {w_name!r} in config")
+        seen_workers.add(w_name)
+
+        brief = w.get("brief", "")
+        if brief is not None and not isinstance(brief, str):
+            raise ValueError(f"workers[{idx}].brief must be a string")
+
+        driver = str(w.get("driver") or "codex")
+        if driver not in VALID_DRIVERS:
+            raise ValueError(
+                f"workers[{idx}].driver {driver!r} invalid; expected one of {VALID_DRIVERS}"
+            )
+
+        model_raw = w.get("model")
+        if model_raw is not None and not isinstance(model_raw, str):
+            raise ValueError(f"workers[{idx}].model must be a string")
+        model = model_raw if model_raw else None
+
+        ws_raw = w.get("workspace", w.get("workspace_mode", "inherit")) or "inherit"
+        if not isinstance(ws_raw, str) or ws_raw not in VALID_WORKSPACE_MODES:
+            raise ValueError(
+                f"workers[{idx}].workspace {ws_raw!r} invalid; expected one of {VALID_WORKSPACE_MODES}"
+            )
+
+        w_ch_raw = w.get("channels", [])
+        if w_ch_raw is None:
+            w_ch_raw = []
+        if not isinstance(w_ch_raw, list):
+            raise ValueError(f"workers[{idx}].channels must be a list of channel names")
+        w_channels: list[str] = []
+        for c_item in w_ch_raw:
+            norm_c = validate_channel_name(c_item)
+            if norm_c not in w_channels:
+                w_channels.append(norm_c)
+
+        n_raw = w.get("n", 1)
+        if n_raw is None:
+            n_raw = 1
+        if isinstance(n_raw, bool) or not isinstance(n_raw, int) or n_raw < 1:
+            raise ValueError(f"workers[{idx}].n must be an integer >= 1")
+
+        tasks_raw = w.get("tasks", [])
+        if tasks_raw is None:
+            tasks_raw = []
+        if not isinstance(tasks_raw, list) or not all(isinstance(t, str) for t in tasks_raw):
+            raise ValueError(f"workers[{idx}].tasks must be a list of strings")
+        tasks_list = list(tasks_raw)
+
+        shard_count = len(tasks_list) if tasks_list else n_raw
+        if shard_count > 1:
+            for k in range(1, shard_count + 1):
+                validate_member_name(f"{w_name}-{k}")
+
+        fork_raw = w.get("fork")
+        if fork_raw is not None and not isinstance(fork_raw, str):
+            raise ValueError(f"workers[{idx}].fork must be a string")
+        fork_val = fork_raw.strip() if isinstance(fork_raw, str) and fork_raw.strip() else None
+        if fork_val is not None and fork_val != "coordinator":
+            validate_member_name(fork_val)
+
+        workers.append(
+            {
+                "name": w_name,
+                "brief": str(brief or ""),
+                "driver": driver,
+                "model": model,
+                "workspace": ws_raw,
+                "channels": w_channels,
+                "n": n_raw,
+                "tasks": tasks_list,
+                "fork": fork_val,
+            }
+        )
+
+    return {
+        "title": title,
+        "quota_fallback": quota_fallback,
+        "stall_timeout": stall_timeout,
+        "plan": plan,
+        "channels": channels,
+        "workers": workers,
+    }
+
+
+def parse_swarm_config_text(text: str, fmt: str = "toml") -> dict[str, Any]:
+    """Parse TOML (or JSON) swarm config text into a validated normalized dict."""
+    if not isinstance(text, str):
+        raise ValueError("Config text must be a string")
+    fmt_clean = (fmt or "toml").strip().lower()
+    stripped = text.lstrip()
+    if fmt_clean == "json" or (fmt_clean in ("toml", "auto") and stripped.startswith("{")):
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON swarm config on line {exc.lineno}: {exc.msg}") from exc
+    else:
+        raw = parse_simple_toml(text)
+    return _normalize_swarm_config_dict(raw)
+
+
+def load_swarm_config(path: Union[str, Path]) -> dict[str, Any]:
+    """Load and validate a swarm.toml (or .json) file from disk."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Swarm config file not found: {p}")
+    fmt = "json" if p.suffix.lower() == ".json" else "toml"
+    return parse_swarm_config_text(p.read_text(encoding="utf-8"), fmt=fmt)
+
+
+def _format_toml_key(key: str) -> str:
+    if _TOML_BARE_KEY_RE.match(key):
+        return key
+    return _format_toml_basic_string(key)
+
+
+def _format_toml_basic_string(val: str) -> str:
+    escaped = (
+        val.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\b", "\\b")
+        .replace("\f", "\\f")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _format_toml_multiline_or_basic(val: str) -> str:
+    if "\n" in val and '"""' not in val and "\r" not in val and not val.endswith('"'):
+        safe = val.replace("\\", "\\\\")
+        return f'"""\n{safe}"""'
+    return _format_toml_basic_string(val)
+
+
+def _format_toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, str):
+        return _format_toml_basic_string(val)
+    if isinstance(val, list):
+        inner = ", ".join(_format_toml_value(item) for item in val if item is not None)
+        return f"[{inner}]"
+    if isinstance(val, dict):
+        pairs = [
+            f"{_format_toml_key(str(k))} = {_format_toml_value(v)}"
+            for k, v in val.items()
+            if v is not None
+        ]
+        return "{ " + ", ".join(pairs) + " }"
+    raise ValueError(f"Unsupported TOML value type: {type(val).__name__}")
+
+
+def _is_array_of_tables(val: Any) -> bool:
+    return isinstance(val, list) and len(val) > 0 and all(isinstance(x, dict) for x in val)
+
+
+def _emit_toml_table(lines: list[str], path: list[str], data: dict[str, Any]) -> None:
+    scalars: list[tuple[str, Any]] = []
+    subtables: list[tuple[str, dict[str, Any]]] = []
+    arr_tables: list[tuple[str, list[dict[str, Any]]]] = []
+
+    for key, val in data.items():
+        if val is None:
+            continue
+        if isinstance(val, dict):
+            subtables.append((str(key), val))
+        elif _is_array_of_tables(val):
+            arr_tables.append((str(key), val))
+        else:
+            scalars.append((str(key), val))
+
+    header = ".".join(_format_toml_key(p) for p in path)
+    if scalars or (not subtables and not arr_tables):
+        lines.append(f"[{header}]")
+        for key, val in scalars:
+            lines.append(f"{_format_toml_key(key)} = {_format_toml_value(val)}")
+        lines.append("")
+
+    for key, sub in subtables:
+        _emit_toml_table(lines, path + [key], sub)
+
+    for key, arr in arr_tables:
+        arr_header = ".".join(_format_toml_key(p) for p in (path + [key]))
+        for item in arr:
+            lines.append(f"[[{arr_header}]]")
+            nested_subs: list[tuple[str, dict[str, Any]]] = []
+            nested_arrs: list[tuple[str, list[dict[str, Any]]]] = []
+            for ik, iv in item.items():
+                if iv is None:
+                    continue
+                if isinstance(iv, dict):
+                    nested_subs.append((str(ik), iv))
+                elif _is_array_of_tables(iv):
+                    nested_arrs.append((str(ik), iv))
+                else:
+                    lines.append(f"{_format_toml_key(str(ik))} = {_format_toml_value(iv)}")
+            lines.append("")
+            for sk, sv in nested_subs:
+                _emit_toml_table(lines, path + [key, sk], sv)
+            for ak, av in nested_arrs:
+                sub_arr_hdr = ".".join(_format_toml_key(p) for p in (path + [key, ak]))
+                for sub_item in av:
+                    lines.append(f"[[{sub_arr_hdr}]]")
+                    for sik, siv in sub_item.items():
+                        if siv is not None:
+                            lines.append(f"{_format_toml_key(str(sik))} = {_format_toml_value(siv)}")
+                    lines.append("")
+
+
+def dump_swarm_config_toml(config: dict[str, Any]) -> str:
+    """Serialize a swarm config dict into canonical round-trippable swarm.toml text."""
+    norm = _normalize_swarm_config_dict(config)
+    lines: list[str] = [
+        "# Declarative Agent Swarm Configuration (swarm.toml)",
+        f"title = {_format_toml_basic_string(norm['title'])}",
+        f"quota_fallback = {_format_toml_basic_string(norm['quota_fallback'])}",
+        f"stall_timeout = {_format_toml_value(norm['stall_timeout'])}",
+        "",
+    ]
+
+    if norm["plan"] is not None:
+        _emit_toml_table(lines, ["plan"], norm["plan"])
+
+    for ch in norm["channels"]:
+        lines.append("[[channels]]")
+        lines.append(f"name = {_format_toml_basic_string(ch['name'])}")
+        lines.append(f"topic = {_format_toml_basic_string(ch.get('topic', ''))}")
+        lines.append("")
+
+    for w in norm["workers"]:
+        lines.append("[[workers]]")
+        lines.append(f"name = {_format_toml_basic_string(w['name'])}")
+        lines.append(f"driver = {_format_toml_basic_string(w['driver'])}")
+        if w.get("model"):
+            lines.append(f"model = {_format_toml_basic_string(w['model'])}")
+        lines.append(f"workspace = {_format_toml_basic_string(w['workspace'])}")
+        if w.get("channels"):
+            lines.append(f"channels = {_format_toml_value(w['channels'])}")
+        if w.get("n", 1) != 1:
+            lines.append(f"n = {int(w['n'])}")
+        if w.get("tasks"):
+            lines.append(f"tasks = {_format_toml_value(w['tasks'])}")
+        if w.get("fork"):
+            lines.append(f"fork = {_format_toml_basic_string(w['fork'])}")
+        lines.append(f"brief = {_format_toml_multiline_or_basic(w.get('brief', ''))}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_swarm_config_template(title: str = "Project Swarm") -> str:
+    """Render a commented starter swarm.toml template."""
+    template_cfg: dict[str, Any] = {
+        "title": title or "Project Swarm",
+        "quota_fallback": "claude,gemini",
+        "stall_timeout": 180.0,
+        "plan": {
+            "goal": {
+                "title": title or "Project Swarm",
+                "line": "Parallel implementation with independent verification",
+            },
+            "threads": [
+                {"name": "implementation", "workers": ["implementer"], "status": "planned"},
+                {"name": "verification", "workers": ["verifier"], "status": "planned"},
+            ],
+        },
+        "channels": [
+            {"name": "dev", "topic": "Implementation and verification updates"},
+        ],
+        "workers": [
+            {
+                "name": "implementer",
+                "driver": "mock",
+                "workspace": "inherit",
+                "channels": ["dev"],
+                "brief": "Implement the assigned feature slice and hand off [done] to @verifier.",
+            },
+            {
+                "name": "verifier",
+                "driver": "mock",
+                "workspace": "inherit",
+                "channels": ["dev"],
+                "brief": "Verify changes independently, run tests, and report [done] to @coordinator.",
+            },
+        ],
+    }
+    header_hint = (
+        "# Switch worker `driver` to \"codex\", \"claude\", \"gemini\", or \"command\" for live runs.\n"
+    )
+    return header_hint + dump_swarm_config_toml(template_cfg)

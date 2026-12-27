@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -20,13 +20,19 @@ __all__ = [
     "TOOL_SCHEMAS",
     "WorkspaceManager",
     "build_gui_safe_path",
+    "dump_swarm_config_toml",
     "ensure_runner_daemon",
     "ensure_web_daemon",
     "interrupt_member_process",
+    "load_swarm_config",
     "parse_mentions",
     "parse_screenshots",
+    "parse_simple_toml",
+    "parse_swarm_config_text",
     "read_worker_log",
+    "render_swarm_config_template",
     "resolve_db_path",
+    "run_environment_diagnostics",
     "send_desktop_notification",
     "validate_member_name",
 ]
@@ -37,8 +43,13 @@ def __getattr__(name: str) -> Any:
         "ChannelRecord",
         "MemberRecord",
         "MessageRecord",
+        "dump_swarm_config_toml",
+        "load_swarm_config",
         "parse_mentions",
         "parse_screenshots",
+        "parse_simple_toml",
+        "parse_swarm_config_text",
+        "render_swarm_config_template",
         "resolve_db_path",
         "validate_member_name",
     ):
@@ -71,6 +82,7 @@ def __getattr__(name: str) -> Any:
         "ensure_runner_daemon",
         "interrupt_member_process",
         "read_worker_log",
+        "run_environment_diagnostics",
         "send_desktop_notification",
     ):
         from agent_swarm import runner
