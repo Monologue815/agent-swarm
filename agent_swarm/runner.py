@@ -1017,8 +1017,11 @@ class SwarmRunner:
         self.sync_tasks_from_board()
         self.dispatch_ready_tasks()
         executor = self._ensure_executor()
-        dispatched = 0
+        tick_head_seq = self.store.head_seq()
 
+        # Pass 1: Snapshot all runnable members and their unread batches up to tick_head_seq
+        # BEFORE submitting any worker threads so newly posted handoffs belong to the next tick wave.
+        to_dispatch: List[tuple[MemberRecord, List[MessageRecord]]] = []
         members = self.store.list_members(include_killed=False)
         for member in members:
             if member.mode == "external":
@@ -1031,7 +1034,11 @@ class SwarmRunner:
                 if existing is not None and not existing.done():
                     continue
 
-            unread = self.store.get_unread_for_worker(member.name)
+            unread = [
+                msg
+                for msg in self.store.get_unread_for_worker(member.name)
+                if msg.seq <= tick_head_seq
+            ]
             if not unread:
                 continue
 
@@ -1040,8 +1047,14 @@ class SwarmRunner:
                 if existing is not None and not existing.done():
                     continue
                 updated_member = self.store.update_member(member.name, status="working")
+                to_dispatch.append((updated_member, unread))
+
+        # Pass 2: Submit all snapshotted worker turns concurrently
+        dispatched = 0
+        for updated_member, unread in to_dispatch:
+            with self._lock:
                 fut = executor.submit(self._execute_worker_turn, updated_member, unread)
-                self._active_futures[member.name] = fut
+                self._active_futures[updated_member.name] = fut
                 dispatched += 1
 
         if dispatched == 0 and self.stall_timeout > 0:
