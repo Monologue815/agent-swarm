@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Iterator, Optional, Sequence, Union
 
 from agent_swarm.protocol import (
     ChannelRecord,
@@ -21,6 +21,7 @@ from agent_swarm.protocol import (
     VALID_WORKSPACE_MODES,
     WAKE_ALL_CHANNEL_VIEWERS,
     parse_mentions,
+    parse_screenshots,
     resolve_db_path,
     split_group_member_name,
     validate_channel_name,
@@ -925,15 +926,42 @@ class SwarmStore:
         self,
         since: int = 0,
         *,
+        seqs: Optional[Sequence[int]] = None,
         channel: Optional[str] = None,
         viewer: Optional[str] = None,
         mentions_only: bool = False,
         limit: int = 200,
     ) -> list[MessageRecord]:
+        conn = self._get_conn()
+
+        if seqs is not None:
+            clean_seqs = sorted({int(s) for s in seqs if int(s) > 0})
+            if not clean_seqs:
+                return []
+            placeholders = ", ".join("?" for _ in clean_seqs)
+            if channel is not None and channel != "*" and channel != "":
+                norm_ch = validate_channel_name(channel)
+                params: tuple[Any, ...] = tuple(clean_seqs) + (norm_ch,)
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE seq IN ({placeholders}) AND channel = ? ORDER BY seq ASC",
+                    params,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE seq IN ({placeholders}) ORDER BY seq ASC",
+                    tuple(clean_seqs),
+                ).fetchall()
+            exact_msgs = [self._row_to_message(row) for row in rows]
+            if mentions_only and viewer:
+                sub_ch = set(self._get_member_channels(conn, viewer))
+                return [
+                    m for m in exact_msgs if self.message_wakes_member(m, viewer, sub_ch)
+                ]
+            return exact_msgs
+
         if limit <= 0:
             return []
         since_seq = max(0, int(since))
-        conn = self._get_conn()
 
         if channel is not None and channel != "*":
             norm_ch = validate_channel_name(channel)
@@ -1090,3 +1118,212 @@ class SwarmStore:
                 (seq_str,),
             )
             return True
+
+    # ------------------------------------------------------------------
+    # Warm Context Fork, Cross-Driver Handoff & Visual Timeline (v0.3.0)
+    # ------------------------------------------------------------------
+
+    def build_context_digest(
+        self,
+        source_name: str,
+        max_messages: int = 20,
+        max_chars: int = 6000,
+    ) -> dict[str, Any]:
+        """Build a compact warm-context digest for session forking or cross-driver handoff."""
+        if not isinstance(source_name, str) or not source_name.strip():
+            raise ValueError("source_name must be a non-empty string")
+        clean_source = source_name.strip()
+        member = None if clean_source == "coordinator" else self.get_member(clean_source)
+        title = self.get_title()
+        plan = self.get_plan()
+        conn = self._get_conn()
+
+        cap = max(1, int(max_messages))
+        if clean_source == "coordinator":
+            rows = conn.execute(
+                "SELECT * FROM messages ORDER BY seq DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+            recent_msgs = [self._row_to_message(r) for r in reversed(rows)]
+        else:
+            all_rows = conn.execute("SELECT * FROM messages ORDER BY seq ASC").fetchall()
+            sub_ch = set(member.channels) if member is not None else set()
+            matched: list[MessageRecord] = []
+            for r in all_rows:
+                msg = self._row_to_message(r)
+                if (
+                    msg.sender == clean_source
+                    or clean_source in msg.mentions
+                    or self.message_wakes_member(msg, clean_source, sub_ch)
+                ):
+                    matched.append(msg)
+            recent_msgs = matched[-cap:]
+
+        lines: list[str] = [
+            f"### Swarm Context Digest (source: @{clean_source})",
+            f"- Swarm Title: {title}",
+        ]
+        if member is not None:
+            lines.append(
+                f"- Source Worker: @{member.name} (driver={member.driver}, "
+                f"model={member.model or 'default'}, workspace={member.workspace_mode}"
+                + (f", branch={member.branch_name}" if member.branch_name else "")
+                + ")"
+            )
+            if member.brief:
+                brief_preview = (
+                    member.brief[:600] + "..." if len(member.brief) > 600 else member.brief
+                )
+                lines.append(f"- Original Brief: {brief_preview}")
+        if isinstance(plan, dict):
+            goal = plan.get("goal")
+            if isinstance(goal, dict) and (goal.get("title") or goal.get("line")):
+                goal_str = " — ".join(
+                    str(part) for part in (goal.get("title"), goal.get("line")) if part
+                )
+                lines.append(f"- Plan Goal: {goal_str}")
+            elif isinstance(goal, str) and goal.strip():
+                lines.append(f"- Plan Goal: {goal.strip()}")
+
+        if recent_msgs:
+            lines.append("- Recent Relevant Board Messages:")
+            for m in recent_msgs:
+                one_line = " ".join(m.text.split())
+                if len(one_line) > 320:
+                    one_line = one_line[:317] + "..."
+                lines.append(f"  - #{m.seq} [{m.channel}] {m.sender}: {one_line}")
+        else:
+            lines.append("- Recent Relevant Board Messages: (none)")
+
+        summary_text = "\n".join(lines)
+        if max_chars > 0 and len(summary_text) > max_chars:
+            suffix = "\n... [truncated]"
+            keep = max(0, int(max_chars) - len(suffix))
+            summary_text = summary_text[:keep].rstrip() + suffix
+
+        return {
+            "source": clean_source,
+            "title": title,
+            "plan": plan,
+            "member": member.to_dict() if member is not None else None,
+            "recent_messages": [m.to_dict() for m in recent_msgs],
+            "summary_text": summary_text,
+        }
+
+    def record_fork(self, child_name: str, source_name: str) -> dict[str, Any]:
+        """Record warm-fork metadata for child_name branching from source_name."""
+        if not isinstance(child_name, str) or not child_name.strip():
+            raise ValueError("child_name must be a non-empty string")
+        if not isinstance(source_name, str) or not source_name.strip():
+            raise ValueError("source_name must be a non-empty string")
+        clean_child = child_name.strip()
+        clean_source = source_name.strip()
+
+        source_member: Optional[MemberRecord] = None
+        if clean_source != "coordinator":
+            source_member = self.get_member(clean_source)
+            if source_member is None:
+                raise ValueError(f"Fork source member {clean_source!r} does not exist")
+
+        digest = self.build_context_digest(clean_source)
+        now_iso, _ = _now_utc()
+        info: dict[str, Any] = {
+            "child": clean_child,
+            "source": clean_source,
+            "source_driver": source_member.driver if source_member is not None else None,
+            "source_model": source_member.model if source_member is not None else None,
+            "source_session_id": source_member.session_id if source_member is not None else None,
+            "source_workspace_path": (
+                source_member.workspace_path if source_member is not None else None
+            ),
+            "source_branch_name": (
+                source_member.branch_name if source_member is not None else None
+            ),
+            "summary_text": digest["summary_text"],
+            "consumed": False,
+            "created_at": now_iso,
+        }
+        self.set_meta(f"fork:{clean_child}", json.dumps(info, ensure_ascii=False))
+        return info
+
+    def get_fork_info(self, child_name: str) -> Optional[dict[str, Any]]:
+        raw = self.get_meta(f"fork:{child_name}")
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+
+    def mark_fork_consumed(self, child_name: str) -> None:
+        info = self.get_fork_info(child_name)
+        if info is None:
+            return
+        info["consumed"] = True
+        info["consumed_at"] = _now_utc()[0]
+        self.set_meta(f"fork:{child_name}", json.dumps(info, ensure_ascii=False))
+
+    def record_handoff(
+        self,
+        member_name: str,
+        old_driver: str,
+        old_model: Optional[str],
+        old_session_id: Optional[str],
+        reason: str = "model_switch",
+    ) -> dict[str, Any]:
+        """Record cross-driver/model handoff memory for member_name."""
+        if not isinstance(member_name, str) or not member_name.strip():
+            raise ValueError("member_name must be a non-empty string")
+        clean_member = member_name.strip()
+        digest = self.build_context_digest(clean_member)
+        now_iso, _ = _now_utc()
+        info: dict[str, Any] = {
+            "member": clean_member,
+            "old_driver": old_driver,
+            "old_model": old_model,
+            "old_session_id": old_session_id,
+            "reason": reason,
+            "summary_text": digest["summary_text"],
+            "created_at": now_iso,
+        }
+        self.set_meta(f"handoff:{clean_member}", json.dumps(info, ensure_ascii=False))
+        return info
+
+    def get_handoff_info(self, member_name: str) -> Optional[dict[str, Any]]:
+        raw = self.get_meta(f"handoff:{member_name}")
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+
+    def clear_handoff_info(self, member_name: str) -> None:
+        self.set_meta(f"handoff:{member_name}", None)
+
+    def list_timeline_items(self, channel: Optional[str] = None) -> list[dict[str, Any]]:
+        """Extract all Screenshot & Artifact timeline entries across board messages."""
+        conn = self._get_conn()
+        if channel is not None and channel != "" and channel != "*":
+            norm_ch = validate_channel_name(channel)
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE channel = ? ORDER BY seq ASC",
+                (norm_ch,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM messages ORDER BY seq ASC").fetchall()
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            msg = self._row_to_message(row)
+            extracted = parse_screenshots(msg.text)
+            for idx, entry in enumerate(extracted):
+                items.append(
+                    {
+                        "seq": msg.seq,
+                        "index": idx,
+                        "sender": msg.sender,
+                        "channel": msg.channel,
+                        "created_at": msg.created_at,
+                        "kind": entry["kind"],
+                        "path": entry["path"],
+                        "caption": entry["caption"],
+                    }
+                )
+        return items

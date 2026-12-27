@@ -29,6 +29,21 @@ STATIC_ASSETS: Dict[str, tuple[str, str]] = {
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
 
+ALLOWED_MEDIA_MIMES: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+}
+
+MAX_MEDIA_BYTES = 25 * 1024 * 1024
+
 
 def _to_dict(obj: Any) -> Dict[str, Any]:
     if hasattr(obj, "to_dict") and callable(obj.to_dict):
@@ -54,7 +69,6 @@ def _resolve_repo_root(store: SwarmStore, member: Optional[Any] = None) -> Path:
         ws_path_raw = getattr(member, "workspace_path", None)
         if ws_path_raw:
             ws_path = Path(ws_path_raw).expanduser().resolve()
-            # e.g. <repo>/.swarm/worktrees/<worker> or <repo>/.swarm/clones/<worker>
             if ws_path.parent.parent.name == ".swarm":
                 return ws_path.parent.parent.parent
 
@@ -64,10 +78,18 @@ def _resolve_repo_root(store: SwarmStore, member: Optional[Any] = None) -> Path:
     return Path.cwd().resolve()
 
 
+def _safe_list_timeline(store: SwarmStore, channel: Optional[str] = None) -> List[Dict[str, Any]]:
+    fn = getattr(store, "list_timeline_items", None)
+    if callable(fn):
+        return list(fn(channel))
+    return []
+
+
 def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
     members = [_to_dict(m) for m in store.list_members(include_killed=True)]
     channels = [_to_dict(c) for c in store.list_channels(include_archived=True)]
     stall = store.detect_stall()
+    timeline_items = _safe_list_timeline(store, None)
     return {
         "title": store.get_title(),
         "db_path": str(store.db_path),
@@ -76,6 +98,8 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
         "members": members,
         "channels": channels,
         "stall": stall,
+        "timeline_count": len(timeline_items),
+        "quota_fallback": store.get_meta("quota_fallback") or "",
         "web_url": store.get_meta("web_url"),
         "runner_pid": store.get_meta("runner_pid"),
     }
@@ -89,6 +113,8 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
         "plan": snapshot.get("plan"),
         "members": snapshot.get("members"),
         "channels": snapshot.get("channels"),
+        "timeline_count": snapshot.get("timeline_count"),
+        "quota_fallback": snapshot.get("quota_fallback"),
         "stalled": bool(stall.get("stalled")),
         "unfinished_work": bool(stall.get("unfinished_work")),
         "working_members": stall.get("working_members"),
@@ -157,6 +183,17 @@ class SwarmWebServer:
         except Exception:
             pass
 
+    def _track_spawned_runner(self, before_pid: Optional[str]) -> None:
+        after_pid = self.store.get_meta("runner_pid")
+        if (
+            self._in_thread_mode
+            and after_pid
+            and after_pid != before_pid
+            and after_pid.isdigit()
+        ):
+            with self._lock:
+                self._spawned_runner_pids.add(int(after_pid))
+
     def _run_loop(self) -> None:
         with self._lock:
             self._serving = True
@@ -222,8 +259,6 @@ class SwarmWebServer:
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
 
-        # If running embedded via start_in_thread() (e.g. unit tests) and /api/presets/apply
-        # spawned a detached runner daemon for this DB, terminate it cleanly on stop().
         if in_thread_mode and runner_pids:
             for rpid in runner_pids:
                 if rpid and rpid != os.getpid():
@@ -322,6 +357,14 @@ class SwarmWebServer:
                     self._handle_messages(query)
                     return
 
+                if route == "/api/timeline":
+                    self._handle_timeline(query)
+                    return
+
+                if route == "/api/media":
+                    self._handle_media(query)
+                    return
+
                 if route == "/api/members/diff":
                     self._handle_member_diff(query)
                     return
@@ -364,6 +407,14 @@ class SwarmWebServer:
                     self._handle_merge_member()
                     return
 
+                if route == "/api/members/interrupt":
+                    self._handle_interrupt_member()
+                    return
+
+                if route == "/api/members/model":
+                    self._handle_switch_member_model()
+                    return
+
                 if route == "/api/presets/apply":
                     self._handle_apply_preset()
                     return
@@ -402,10 +453,28 @@ class SwarmWebServer:
                     self._send_json(400, {"ok": False, "error": "since and limit must be integers"})
                     return
 
+                raw_seqs = query.get("seqs") or query.get("seq") or []
+                seqs_list: Optional[List[int]] = None
+                if raw_seqs:
+                    parsed_seqs: List[int] = []
+                    try:
+                        for token in raw_seqs:
+                            for part in token.split(","):
+                                part = part.strip()
+                                if part:
+                                    parsed_seqs.append(int(part))
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "error": "seqs must be integers"})
+                        return
+                    seqs_list = parsed_seqs
+
                 channel = (query.get("channel") or ["*"])[0] or "*"
                 store = server_owner.store
                 try:
-                    records = store.read_messages(since=since, channel=channel, limit=limit)
+                    if seqs_list is not None:
+                        records = store.read_messages(since=since, seqs=seqs_list, channel=channel, limit=limit)
+                    else:
+                        records = store.read_messages(since=since, channel=channel, limit=limit)
                     self._send_json(
                         200,
                         {
@@ -417,6 +486,90 @@ class SwarmWebServer:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_timeline(self, query: Dict[str, List[str]]) -> None:
+                raw_ch = ((query.get("channel") or [""])[0] or "").strip().lstrip("#")
+                channel_arg = None if raw_ch in ("", "*") else raw_ch
+                try:
+                    items = _safe_list_timeline(server_owner.store, channel_arg)
+                    self._send_json(200, {"ok": True, "items": items})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_media(self, query: Dict[str, List[str]]) -> None:
+                # SECURITY: Never accept arbitrary file paths from query parameters.
+                # Only serve allowlisted extensions indexed by exact (seq, index) on the board timeline.
+                if "path" in query or "file" in query:
+                    self._send_json(403, {"ok": False, "error": "Direct path access is forbidden; use seq and index"})
+                    return
+
+                seq_raw = ((query.get("seq") or [""])[0] or "").strip()
+                idx_raw = ((query.get("index") or [""])[0] or "").strip()
+                if not seq_raw or not idx_raw:
+                    self._send_json(400, {"ok": False, "error": "Query parameters 'seq' and 'index' are required"})
+                    return
+                try:
+                    seq_num = int(seq_raw)
+                    idx_num = int(idx_raw)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "'seq' and 'index' must be integers"})
+                    return
+                if seq_num < 1 or idx_num < 0:
+                    self._send_json(404, {"ok": False, "error": "Timeline item out of bounds"})
+                    return
+
+                items = _safe_list_timeline(server_owner.store, None)
+                matched: Optional[Dict[str, Any]] = None
+                for item in items:
+                    if int(item.get("seq", -1)) == seq_num and int(item.get("index", -1)) == idx_num:
+                        matched = item
+                        break
+
+                if matched is None:
+                    self._send_json(
+                        404,
+                        {"ok": False, "error": f"Timeline media item not found for seq={seq_num}, index={idx_num}"},
+                    )
+                    return
+
+                raw_item_path = str(matched.get("path") or "").strip()
+                if not raw_item_path:
+                    self._send_json(404, {"ok": False, "error": "Empty timeline item path"})
+                    return
+
+                resolved_path = Path(raw_item_path).expanduser().resolve(strict=False)
+                ext = resolved_path.suffix.lower()
+                mime_type = ALLOWED_MEDIA_MIMES.get(ext)
+                if mime_type is None:
+                    self._send_json(
+                        403,
+                        {"ok": False, "error": f"Disallowed media file extension: {ext or '<none>'}"},
+                    )
+                    return
+
+                if not resolved_path.is_file():
+                    self._send_json(404, {"ok": False, "error": "Referenced timeline file not found on disk"})
+                    return
+
+                try:
+                    size = resolved_path.stat().st_size
+                    if size > MAX_MEDIA_BYTES:
+                        self._send_json(413, {"ok": False, "error": "Media file exceeds 25MB preview limit"})
+                        return
+                    data = resolved_path.read_bytes()
+                except OSError as exc:
+                    self._send_json(404, {"ok": False, "error": f"Unable to read media file: {exc}"})
+                    return
+
+                extra_headers: Dict[str, str] = {
+                    "X-Content-Type-Options": "nosniff",
+                }
+                if ext == ".svg":
+                    extra_headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'"
+
+                self._send_bytes(200, data, mime_type, extra_headers=extra_headers)
 
             def _handle_member_diff(self, query: Dict[str, List[str]]) -> None:
                 name = ((query.get("name") or [""])[0] or "").strip().lstrip("@")
@@ -543,6 +696,95 @@ class SwarmWebServer:
                     res.setdefault("error", str(res.get("summary") or "Workspace merge failed"))
                     self._send_json(409, res)
 
+            def _handle_interrupt_member(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+                name = str(body.get("name") or "").strip().lstrip("@")
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "Member name is required"})
+                    return
+
+                steer_val = body.get("steer") if body.get("steer") is not None else body.get("brief")
+                steer = str(steer_val).strip() if isinstance(steer_val, str) else ""
+                sender = str(body.get("sender") or "human").strip() or "human"
+                auto_daemon = bool(body.get("auto_daemon", True))
+
+                store = server_owner.store
+                member = store.get_member(name)
+                if member is None:
+                    self._send_json(404, {"ok": False, "error": f"Member not found: {name}"})
+                    return
+
+                before_runner_pid = store.get_meta("runner_pid")
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store, member)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller=sender,
+                        auto_daemon=auto_daemon,
+                        auto_web=False,
+                    )
+                    tool_args: Dict[str, Any] = {
+                        "action": "interrupt",
+                        "name": name,
+                        "brief": steer,
+                    }
+                    if steer:
+                        tool_args["steer"] = steer
+                    res = dict(handler.handle_tool("swarm", tool_args))
+                    res.setdefault("ok", True)
+                    server_owner._track_spawned_runner(before_runner_pid)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_switch_member_model(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                tool_args: Dict[str, Any] = {"action": "model"}
+                raw_name = body.get("name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    tool_args["name"] = raw_name.strip().lstrip("@")
+
+                raw_model = body.get("model")
+                if isinstance(raw_model, str) and raw_model.strip():
+                    tool_args["model"] = raw_model.strip()
+
+                raw_driver = body.get("driver")
+                if isinstance(raw_driver, str) and raw_driver.strip():
+                    tool_args["driver"] = raw_driver.strip()
+
+                if "quota_fallback" in body and body.get("quota_fallback") is not None:
+                    tool_args["quota_fallback"] = str(body.get("quota_fallback")).strip()
+
+                store = server_owner.store
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    res = dict(handler.handle_tool("swarm", tool_args))
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
             def _handle_get_presets(self) -> None:
                 store = server_owner.store
                 try:
@@ -607,17 +849,7 @@ class SwarmWebServer:
                     )
                     res = dict(handler.handle_tool("swarm", tool_args))
                     res.setdefault("ok", True)
-
-                    after_runner_pid = store.get_meta("runner_pid")
-                    if (
-                        server_owner._in_thread_mode
-                        and after_runner_pid
-                        and after_runner_pid != before_runner_pid
-                        and after_runner_pid.isdigit()
-                    ):
-                        with server_owner._lock:
-                            server_owner._spawned_runner_pids.add(int(after_runner_pid))
-
+                    server_owner._track_spawned_runner(before_runner_pid)
                     self._send_json(200, res)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
@@ -802,7 +1034,6 @@ class SwarmWebServer:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                     return
 
-                # Clean up isolated worktrees/clones if runtime workspaces module is available.
                 try:
                     from agent_swarm.workspaces import WorkspaceManager
 
@@ -868,7 +1099,6 @@ def ensure_web_daemon(
         if port_matches and _is_web_healthy(existing_url, timeout=0.5):
             return existing_url
 
-    # Clear stale URL before launching detached daemon so polling sees the fresh bind.
     store.set_meta("web_url", "")
 
     python_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable

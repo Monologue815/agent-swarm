@@ -16,6 +16,8 @@ WAKE_ALL_CHANNEL_VIEWERS = ("coordinator", "monitor", "narrator")
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 _CHANNEL_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@#([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEMBER_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
+_MEDIA_LINE_RE = re.compile(r"(?:^|[\s>*(\[-])(screenshot|artifact):\s*(.+)$", re.IGNORECASE)
+_OFFLOADED_MARKER_RE = re.compile(r"\[offloaded\s+\d+\s+chars\s+to\s+([^\]]+)\]")
 
 
 def resolve_db_path(
@@ -88,6 +90,51 @@ def parse_mentions(text: str) -> tuple[list[str], list[str], bool]:
             member_mentions.append(member)
 
     return (member_mentions, channel_mentions, mention_all)
+
+
+def parse_screenshots(text: str) -> list[dict[str, str]]:
+    """Extract ordered Screenshot and Artifact entries from message text without duplicates."""
+    if not text or not isinstance(text, str):
+        return []
+
+    items: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for line in text.splitlines():
+        for off_match in _OFFLOADED_MARKER_RE.finditer(line):
+            off_path = off_match.group(1).strip().strip("`\"'").strip()
+            if off_path and ("artifact", off_path) not in seen:
+                seen.add(("artifact", off_path))
+                items.append(
+                    {
+                        "kind": "artifact",
+                        "path": off_path,
+                        "caption": "Offloaded large message",
+                    }
+                )
+
+        media_match = _MEDIA_LINE_RE.search(line)
+        if media_match is not None:
+            kind = media_match.group(1).lower()
+            remainder = media_match.group(2)
+            if "|" in remainder:
+                raw_path, raw_caption = remainder.split("|", 1)
+                caption = raw_caption.strip()
+            else:
+                raw_path = remainder
+                caption = ""
+            clean_path = raw_path.strip().strip("`\"'").strip()
+            if clean_path and (kind, clean_path) not in seen:
+                seen.add((kind, clean_path))
+                items.append(
+                    {
+                        "kind": kind,
+                        "path": clean_path,
+                        "caption": caption,
+                    }
+                )
+
+    return items
 
 
 def split_group_member_name(name: str) -> Optional[str]:

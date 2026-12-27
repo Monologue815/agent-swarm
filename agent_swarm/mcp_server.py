@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import html
 import json
 import os
 import sys
@@ -12,7 +13,149 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
+
+MCP_RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "swarm://board/status",
+        "name": "Swarm Roster & Board Status",
+        "description": (
+            "Live JSON snapshot of swarm title, roster members, channels, plan, "
+            "stall state, and web dashboard URL."
+        ),
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "swarm://board/messages",
+        "name": "Swarm Board Messages",
+        "description": "Recent messages posted across all channels on the shared swarm board.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "swarm://board/timeline",
+        "name": "Swarm Visual & Artifact Timeline",
+        "description": "Chronological timeline of screenshots and artifacts posted on the board.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "swarm://ui/dashboard",
+        "name": "Swarm Compact HTML Dashboard",
+        "description": (
+            "Self-contained HTML status, roster, recent board posts, and visual timeline widget "
+            "with link to the live web dashboard."
+        ),
+        "mimeType": "text/html",
+    },
+]
+
+
+def _render_dashboard_html(
+    status_data: dict[str, Any],
+    messages: list[dict[str, Any]],
+    timeline_items: list[dict[str, Any]],
+) -> str:
+    title = html.escape(str(status_data.get("title") or "Agent Swarm"))
+    head_seq = int(status_data.get("head_seq") or 0)
+    web_url = str(status_data.get("web_url") or "")
+    open_board = html.escape(str(status_data.get("open_board") or ""))
+
+    web_link_html = (
+        f'<a class="link" href="{html.escape(web_url)}" target="_blank" rel="noopener">'
+        f"Open Live Dashboard ({html.escape(web_url)})</a>"
+        if web_url
+        else f'<span class="muted">{open_board}</span>'
+    )
+
+    member_rows: list[str] = []
+    for m in status_data.get("members", []):
+        st = html.escape(str(m.get("status") or "waiting"))
+        member_rows.append(
+            "<tr>"
+            f"<td>@{html.escape(str(m.get('name') or ''))}</td>"
+            f'<td><span class="badge st-{st}">{st}</span></td>'
+            f"<td>{html.escape(str(m.get('driver') or ''))}</td>"
+            f"<td>{html.escape(str(m.get('workspace_mode') or 'inherit'))}</td>"
+            f"<td>#{int(m.get('last_seen_seq') or 0)}</td>"
+            "</tr>"
+        )
+    roster_html = (
+        "<table><thead><tr><th>Agent</th><th>Status</th><th>Driver</th>"
+        "<th>Workspace</th><th>Seen</th></tr></thead><tbody>"
+        + "".join(member_rows)
+        + "</tbody></table>"
+        if member_rows
+        else '<p class="muted">No active roster members yet.</p>'
+    )
+
+    msg_items: list[str] = []
+    for msg in messages[-20:]:
+        seq = int(msg.get("seq") or 0)
+        ch = html.escape(str(msg.get("channel") or "main"))
+        sender = html.escape(str(msg.get("sender") or "?"))
+        body = html.escape(str(msg.get("text") or ""))
+        if len(body) > 280:
+            body = body[:277] + "..."
+        msg_items.append(
+            f'<div class="msg"><span class="seq">#{seq}</span> '
+            f'<span class="ch">[{ch}]</span> <strong>@{sender}</strong>: {body}</div>'
+        )
+    messages_html = (
+        "".join(msg_items)
+        if msg_items
+        else '<p class="muted">No messages posted yet.</p>'
+    )
+
+    tl_items: list[str] = []
+    for item in timeline_items[-12:]:
+        seq = int(item.get("seq") or 0)
+        kind = html.escape(str(item.get("kind") or "artifact"))
+        path = html.escape(str(item.get("path") or ""))
+        caption = html.escape(str(item.get("caption") or ""))
+        tl_items.append(
+            f'<div class="tl"><span class="badge">{kind}</span> '
+            f'<span class="seq">#{seq}</span> <code>{path}</code>'
+            + (f" — {caption}" if caption else "")
+            + "</div>"
+        )
+    timeline_html = (
+        "".join(tl_items)
+        if tl_items
+        else '<p class="muted">No screenshots or artifacts recorded yet.</p>'
+    )
+
+    return (
+        "<!doctype html>\n"
+        '<html lang="en"><head><meta charset="utf-8">'
+        f"<title>{title} — Swarm Dashboard</title>"
+        "<style>"
+        ":root{color-scheme:dark light;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;}"
+        "body{margin:0;padding:16px;background:#0f172a;color:#e2e8f0;line-height:1.45;}"
+        "h1{font-size:18px;margin:0 0 4px 0;}h2{font-size:13px;text-transform:uppercase;"
+        "letter-spacing:.06em;color:#94a3b8;margin:16px 0 8px 0;}"
+        ".top{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;"
+        "border-bottom:1px solid #1e293b;padding-bottom:10px;}"
+        ".link{color:#38bdf8;text-decoration:none;font-size:13px;}"
+        ".muted{color:#64748b;font-size:13px;}"
+        "table{width:100%;border-collapse:collapse;font-size:13px;}"
+        "th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #1e293b;}"
+        ".badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;"
+        "background:#1e293b;color:#cbd5e1;}"
+        ".st-working{background:#1d4ed8;color:#eff6ff;}.st-waiting{background:#065f46;color:#d1fae5;}"
+        ".st-killed{background:#7f1d1d;color:#fee2e2;}"
+        ".msg,.tl{font-size:13px;padding:6px 8px;border-radius:6px;background:#1e293b;margin-bottom:6px;"
+        "white-space:pre-wrap;word-break:break-word;}"
+        ".seq{color:#38bdf8;font-family:ui-monospace,monospace;}"
+        ".ch{color:#94a3b8;font-family:ui-monospace,monospace;}"
+        "code{font-family:ui-monospace,monospace;font-size:12px;color:#fcd34d;}"
+        "</style></head><body>"
+        f'<div class="top"><div><h1>{title}</h1>'
+        f'<span class="muted">Board head #{head_seq}</span></div>'
+        f"<div>{web_link_html}</div></div>"
+        f"<h2>Roster</h2>{roster_html}"
+        f"<h2>Timeline ({len(timeline_items)})</h2>{timeline_html}"
+        f"<h2>Recent Messages</h2>{messages_html}"
+        "</body></html>"
+    )
 
 
 class MCPServer:
@@ -180,6 +323,7 @@ class MCPServer:
                     "protocolVersion": client_version or DEFAULT_PROTOCOL_VERSION,
                     "capabilities": {
                         "tools": {"listChanged": False},
+                        "resources": {"listChanged": False},
                     },
                     "serverInfo": {
                         "name": "agent-swarm",
@@ -195,7 +339,10 @@ class MCPServer:
             return self._ok_response(req_id, {"tools": TOOL_SCHEMAS})
 
         if method == "resources/list":
-            return self._ok_response(req_id, {"resources": []})
+            return self._ok_response(req_id, {"resources": MCP_RESOURCES})
+
+        if method == "resources/read":
+            return self._handle_resources_read(req_id, params_dict)
 
         if method == "resources/templates/list":
             return self._ok_response(req_id, {"resourceTemplates": []})
@@ -207,6 +354,123 @@ class MCPServer:
             return self._handle_tools_call(req_id, params_dict)
 
         return self._error_response(req_id, -32601, f"Method not found: {method}")
+
+    def _build_readonly_status(self) -> dict[str, Any]:
+        store = self.handler.store
+        web_url = store.get_meta("web_url") or None
+        open_board = web_url or f"agent-swarm watch --db {store.db_path}"
+        return {
+            "ok": True,
+            "title": store.get_title(),
+            "db_path": str(store.db_path),
+            "repo_root": str(self.handler.repo_root),
+            "head_seq": store.head_seq(),
+            "quota_fallback": store.get_meta("quota_fallback") or "",
+            "members": [m.to_dict() for m in store.list_members(include_killed=True)],
+            "channels": [c.to_dict() for c in store.list_channels(include_archived=False)],
+            "plan": store.get_plan(),
+            "stall": store.detect_stall(),
+            "web_url": web_url,
+            "open_board": open_board,
+        }
+
+    def _handle_resources_read(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        uri = str(params.get("uri") or "").strip()
+        if not uri:
+            return self._error_response(req_id, -32602, "Invalid params: missing resource 'uri'")
+
+        store = self.handler.store
+        try:
+            with contextlib.redirect_stdout(self._err):
+                if uri == "swarm://board/status":
+                    payload = self._build_readonly_status()
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
+                    )
+
+                if uri == "swarm://board/messages":
+                    msgs = [
+                        m.to_dict()
+                        for m in store.read_messages(since=0, channel="*", limit=200)
+                    ]
+                    payload = {
+                        "ok": True,
+                        "title": store.get_title(),
+                        "head_seq": store.head_seq(),
+                        "count": len(msgs),
+                        "messages": msgs,
+                    }
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
+                    )
+
+                if uri == "swarm://board/timeline":
+                    items = store.list_timeline_items(None)
+                    payload = {
+                        "ok": True,
+                        "title": store.get_title(),
+                        "count": len(items),
+                        "items": items,
+                    }
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
+                    )
+
+                if uri == "swarm://ui/dashboard":
+                    status_data = self._build_readonly_status()
+                    msgs = [
+                        m.to_dict()
+                        for m in store.read_messages(since=0, channel="*", limit=50)
+                    ]
+                    tl_items = store.list_timeline_items(None)
+                    html_doc = _render_dashboard_html(status_data, msgs, tl_items)
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "text/html",
+                                    "text": html_doc,
+                                }
+                            ]
+                        },
+                    )
+        except Exception as exc:
+            return self._error_response(req_id, -32603, f"Resource read failed: {exc}")
+
+        return self._error_response(req_id, -32602, f"Resource not found: {uri}")
 
     def _handle_tools_call(
         self,

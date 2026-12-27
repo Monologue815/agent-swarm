@@ -68,6 +68,18 @@ class WorkspaceManager:
             return None
         return res.stdout.strip() or None
 
+    def _resolve_start_point(self, base_ref: Optional[str]) -> str:
+        if base_ref and base_ref.strip():
+            ref = base_ref.strip()
+            res = self._run_git(
+                ["rev-parse", "--verify", f"{ref}^{{commit}}"],
+                cwd=self.repo_root,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        return "HEAD"
+
     def _ensure_git_repo_with_commit(self) -> str:
         self.repo_root.mkdir(parents=True, exist_ok=True)
         top = self._run_git(["rev-parse", "--show-toplevel"], cwd=self.repo_root, check=False)
@@ -104,6 +116,8 @@ class WorkspaceManager:
         worker_name: str,
         mode: str = "inherit",
         swarm_id: str = "default",
+        *,
+        base_ref: Optional[str] = None,
     ) -> Tuple[str, Optional[str]]:
         norm_mode = (mode or "inherit").strip().lower()
         if norm_mode not in ("inherit", "worktree", "branch"):
@@ -116,6 +130,7 @@ class WorkspaceManager:
             return str(self.repo_root), None
 
         self._ensure_git_repo_with_commit()
+        start_point = self._resolve_start_point(base_ref)
         branch_name, dir_leaf = self._branch_and_subdir(worker_name, swarm_id)
 
         if norm_mode == "worktree":
@@ -135,7 +150,7 @@ class WorkspaceManager:
                 self._run_git(["worktree", "prune"], cwd=self.repo_root, check=False)
 
             self._run_git(
-                ["worktree", "add", "-B", branch_name, str(wt_path), "HEAD"],
+                ["worktree", "add", "-B", branch_name, str(wt_path), start_point],
                 cwd=self.repo_root,
                 check=True,
             )
@@ -153,8 +168,11 @@ class WorkspaceManager:
             cwd=self.repo_root,
             check=True,
         )
+        checkout_args = ["checkout", "-B", branch_name]
+        if start_point != "HEAD":
+            checkout_args.append(start_point)
         self._run_git(
-            ["checkout", "-B", branch_name],
+            checkout_args,
             cwd=clone_path,
             check=True,
         )
@@ -267,7 +285,6 @@ class WorkspaceManager:
         base_head = self._head_commit(self.repo_root)
 
         if not is_inherit and base_head is not None:
-            # For isolated clone mode, ensure base_head commit object is available inside ws_path
             if (ws_path / ".git").is_dir():
                 has_base = self._run_git(
                     ["cat-file", "-e", f"{base_head}^{{commit}}"],
@@ -376,7 +393,6 @@ class WorkspaceManager:
 
         notes: List[str] = []
 
-        # 1. Check and auto-commit dirty changes inside isolated workspace if present
         if ws_path is not None and ws_path.exists() and ws_path != self.repo_root:
             status_res = self._run_git(["status", "--porcelain"], cwd=ws_path, check=False)
             if status_res.returncode == 0 and status_res.stdout.strip():
@@ -395,8 +411,6 @@ class WorkspaceManager:
                 if commit_res.returncode == 0:
                     notes.append("auto-committed dirty workspace changes")
 
-            # If workspace is an isolated clone (.git is a directory rather than worktree gitfile),
-            # fetch its branch into repo_root before merging.
             git_marker = ws_path / ".git"
             if git_marker.is_dir():
                 fetch_res = self._run_git(
@@ -416,7 +430,6 @@ class WorkspaceManager:
                         "commit": None,
                     }
 
-        # 2. Verify branch exists in repo_root
         verify_res = self._run_git(
             ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
             cwd=self.repo_root,
@@ -429,7 +442,6 @@ class WorkspaceManager:
                 "commit": None,
             }
 
-        # 3. Merge branch into repo_root's current branch
         prefix = self._git_commit_prefix_args(self.repo_root)
         merge_res = self._run_git(
             [

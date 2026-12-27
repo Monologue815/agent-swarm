@@ -21,7 +21,12 @@ from agent_swarm.adapters import (
     get_adapter,
     list_available_drivers,
 )
-from agent_swarm.runner import SwarmRunner, read_worker_log
+from agent_swarm.runner import (
+    CoordinatorSupervisor,
+    SwarmRunner,
+    interrupt_member_process,
+    read_worker_log,
+)
 from agent_swarm.store import SwarmStore
 from agent_swarm.workspaces import WorkspaceManager
 
@@ -508,6 +513,217 @@ class TestAdaptersAndRunner(unittest.TestCase):
                 os.environ.pop("SWARM_CUSTOM_CMD", None)
             else:
                 os.environ["SWARM_CUSTOM_CMD"] = old_cmd
+
+    def test_v030_warm_fork_branch_and_claude_fork_session(self) -> None:
+        # 1. Branch-point worktree forking inherits parent's unmerged branch commits
+        wm = WorkspaceManager(self.root)
+        p_wt_str, p_branch = wm.prepare("parent-wt", mode="worktree")
+        p_wt = Path(p_wt_str)
+        (p_wt / "parent_only.py").write_text("SHARED_BASE = True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "parent_only.py"], cwd=str(p_wt), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Parent branch commit"], cwd=str(p_wt), check=True, capture_output=True)
+        self.assertFalse((self.root / "parent_only.py").exists())
+
+        c_wt_str, c_branch = wm.prepare("child-wt", mode="worktree", base_ref=p_branch)
+        c_wt = Path(c_wt_str)
+        self.assertTrue((c_wt / "parent_only.py").exists(), "Child worktree must inherit base_ref commits")
+
+        # 2. ClaudeAdapter --fork-session flag construction when fork_session_id is passed
+        claude_args_log = self.root / "claude_fork_args.jsonl"
+        fake_claude = self._make_fake_cli(
+            "fake_claude_fork.py",
+            textwrap.dedent(
+                """
+                import json, os, sys
+                args = sys.argv[1:]
+                with open(os.environ["FAKE_CLAUDE_FORK_LOG"], "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(args) + "\\n")
+                print(json.dumps({"session_id": "forked-claude-sid-2", "result": "@coordinator [done] forked turn"}))
+                """
+            ),
+        )
+        fork_member = self.store.add_member(
+            "claude-child",
+            brief="Continue from parent session",
+            driver="claude",
+            workspace_path=c_wt_str,
+        )
+        unread = self.store.get_unread_for_worker("claude-child")
+        old_claude = os.environ.get("SWARM_CLAUDE_CMD")
+        try:
+            os.environ["SWARM_CLAUDE_CMD"] = str(fake_claude)
+            os.environ["FAKE_CLAUDE_FORK_LOG"] = str(claude_args_log)
+            c_adapter = get_adapter("claude")
+            res = c_adapter.run(
+                fork_member,
+                unread,
+                store=self.store,
+                repo_root=self.root,
+                warm_context="Parent found auth bug in refresh.py",
+                fork_session_id="parent-claude-sid-1",
+            )
+            self.assertTrue(res.ok, f"Claude fork failed: {res}")
+            logged = claude_args_log.read_text(encoding="utf-8").splitlines()[0]
+            self.assertIn("--resume", logged)
+            self.assertIn("parent-claude-sid-1", logged)
+            self.assertIn("--fork-session", logged)
+            self.assertIn("Warm Context", logged)
+        finally:
+            os.environ.pop("FAKE_CLAUDE_FORK_LOG", None)
+            if old_claude is None:
+                os.environ.pop("SWARM_CLAUDE_CMD", None)
+            else:
+                os.environ["SWARM_CLAUDE_CMD"] = old_claude
+
+        # 3. SwarmRunner injects warm fork context once and marks fork consumed
+        self.store.add_member("src-worker", brief="Initial research", driver="command", workspace_path=str(self.root))
+        self.store.post_message("src-worker", "Key finding: use WAL mode")
+        self.store.add_member("forked-cmd", brief="Follow up on finding", driver="command", workspace_path=str(self.root))
+        self.store.record_fork("forked-cmd", "src-worker")
+        # Mark src-worker seen so only forked-cmd runs
+        self.store.update_member("src-worker", last_seen_seq=self.store.head_seq())
+
+        echo_warm_py = (
+            "import sys; prompt = sys.stdin.read(); "
+            "has_warm = 'Warm Context' in prompt; "
+            "print(f'@coordinator [done] has_warm={has_warm}')"
+        )
+        old_cmd = os.environ.get("SWARM_CUSTOM_CMD")
+        try:
+            os.environ["SWARM_CUSTOM_CMD"] = f"{sys.executable} -c {repr(echo_warm_py)}"
+            runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05)
+            runner.tick_once()
+
+            fork_state = self.store.get_fork_info("forked-cmd")
+            assert fork_state is not None
+            self.assertTrue(fork_state.get("consumed"))
+            posts1 = [m for m in self.store.read_messages(since=0, channel="*") if m.sender == "forked-cmd"]
+            self.assertTrue(any("has_warm=True" in m.text for m in posts1))
+
+            # Second turn should NOT re-inject consumed fork context
+            self.store.post_message("coordinator", "@forked-cmd second turn check")
+            runner.tick_once()
+            posts2 = [m for m in self.store.read_messages(since=0, channel="*") if m.sender == "forked-cmd"]
+            self.assertTrue(any("has_warm=False" in m.text for m in posts2))
+        finally:
+            if old_cmd is None:
+                os.environ.pop("SWARM_CUSTOM_CMD", None)
+            else:
+                os.environ["SWARM_CUSTOM_CMD"] = old_cmd
+            wm.cleanup("child-wt", "worktree", c_wt_str, c_branch)
+            wm.cleanup("parent-wt", "worktree", p_wt_str, p_branch)
+
+    def test_v030_live_soft_interrupt_steer_quota_failover_and_supervisor(self) -> None:
+        # 1. Live soft-interrupt & steer on a real running subprocess worker
+        steerable_py = (
+            "import sys, time\n"
+            "prompt = sys.stdin.read()\n"
+            "if '[steer]' in prompt:\n"
+            "    print('@coordinator [done] steered execution complete!')\n"
+            "else:\n"
+            "    time.sleep(8.0)\n"
+            "    print('@coordinator [done] unsteered slow finish')\n"
+        )
+        old_cmd = os.environ.get("SWARM_CUSTOM_CMD")
+        runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05)
+        runner.start_in_thread()
+        try:
+            os.environ["SWARM_CUSTOM_CMD"] = f"{sys.executable} -c {repr(steerable_py)}"
+            t0 = time.monotonic()
+            self.store.add_member(
+                "steerable",
+                brief="Start slow task",
+                mode="spawn",
+                driver="command",
+                workspace_path=str(self.root),
+            )
+
+            # Wait until steerable is working and live PID is recorded
+            pid_deadline = time.monotonic() + 4.0
+            live_pid = None
+            while time.monotonic() < pid_deadline:
+                m = self.store.get_member("steerable")
+                if m is not None and m.status == "working" and m.pid:
+                    live_pid = m.pid
+                    break
+                time.sleep(0.04)
+            self.assertIsNotNone(live_pid, "Expected active worker PID to be recorded during turn")
+
+            # Soft-interrupt and immediately post [steer] instruction
+            int_res = interrupt_member_process(self.store, "steerable", grace_seconds=0.6)
+            self.assertTrue(int_res["ok"])
+            self.store.post_message("coordinator", "@steerable [steer] pivot to fast path")
+
+            # Wait for steered [done] reply
+            steer_deadline = time.monotonic() + 5.0
+            steered_done = False
+            while time.monotonic() < steer_deadline:
+                msgs = self.store.read_messages(since=0, channel="*")
+                if any(m.sender == "steerable" and "steered execution complete!" in m.text for m in msgs):
+                    steered_done = True
+                    break
+                time.sleep(0.05)
+
+            elapsed = time.monotonic() - t0
+            self.assertTrue(steered_done, "Steered worker did not complete steered turn")
+            self.assertLess(elapsed, 5.5, f"Interrupt + steer should pre-empt 8s sleep (took {elapsed:.2f}s)")
+            all_msgs = self.store.read_messages(since=0, channel="*")
+            self.assertFalse(
+                any("[error]" in m.text and "steerable" in m.text for m in all_msgs),
+                "Soft interrupt must NOT emit an [error] post",
+            )
+        finally:
+            runner.stop()
+            if old_cmd is None:
+                os.environ.pop("SWARM_CUSTOM_CMD", None)
+            else:
+                os.environ["SWARM_CUSTOM_CMD"] = old_cmd
+
+        # 2. Automatic Quota Failover (codex 429 -> mock fallback)
+        quota_codex = self._make_fake_cli(
+            "quota_codex.py",
+            "import sys; sys.stderr.write('Error 429: insufficient_quota\\n'); sys.exit(1)\n",
+        )
+        self.store.set_meta("quota_fallback", "mock")
+        old_codex = os.environ.get("SWARM_CODEX_CMD")
+        try:
+            os.environ["SWARM_CODEX_CMD"] = str(quota_codex)
+            self.store.add_member(
+                "quota-worker",
+                brief="Implement resilient feature",
+                mode="spawn",
+                driver="codex",
+                model="gpt-5-codex",
+                workspace_path=str(self.root),
+            )
+            failover_runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05)
+            # First tick hits 429 on codex -> switches driver to mock and posts [quota-failover]
+            failover_runner.tick_once()
+            switched = self.store.get_member("quota-worker")
+            assert switched is not None
+            self.assertEqual(switched.driver, "mock")
+            board_after_failover = self.store.read_messages(since=0, channel="*")
+            self.assertTrue(any("[quota-failover]" in m.text for m in board_after_failover))
+
+            # Second tick executes the preserved unread task on mock driver and clears handoff
+            if not any(m.sender == "quota-worker" for m in board_after_failover):
+                failover_runner.tick_once()
+            board_after_retry = self.store.read_messages(since=0, channel="*")
+            self.assertTrue(any(m.sender == "quota-worker" for m in board_after_retry))
+            self.assertIsNone(self.store.get_handoff_info("quota-worker"))
+        finally:
+            if old_codex is None:
+                os.environ.pop("SWARM_CODEX_CMD", None)
+            else:
+                os.environ["SWARM_CODEX_CMD"] = old_codex
+
+        # 3. Event-driven CoordinatorSupervisor
+        self.store.post_message("quota-worker", "@coordinator [done] ready for supervisor review")
+        sup = CoordinatorSupervisor(self.store, repo_root=self.root, driver="mock", notify=False, poll_interval=0.05)
+        step_res = sup.step_once()
+        self.assertIsInstance(step_res, dict)
+        run_res = sup.run_until_done(timeout=2.0, max_turns=3)
+        self.assertIsInstance(run_res, dict)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-/* Agent Swarm · Live Observability, Worktree Diff/Merge, Logs & Presets Console (v0.2) */
+/* Agent Swarm · Live Observability, Visual Timeline, Steer/Interrupt & Cross-Driver Console (v0.3) */
 (function () {
   "use strict";
 
@@ -23,6 +23,8 @@
     },
   ];
 
+  const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
+
   const state = {
     title: "Untitled Swarm",
     dbPath: "",
@@ -31,6 +33,10 @@
     members: [],
     channels: [],
     stall: null,
+    timelineCount: 0,
+    quotaFallback: "",
+    timelineItems: [],
+    overviewTab: "plan", // "plan" | "timeline"
     messages: [],
     messagesBySeq: new Map(),
     activeChannel: "*",
@@ -47,10 +53,13 @@
     // Worker Inspector State
     inspectorOpen: false,
     inspectorWorker: null,
-    inspectorTab: "diff", // "diff" | "logs"
+    inspectorTab: "diff",
     inspectorDiffData: null,
     logPollTimer: null,
     logAutoScroll: true,
+
+    // Media Lightbox State
+    lightboxSeq: null,
 
     // Presets Modal State
     presets: FALLBACK_PRESETS,
@@ -80,6 +89,9 @@
     copyJoinLabel: document.getElementById("copyJoinLabel"),
     togglePlanBtn: document.getElementById("togglePlanBtn"),
     closeDrawerBtn: document.getElementById("closeDrawerBtn"),
+    overviewTabPlan: document.getElementById("overviewTabPlan"),
+    overviewTabTimeline: document.getElementById("overviewTabTimeline"),
+    timelineCountBadge: document.getElementById("timelineCountBadge"),
     themeToggleBtn: document.getElementById("themeToggleBtn"),
     themeIconMoon: document.getElementById("themeIconMoon"),
     themeIconSun: document.getElementById("themeIconSun"),
@@ -106,8 +118,9 @@
     composerInput: document.getElementById("composerInput"),
     sendMsgBtn: document.getElementById("sendMsgBtn"),
     planContent: document.getElementById("planContent"),
+    timelineContent: document.getElementById("timelineContent"),
 
-    // Inspector Drawer
+    // Inspector Drawer + v0.3 Control Deck
     inspectorBackdrop: document.getElementById("inspectorBackdrop"),
     inspectorDrawer: document.getElementById("inspectorDrawer"),
     inspectorStatusDot: document.getElementById("inspectorStatusDot"),
@@ -116,6 +129,14 @@
     inspectorDriverBadge: document.getElementById("inspectorDriverBadge"),
     inspectorWorkspaceBadge: document.getElementById("inspectorWorkspaceBadge"),
     closeInspectorBtn: document.getElementById("closeInspectorBtn"),
+    inspectorSteerForm: document.getElementById("inspectorSteerForm"),
+    inspectorSteerInput: document.getElementById("inspectorSteerInput"),
+    inspectorInterruptBtn: document.getElementById("inspectorInterruptBtn"),
+    inspectorModelForm: document.getElementById("inspectorModelForm"),
+    inspectorDriverSelect: document.getElementById("inspectorDriverSelect"),
+    inspectorModelInput: document.getElementById("inspectorModelInput"),
+    inspectorQuotaFallbackInput: document.getElementById("inspectorQuotaFallbackInput"),
+    applyModelSwitchBtn: document.getElementById("applyModelSwitchBtn"),
     tabBtnDiff: document.getElementById("tabBtnDiff"),
     tabBtnLogs: document.getElementById("tabBtnLogs"),
     inspectorDiffPane: document.getElementById("inspectorDiffPane"),
@@ -143,6 +164,14 @@
     presetVerifierDriver: document.getElementById("presetVerifierDriver"),
     launchPresetBtn: document.getElementById("launchPresetBtn"),
 
+    // Media Lightbox Modal
+    mediaLightboxModal: document.getElementById("mediaLightboxModal"),
+    mediaModalTitle: document.getElementById("mediaModalTitle"),
+    mediaModalSubtitle: document.getElementById("mediaModalSubtitle"),
+    mediaJumpMsgBtn: document.getElementById("mediaJumpMsgBtn"),
+    closeMediaModalBtn: document.getElementById("closeMediaModalBtn"),
+    mediaModalBody: document.getElementById("mediaModalBody"),
+
     toastContainer: document.getElementById("toastContainer"),
   };
 
@@ -155,6 +184,11 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function basenameOf(filePath) {
+    const parts = String(filePath || "").split(/[\\/]/);
+    return parts[parts.length - 1] || String(filePath || "");
   }
 
   const AGENT_PALETTE = [
@@ -235,11 +269,56 @@
     applyTheme(saved);
   }
 
+  /* ---------- Inline Media Extraction (mirrors protocol.parse_screenshots) ---------- */
+
+  function parseMessageMediaItems(rawText) {
+    const text = String(rawText == null ? "" : rawText);
+    const items = [];
+    const seen = new Set();
+
+    function pushItem(kind, rawPath, caption) {
+      const cleanPath = String(rawPath || "").trim().replace(/^[`"']+|[`"']+$/g, "").trim();
+      if (!cleanPath) return;
+      const dedupKey = `${kind}::${cleanPath}`;
+      if (seen.has(dedupKey)) return;
+      seen.add(dedupKey);
+      items.push({
+        index: items.length,
+        kind,
+        path: cleanPath,
+        caption: String(caption || "").trim(),
+      });
+    }
+
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      const m = line.match(/^\s*(screenshot|artifact)\s*:\s*(.+)$/i);
+      if (m) {
+        const kind = m[1].toLowerCase() === "screenshot" ? "screenshot" : "artifact";
+        const rest = m[2];
+        const pipeIdx = rest.indexOf("|");
+        if (pipeIdx >= 0) {
+          pushItem(kind, rest.slice(0, pipeIdx), rest.slice(pipeIdx + 1));
+        } else {
+          pushItem(kind, rest, "");
+        }
+      }
+    }
+
+    const offloadRe = /\[offloaded\s+\d+\s+chars\s+to\s+([^\]]+)\]/gi;
+    let om;
+    while ((om = offloadRe.exec(text)) !== null) {
+      pushItem("artifact", om[1], "Offloaded large message");
+    }
+
+    return items;
+  }
+
   /* ---------- Rich Message Body Formatter ---------- */
 
   function decorateTextSegment(escapedText) {
     let out = escapedText.replace(
-      /\[(done|stall|error|quota)\]/gi,
+      /\[(done|stall|steer|error|quota|quota-failover)\]/gi,
       function (_, tag) {
         const lower = tag.toLowerCase();
         return `<span class="status-tag-pill tag-${lower}">[${escapeHtml(tag)}]</span>`;
@@ -308,6 +387,55 @@
       .join("");
   }
 
+  function renderInlineMediaStrip(msg) {
+    const mediaItems = parseMessageMediaItems(msg.text);
+    if (mediaItems.length === 0) return "";
+
+    const chips = mediaItems.map((item) => {
+      const mediaUrl = `/api/media?seq=${encodeURIComponent(msg.seq)}&index=${encodeURIComponent(item.index)}`;
+      const fname = basenameOf(item.path);
+      const isImage = item.kind === "screenshot" || IMAGE_EXT_RE.test(fname);
+
+      if (isImage) {
+        return `
+          <div
+            class="inline-screenshot-card"
+            data-open-media-seq="${msg.seq}"
+            data-open-media-idx="${item.index}"
+            data-open-media-kind="image"
+            data-open-media-title="${escapeHtml(fname)}"
+            data-open-media-caption="${escapeHtml(item.caption || fname)}"
+            title="Click to open screenshot preview"
+          >
+            <img class="inline-screenshot-thumb" src="${mediaUrl}" alt="${escapeHtml(item.caption || fname)}" loading="lazy" />
+            <div class="inline-media-meta">
+              <span class="inline-media-title">${escapeHtml(fname)}</span>
+              <span class="inline-media-caption">${escapeHtml(item.caption || "Screenshot preview")}</span>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <button
+          type="button"
+          class="inline-artifact-pill"
+          data-open-media-seq="${msg.seq}"
+          data-open-media-idx="${item.index}"
+          data-open-media-kind="text"
+          data-open-media-title="${escapeHtml(fname)}"
+          data-open-media-caption="${escapeHtml(item.caption || "Artifact")}"
+          title="Click to preview artifact content"
+        >
+          <span>📄 ${escapeHtml(fname)}</span>
+          ${item.caption ? `<span style="opacity:0.8">· ${escapeHtml(item.caption)}</span>` : ""}
+        </button>
+      `;
+    });
+
+    return `<div class="inline-media-strip">${chips.join("")}</div>`;
+  }
+
   /* ---------- Composer Helpers ---------- */
 
   function insertIntoComposer(snippet, replaceAll) {
@@ -331,12 +459,13 @@
     ta.setSelectionRange(cursor, cursor);
   }
 
-  /* ---------- Rendering: Header, Channels, Roster, Plan ---------- */
+  /* ---------- Rendering: Header, Channels, Roster, Plan & Visual Timeline ---------- */
 
   function renderHeader() {
     el.swarmTitleText.textContent = state.title || "Untitled Swarm";
     document.title = `${state.title || "Agent Swarm"} · Swarm Board`;
     el.headSeqPill.textContent = `head #${state.headSeq}`;
+    el.timelineCountBadge.textContent = String(state.timelineCount || 0);
     if (state.dbPath) {
       el.dbPathLabel.textContent = state.dbPath;
       el.dbPathLabel.title = state.dbPath;
@@ -478,11 +607,23 @@
                   <span class="agent-status-label status-tag-${escapeHtml(st)}">${escapeHtml(st)}</span>
                 </div>
                 <div class="agent-card-btns">
+                  ${
+                    st === "working"
+                      ? `<button
+                          type="button"
+                          class="agent-steer-btn"
+                          data-steer-agent="${escapeHtml(m.name)}"
+                          title="Soft-interrupt & steer running worker turn"
+                        >
+                          Steer
+                        </button>`
+                      : ""
+                  }
                   <button
                     type="button"
                     class="agent-inspect-btn"
                     data-inspect-agent="${escapeHtml(m.name)}"
-                    title="Inspect Git Diff, 1-Click Merge & Live Logs"
+                    title="Inspect Git Diff, Steer, Model Switch & Live Logs"
                   >
                     Inspect
                   </button>
@@ -514,7 +655,7 @@
 
     renderMentionQuickBar();
     if (state.inspectorOpen && state.inspectorWorker) {
-      syncInspectorHeader();
+      syncInspectorHeader(false);
     }
   }
 
@@ -541,6 +682,18 @@
     }
 
     el.mentionChips.innerHTML = chips.join("");
+  }
+
+  function switchOverviewTab(tab) {
+    state.overviewTab = tab === "timeline" ? "timeline" : "plan";
+    const isPlan = state.overviewTab === "plan";
+    el.overviewTabPlan.classList.toggle("active", isPlan);
+    el.overviewTabTimeline.classList.toggle("active", !isPlan);
+    el.planContent.classList.toggle("hidden", !isPlan);
+    el.timelineContent.classList.toggle("hidden", isPlan);
+    if (!isPlan) {
+      loadTimeline();
+    }
   }
 
   function renderPlan() {
@@ -647,9 +800,137 @@
     el.planContent.innerHTML = parts.join("");
   }
 
-  /* ---------- Worker Inspector Drawer (Diff, Merge & Live Logs) ---------- */
+  async function loadTimeline() {
+    const chQuery =
+      state.activeChannel && state.activeChannel !== "*"
+        ? `?channel=${encodeURIComponent(state.activeChannel)}`
+        : "";
+    try {
+      const data = await apiRequest(`/api/timeline${chQuery}`);
+      state.timelineItems = Array.isArray(data.items) ? data.items : [];
+      if (state.activeChannel === "*") {
+        state.timelineCount = state.timelineItems.length;
+        el.timelineCountBadge.textContent = String(state.timelineCount);
+      }
+      renderTimeline();
+    } catch (err) {
+      el.timelineContent.innerHTML = `<div class="diff-empty-banner">${escapeHtml(err.message)}</div>`;
+    }
+  }
 
-  function syncInspectorHeader() {
+  function renderTimeline() {
+    if (!state.timelineItems || state.timelineItems.length === 0) {
+      el.timelineContent.innerHTML = `
+        <div class="plan-empty-card">
+          <h4>No Screenshots or Artifacts Yet</h4>
+          <p style="margin:0">Workers can attach visual proof or large artifacts directly in board posts:</p>
+          <pre>Screenshot: /abs/path/ui.png | Dashboard dark mode
+Artifact: /abs/path/report.md | Benchmark report</pre>
+        </div>
+      `;
+      return;
+    }
+
+    const cards = state.timelineItems
+      .slice()
+      .reverse()
+      .map((item) => {
+        const seq = Number(item.seq);
+        const idx = Number(item.index || 0);
+        const fname = basenameOf(item.path);
+        const mediaUrl = `/api/media?seq=${encodeURIComponent(seq)}&index=${encodeURIComponent(idx)}`;
+        const isImage = item.kind === "screenshot" || IMAGE_EXT_RE.test(fname);
+        const caption = item.caption || fname;
+
+        if (isImage) {
+          return `
+            <div class="timeline-card">
+              <div
+                class="timeline-thumb-wrap"
+                data-open-media-seq="${seq}"
+                data-open-media-idx="${idx}"
+                data-open-media-kind="image"
+                data-open-media-title="${escapeHtml(fname)}"
+                data-open-media-caption="${escapeHtml(caption)}"
+                title="Click to open full preview"
+              >
+                <img class="timeline-thumb-img" src="${mediaUrl}" alt="${escapeHtml(caption)}" loading="lazy" />
+              </div>
+              <div class="timeline-card-body">
+                <div class="timeline-card-meta">
+                  <button type="button" class="seq-ref-chip" data-seq-ref="${seq}" title="Jump to message #${seq}">#${seq}</button>
+                  <span class="meta-badge">@${escapeHtml(item.sender || "agent")} · #${escapeHtml(item.channel || "main")}</span>
+                </div>
+                <div class="timeline-card-caption">${escapeHtml(caption)}</div>
+              </div>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="timeline-card">
+            <div
+              class="timeline-artifact-banner"
+              data-open-media-seq="${seq}"
+              data-open-media-idx="${idx}"
+              data-open-media-kind="text"
+              data-open-media-title="${escapeHtml(fname)}"
+              data-open-media-caption="${escapeHtml(caption)}"
+              title="Click to preview artifact content"
+            >
+              <span class="timeline-artifact-name">📄 ${escapeHtml(fname)}</span>
+              <span class="meta-badge">Preview</span>
+            </div>
+            <div class="timeline-card-body">
+              <div class="timeline-card-meta">
+                <button type="button" class="seq-ref-chip" data-seq-ref="${seq}" title="Jump to message #${seq}">#${seq}</button>
+                <span class="meta-badge">@${escapeHtml(item.sender || "agent")} · #${escapeHtml(item.channel || "main")}</span>
+              </div>
+              <div class="timeline-card-caption">${escapeHtml(caption)}</div>
+            </div>
+          </div>
+        `;
+      });
+
+    el.timelineContent.innerHTML = cards.join("");
+  }
+
+  /* ---------- Media Lightbox & Artifact Preview Modal ---------- */
+
+  async function openMediaPreview(seq, idx, kind, title, caption) {
+    state.lightboxSeq = Number(seq);
+    const mediaUrl = `/api/media?seq=${encodeURIComponent(seq)}&index=${encodeURIComponent(idx)}`;
+    el.mediaModalTitle.textContent = title || `Media #${seq}`;
+    el.mediaModalSubtitle.textContent = `#${seq} · ${caption || ""}`;
+    el.mediaJumpMsgBtn.textContent = `Jump to #${seq}`;
+    el.mediaLightboxModal.classList.remove("hidden");
+
+    if (kind === "image") {
+      el.mediaModalBody.innerHTML = `<img class="lightbox-img" src="${mediaUrl}" alt="${escapeHtml(caption || title)}" />`;
+      return;
+    }
+
+    el.mediaModalBody.innerHTML = `<pre class="lightbox-artifact-pre">Loading artifact...</pre>`;
+    try {
+      const resp = await fetch(mediaUrl);
+      const text = await resp.text();
+      if (!resp.ok) {
+        throw new Error(text || `HTTP ${resp.status}`);
+      }
+      el.mediaModalBody.innerHTML = `<pre class="lightbox-artifact-pre">${escapeHtml(text)}</pre>`;
+    } catch (err) {
+      el.mediaModalBody.innerHTML = `<div class="diff-empty-banner">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function closeMediaModal() {
+    el.mediaLightboxModal.classList.add("hidden");
+    el.mediaModalBody.innerHTML = "";
+  }
+
+  /* ---------- Worker Inspector Drawer (Steer, Model Switcher, Diff/Merge & Live Logs) ---------- */
+
+  function syncInspectorHeader(resetInputs) {
     const member = state.members.find((m) => m.name === state.inspectorWorker);
     const name = state.inspectorWorker || "worker";
     const st = (member && member.status) || "waiting";
@@ -664,6 +945,18 @@
     el.inspectorWorkspaceBadge.className =
       "meta-badge" + (wsMode !== "inherit" ? " badge-worktree" : "");
 
+    if (resetInputs && member) {
+      const drv = member.driver && member.driver !== "external" ? member.driver : "codex";
+      if (Array.from(el.inspectorDriverSelect.options).some((o) => o.value === drv)) {
+        el.inspectorDriverSelect.value = drv;
+      }
+      el.inspectorModelInput.value = member.model || "";
+      el.inspectorQuotaFallbackInput.value = state.quotaFallback || "";
+    }
+
+    el.inspectorInterruptBtn.disabled = st === "killed";
+    el.applyModelSwitchBtn.disabled = st === "killed";
+
     const canMerge = wsMode === "worktree" || wsMode === "branch";
     el.mergeWorktreeBtn.disabled = !canMerge;
     el.mergeWorktreeBtn.title = canMerge
@@ -671,7 +964,7 @@
       : "Worker uses shared inherit workspace (no isolated branch to merge)";
   }
 
-  function openInspector(workerName, preferredTab) {
+  function openInspector(workerName, preferredTab, focusSteer) {
     state.inspectorWorker = workerName;
     state.inspectorOpen = true;
     if (preferredTab) {
@@ -679,8 +972,11 @@
     }
     el.inspectorBackdrop.classList.remove("hidden");
     el.inspectorDrawer.classList.remove("hidden");
-    syncInspectorHeader();
+    syncInspectorHeader(true);
     switchInspectorTab(state.inspectorTab);
+    if (focusSteer) {
+      el.inspectorSteerInput.focus();
+    }
   }
 
   function closeInspector() {
@@ -895,7 +1191,7 @@
       showToast(`Merge failed: ${err.message}`, "error");
     } finally {
       el.mergeWorktreeBtn.textContent = origLabel;
-      syncInspectorHeader();
+      syncInspectorHeader(false);
     }
   }
 
@@ -904,6 +1200,67 @@
     if (!worker) return;
     closeInspector();
     insertIntoComposer(`@${worker} Please revise: `, true);
+  }
+
+  async function handleInterruptSteerSubmit(e) {
+    e.preventDefault();
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    const steer = el.inspectorSteerInput.value.trim();
+    const sender = el.senderSelect.value || "human";
+
+    el.inspectorInterruptBtn.disabled = true;
+    try {
+      await apiRequest("/api/members/interrupt", {
+        method: "POST",
+        body: { name: worker, steer, sender },
+      });
+      el.inspectorSteerInput.value = "";
+      showToast(
+        steer
+          ? `Interrupted @${worker} & posted [steer] instruction`
+          : `Sent soft SIGINT interrupt to @${worker}`,
+        "ok"
+      );
+      const snap = await apiRequest("/api/state");
+      applyStateSnapshot(snap);
+    } catch (err) {
+      showToast(`Interrupt failed: ${err.message}`, "error");
+    } finally {
+      syncInspectorHeader(false);
+    }
+  }
+
+  async function handleModelSwitchSubmit(e) {
+    e.preventDefault();
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    const driver = el.inspectorDriverSelect.value;
+    const model = el.inspectorModelInput.value.trim();
+    const quotaFallback = el.inspectorQuotaFallbackInput.value.trim();
+
+    const body = { name: worker, driver };
+    if (model) body.model = model;
+    body.quota_fallback = quotaFallback;
+
+    el.applyModelSwitchBtn.disabled = true;
+    try {
+      await apiRequest("/api/members/model", {
+        method: "POST",
+        body,
+      });
+      const snap = await apiRequest("/api/state");
+      applyStateSnapshot(snap);
+      syncInspectorHeader(true);
+      showToast(
+        `Updated @${worker} -> driver:${driver}${model ? " (" + model + ")" : ""}`,
+        "ok"
+      );
+    } catch (err) {
+      showToast(`Model switch failed: ${err.message}`, "error");
+    } finally {
+      syncInspectorHeader(false);
+    }
   }
 
   /* ---------- Quick Presets Modal ---------- */
@@ -983,9 +1340,7 @@
         state.presets = normalizePresetsPayload(data.presets);
         renderPresetCards();
       }
-    } catch (_) {
-      // Keep fallback presets rendered cleanly if endpoint isn't ready yet
-    }
+    } catch (_) {}
   }
 
   function closePresetsModal() {
@@ -1031,6 +1386,7 @@
         <time class="msg-time">${escapeHtml(formatTimestamp(msg.created_at))}</time>
       </div>
       <div class="msg-body">${renderRichMessageText(msg.text)}</div>
+      ${renderInlineMediaStrip(msg)}
     `;
     return article;
   }
@@ -1073,6 +1429,13 @@
     }
 
     if (!isInitialLoad) {
+      const hasMedia = parseMessageMediaItems(msg.text).length > 0;
+      if (hasMedia) {
+        state.timelineCount += parseMessageMediaItems(msg.text).length;
+        if (state.overviewTab === "timeline") {
+          loadTimeline();
+        }
+      }
       renderHeader();
       if (messageMatchesFilter(msg)) {
         el.emptyBoardState.classList.add("hidden");
@@ -1132,11 +1495,21 @@
     if (Array.isArray(snap.members)) state.members = snap.members;
     if (Array.isArray(snap.channels)) state.channels = snap.channels;
     state.stall = snap.stall || null;
+    if (typeof snap.quota_fallback === "string") {
+      state.quotaFallback = snap.quota_fallback;
+    }
+    const prevTimelineCount = state.timelineCount;
+    if (typeof snap.timeline_count === "number") {
+      state.timelineCount = snap.timeline_count;
+    }
 
     renderHeader();
     renderChannels();
     renderRoster();
     renderPlan();
+    if (state.overviewTab === "timeline" && state.timelineCount !== prevTimelineCount) {
+      loadTimeline();
+    }
   }
 
   function setSseBadge(mode) {
@@ -1197,6 +1570,9 @@
     renderChannels();
     renderMentionQuickBar();
     renderAllMessages();
+    if (state.overviewTab === "timeline") {
+      loadTimeline();
+    }
   }
 
   async function handleKillClick(agentName) {
@@ -1239,16 +1615,31 @@
 
     el.togglePlanBtn.addEventListener("click", () => toggleDrawer());
     el.closeDrawerBtn.addEventListener("click", () => toggleDrawer(false));
+    el.overviewTabPlan.addEventListener("click", () => switchOverviewTab("plan"));
+    el.overviewTabTimeline.addEventListener("click", () => switchOverviewTab("timeline"));
 
-    // Global Escape handler for modal & slide-over inspector
+    // Global Escape handler for modals & slide-over inspector
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        if (!el.presetsModal.classList.contains("hidden")) {
+        if (!el.mediaLightboxModal.classList.contains("hidden")) {
+          closeMediaModal();
+        } else if (!el.presetsModal.classList.contains("hidden")) {
           closePresetsModal();
         } else if (state.inspectorOpen) {
           closeInspector();
         }
       }
+    });
+
+    // Media Lightbox events
+    el.closeMediaModalBtn.addEventListener("click", closeMediaModal);
+    el.mediaLightboxModal.addEventListener("click", (e) => {
+      if (e.target === el.mediaLightboxModal) closeMediaModal();
+    });
+    el.mediaJumpMsgBtn.addEventListener("click", () => {
+      const seq = state.lightboxSeq;
+      closeMediaModal();
+      if (seq) jumpToSequence(seq);
     });
 
     // Editable Swarm Title
@@ -1354,6 +1745,7 @@
         el.presetTaskInput.value = "";
         closePresetsModal();
         toggleDrawer(true);
+        switchOverviewTab("plan");
         const [snap, msgPayload] = await Promise.all([
           apiRequest("/api/state"),
           apiRequest(`/api/messages?since=${state.sseCursor}&channel=*&limit=300`),
@@ -1371,9 +1763,11 @@
       }
     });
 
-    // Inspector Drawer events
+    // Inspector Drawer + v0.3 Control Deck events
     el.closeInspectorBtn.addEventListener("click", closeInspector);
     el.inspectorBackdrop.addEventListener("click", closeInspector);
+    el.inspectorSteerForm.addEventListener("submit", handleInterruptSteerSubmit);
+    el.inspectorModelForm.addEventListener("submit", handleModelSwitchSubmit);
     el.tabBtnDiff.addEventListener("click", () => switchInspectorTab("diff"));
     el.tabBtnLogs.addEventListener("click", () => switchInspectorTab("logs"));
     el.refreshDiffBtn.addEventListener("click", loadWorkerDiff);
@@ -1424,23 +1818,27 @@
       }
     });
 
-    // Channel click delegation
     el.channelList.addEventListener("click", (e) => {
       const btn = e.target.closest("[data-select-channel]");
       if (btn) selectChannel(btn.dataset.selectChannel);
     });
 
-    // Roster filter & click delegation
     el.showKilledToggle.addEventListener("change", () => {
       state.showKilled = el.showKilledToggle.checked;
       renderRoster();
     });
 
     el.rosterList.addEventListener("click", (e) => {
+      const steerBtn = e.target.closest("[data-steer-agent]");
+      if (steerBtn) {
+        e.stopPropagation();
+        openInspector(steerBtn.dataset.steerAgent, "logs", true);
+        return;
+      }
       const inspectBtn = e.target.closest("[data-inspect-agent]");
       if (inspectBtn) {
         e.stopPropagation();
-        openInspector(inspectBtn.dataset.inspectAgent, "diff");
+        openInspector(inspectBtn.dataset.inspectAgent, "diff", false);
         return;
       }
       const killBtn = e.target.closest("[data-kill-agent]");
@@ -1455,27 +1853,55 @@
       }
     });
 
-    // Plan drawer worker clicks (opens inspector if member exists, else inserts @mention)
     el.planContent.addEventListener("click", (e) => {
       const pill = e.target.closest("[data-inspect-or-mention]");
       if (pill) {
         const name = pill.dataset.inspectOrMention;
         if (state.members.some((m) => m.name === name)) {
-          openInspector(name, "diff");
+          openInspector(name, "diff", false);
         } else {
           insertIntoComposer(`@${name}`);
         }
       }
     });
 
-    // Quick mention bar
+    // Timeline drawer click delegation
+    el.timelineContent.addEventListener("click", (e) => {
+      const seqRef = e.target.closest("[data-seq-ref]");
+      if (seqRef) {
+        jumpToSequence(seqRef.dataset.seqRef);
+        return;
+      }
+      const mediaTrigger = e.target.closest("[data-open-media-seq]");
+      if (mediaTrigger) {
+        openMediaPreview(
+          mediaTrigger.dataset.openMediaSeq,
+          mediaTrigger.dataset.openMediaIdx,
+          mediaTrigger.dataset.openMediaKind,
+          mediaTrigger.dataset.openMediaTitle,
+          mediaTrigger.dataset.openMediaCaption
+        );
+      }
+    });
+
     el.mentionChips.addEventListener("click", (e) => {
       const btn = e.target.closest("[data-insert-mention]");
       if (btn) insertIntoComposer(btn.dataset.insertMention);
     });
 
-    // Message stream interactive chips
+    // Message stream interactive chips & inline media cards
     el.messageStream.addEventListener("click", (e) => {
+      const mediaTrigger = e.target.closest("[data-open-media-seq]");
+      if (mediaTrigger) {
+        openMediaPreview(
+          mediaTrigger.dataset.openMediaSeq,
+          mediaTrigger.dataset.openMediaIdx,
+          mediaTrigger.dataset.openMediaKind,
+          mediaTrigger.dataset.openMediaTitle,
+          mediaTrigger.dataset.openMediaCaption
+        );
+        return;
+      }
       const seqRef = e.target.closest("[data-seq-ref]");
       if (seqRef) {
         jumpToSequence(seqRef.dataset.seqRef);

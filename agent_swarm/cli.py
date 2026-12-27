@@ -603,6 +603,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("name", help="Worker name (or base name when --n > 1 or --task is set).")
     p_add.add_argument("--brief", "-b", default="", help="Worker assignment brief.")
     p_add.add_argument(
+        "--fork",
+        default=None,
+        help="Fork warm context (and worktree branch point) from an existing member or 'coordinator'.",
+    )
+    p_add.add_argument(
         "--driver",
         choices=list(VALID_DRIVERS),
         default=None,
@@ -693,6 +698,20 @@ def build_parser() -> argparse.ArgumentParser:
     # read
     p_read = sub.add_parser("read", parents=[common], help="Read messages from the swarm board.")
     p_read.add_argument("--since", type=int, default=0, help="Read messages with seq > since.")
+    p_read.add_argument(
+        "--seq",
+        dest="seq_list",
+        type=int,
+        action="append",
+        default=None,
+        help="Exact message sequence number to point-read (repeatable: --seq 4 --seq 8).",
+    )
+    p_read.add_argument(
+        "--seqs",
+        dest="seqs_csv",
+        default=None,
+        help="Comma-separated message sequence numbers to point-read (e.g. --seqs 4,8).",
+    )
     p_read.add_argument("--channel", "-c", default=None, help="Channel filter ('*' for all).")
     p_read.add_argument(
         "--mentions-only",
@@ -722,9 +741,102 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # model
-    p_model = sub.add_parser("model", parents=[common], help="Switch a member's model.")
-    p_model.add_argument("name", help="Member name, group prefix, or 'all'.")
-    p_model.add_argument("model", help="New model identifier.")
+    p_model = sub.add_parser(
+        "model",
+        parents=[common],
+        help="Switch a member's model/driver or configure automatic quota failover.",
+    )
+    p_model.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="Member name, group prefix, or 'all' (optional if only setting --quota-fallback).",
+    )
+    p_model.add_argument(
+        "model",
+        nargs="?",
+        default=None,
+        help="New model identifier (optional when switching --driver or setting --quota-fallback).",
+    )
+    p_model.add_argument(
+        "--driver",
+        choices=list(VALID_DRIVERS),
+        default=None,
+        help="Hot-migrate member to another CLI driver while preserving handoff context.",
+    )
+    p_model.add_argument(
+        "--quota-fallback",
+        default=None,
+        help="Comma-separated driver failover chain (e.g. claude,gemini) for automatic 429 failover.",
+    )
+
+    # interrupt
+    p_interrupt = sub.add_parser(
+        "interrupt",
+        parents=[common],
+        help="Soft-interrupt an active worker turn with SIGINT and optionally steer it.",
+    )
+    p_interrupt.add_argument("name", help="Worker name.")
+    p_interrupt.add_argument(
+        "--steer",
+        "-s",
+        default=None,
+        help="Optional steering instruction posted as '@<name> [steer] <text>' after interrupting.",
+    )
+
+    # timeline
+    p_timeline = sub.add_parser(
+        "timeline",
+        parents=[common],
+        help="Display Screenshot and Artifact timeline items from board posts.",
+    )
+    p_timeline.add_argument(
+        "--channel",
+        "-c",
+        default=None,
+        help="Optional channel filter (default: all channels).",
+    )
+
+    # supervise
+    p_supervise = sub.add_parser(
+        "supervise",
+        parents=[common],
+        help="Run event-driven autonomous coordinator wakeup loop & desktop notifications.",
+    )
+    p_supervise.add_argument(
+        "--driver",
+        choices=list(VALID_DRIVERS),
+        default=None,
+        help="Optional CLI driver to invoke when @coordinator is woken on the board.",
+    )
+    p_supervise.add_argument(
+        "--model",
+        "-m",
+        default=None,
+        help="Optional model override for the coordinator driver.",
+    )
+    p_supervise.add_argument(
+        "--notify",
+        action="store_true",
+        help="Send macOS Notification Center alerts when @coordinator messages arrive.",
+    )
+    p_supervise.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        help="Maximum seconds to supervise before returning (default: 600).",
+    )
+    p_supervise.add_argument(
+        "--max-turns",
+        type=int,
+        default=20,
+        help="Maximum coordinator turns before returning (default: 20).",
+    )
+    p_supervise.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single non-blocking supervisor check (step_once) and exit.",
+    )
 
     # kill
     p_kill = sub.add_parser(
@@ -1053,6 +1165,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"Database:   {res['db_path']}")
     print(f"Board Head: #{res['head_seq']}")
     print(f"Dashboard:  {res['web_url'] or res['open_board']}")
+    if res.get("quota_fallback"):
+        print(f"Failover:   {res['quota_fallback']}")
     channels = [f"#{c['name']}" for c in res.get("channels", [])]
     print(f"Channels:   {', '.join(channels) if channels else '#main'}")
     print()
@@ -1095,6 +1209,8 @@ def _cmd_models(args: argparse.Namespace) -> int:
 
     print(f"Default driver: {res['default_driver']}")
     print(f"Default model:  {res['default_model'] or '(driver default)'}")
+    if res.get("quota_fallback"):
+        print(f"Quota failover: {res['quota_fallback']}")
     print()
     rows = [
         [
@@ -1182,6 +1298,8 @@ def _cmd_add(args: argparse.Namespace) -> int:
         "brief": args.brief,
         "workspace": args.workspace,
     }
+    if args.fork:
+        tool_args["fork"] = args.fork
     if args.driver:
         tool_args["driver"] = args.driver
     if args.model:
@@ -1198,7 +1316,8 @@ def _cmd_add(args: argparse.Namespace) -> int:
         _print_json(res)
     else:
         names = ", ".join(m["name"] for m in res["added"])
-        print(f"Added {res['count']} worker(s): {names}")
+        fork_note = f" (forked from @{res['forked_from']})" if res.get("forked_from") else ""
+        print(f"Added {res['count']} worker(s): {names}{fork_note}")
         print(f"Board: {res['open_board']}")
     return 0
 
@@ -1314,21 +1433,36 @@ def _cmd_post(args: argparse.Namespace) -> int:
 
 def _cmd_read(args: argparse.Namespace) -> int:
     _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
-    res = handler.handle_tool(
-        "read_board",
-        {
-            "since": args.since,
-            "channel": args.channel,
-            "mentions_only": args.mentions_only,
-            "limit": args.limit,
-        },
-    )
+    merged_seqs: Optional[list[int]] = None
+    if args.seq_list or args.seqs_csv:
+        collected: list[int] = []
+        if args.seq_list:
+            collected.extend(int(s) for s in args.seq_list)
+        if args.seqs_csv:
+            for part in str(args.seqs_csv).split(","):
+                if part.strip():
+                    collected.append(int(part.strip()))
+        merged_seqs = collected
+
+    tool_args: dict[str, Any] = {
+        "since": args.since,
+        "channel": args.channel,
+        "mentions_only": args.mentions_only,
+        "limit": args.limit,
+    }
+    if merged_seqs is not None:
+        tool_args["seqs"] = merged_seqs
+
+    res = handler.handle_tool("read_board", tool_args)
     if args.json_output:
         _print_json(res)
     else:
         msgs = res["messages"]
         if not msgs:
-            print(f"(no messages since #{args.since}; head=#{res['head_seq']})")
+            if merged_seqs is not None:
+                print(f"(no matching messages for seqs={merged_seqs}; head=#{res['head_seq']})")
+            else:
+                print(f"(no messages since #{args.since}; head=#{res['head_seq']})")
         else:
             for m in msgs:
                 print(_format_message_line(m))
@@ -1359,16 +1493,137 @@ def _cmd_wait(args: argparse.Namespace) -> int:
 
 
 def _cmd_model(args: argparse.Namespace) -> int:
+    if (
+        args.model is None
+        and args.driver is None
+        and args.quota_fallback is None
+    ):
+        raise ValueError(
+            "Provide a new <model>, --driver <driver>, and/or --quota-fallback <drivers>"
+        )
+
     _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
-    res = handler.handle_tool(
-        "swarm",
-        {"action": "model", "name": args.name, "model": args.model},
-    )
+    tool_args: dict[str, Any] = {"action": "model"}
+    if args.name is not None:
+        tool_args["name"] = args.name
+    if args.model is not None:
+        tool_args["model"] = args.model
+    if args.driver is not None:
+        tool_args["driver"] = args.driver
+    if args.quota_fallback is not None:
+        tool_args["quota_fallback"] = args.quota_fallback
+
+    res = handler.handle_tool("swarm", tool_args)
     if args.json_output:
         _print_json(res)
     else:
-        names = ", ".join(m["name"] for m in res["updated"])
-        print(f"Switched model to {res['model']!r} for: {names}")
+        updated = res.get("updated", [])
+        if updated:
+            names = ", ".join(
+                f"{m['name']} (driver={m.get('driver')}, model={m.get('model') or '-'})"
+                for m in updated
+            )
+            print(f"Updated model/driver for: {names}")
+        if res.get("quota_fallback"):
+            print(f"Quota failover chain: {res['quota_fallback']}")
+    return 0
+
+
+def _cmd_interrupt(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_web=False)
+    tool_args: dict[str, Any] = {
+        "action": "interrupt",
+        "name": args.name,
+    }
+    if args.steer is not None:
+        tool_args["steer"] = args.steer
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+    else:
+        int_info = res.get("interrupt") or {}
+        sig_note = "signaled active process" if int_info.get("signaled") else "flagged interrupt"
+        print(f"Interrupted @{res['worker']} ({sig_note}).")
+        if res.get("steer_message"):
+            print("Steered: " + _format_message_line(res["steer_message"]))
+    return 0
+
+
+def _cmd_timeline(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {"action": "timeline"}
+    if args.channel:
+        tool_args["channel"] = args.channel
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    items = res.get("items", [])
+    if not items:
+        print("(no screenshots or artifacts in timeline)")
+        return 0
+
+    rows: list[list[str]] = []
+    for item in items:
+        rows.append(
+            [
+                f"#{item.get('seq', '?')}",
+                str(item.get("index", 0)),
+                str(item.get("kind", "")),
+                f"#{item.get('channel', 'main')}",
+                f"@{item.get('sender', '?')}",
+                str(item.get("path", "")),
+                str(item.get("caption", "")),
+            ]
+        )
+    print(_format_table(["SEQ", "IDX", "KIND", "CHANNEL", "SENDER", "PATH", "CAPTION"], rows))
+    return 0
+
+
+def _cmd_supervise(args: argparse.Namespace) -> int:
+    from agent_swarm.runner import CoordinatorSupervisor, SwarmRunner
+
+    store, _, repo_root = _build_context(args, auto_daemon=False, auto_web=False)
+    local_runner: Optional[SwarmRunner] = None
+
+    raw_runner_pid = store.get_meta("runner_pid")
+    daemon_alive = bool(
+        raw_runner_pid and raw_runner_pid.isdigit() and _pid_is_alive(int(raw_runner_pid))
+    )
+    if not args.no_daemon and not daemon_alive:
+        local_runner = SwarmRunner(store, repo_root=repo_root, poll_interval=0.15)
+        local_runner.start_in_thread()
+
+    try:
+        supervisor = CoordinatorSupervisor(
+            store,
+            repo_root=repo_root,
+            driver=args.driver,
+            model=args.model,
+            notify=bool(args.notify),
+        )
+        if args.once:
+            if local_runner is not None:
+                local_runner.tick_once(wait=True)
+            res = supervisor.step_once()
+        else:
+            res = supervisor.run_until_done(
+                timeout=float(args.timeout),
+                max_turns=int(args.max_turns),
+            )
+    finally:
+        if local_runner is not None:
+            local_runner.stop()
+
+    if args.json_output:
+        _print_json(res)
+    else:
+        done_flag = res.get("done", False)
+        cursor_val = res.get("cursor", store.head_seq())
+        print(f"Supervisor finished (done={done_flag}, cursor=#{cursor_val}).")
     return 0
 
 
@@ -1734,6 +1989,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "read": _cmd_read,
         "wait": _cmd_wait,
         "model": _cmd_model,
+        "interrupt": _cmd_interrupt,
+        "timeline": _cmd_timeline,
+        "supervise": _cmd_supervise,
         "kill": _cmd_kill,
         "merge": _cmd_merge,
         "diff": _cmd_diff,

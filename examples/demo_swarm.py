@@ -36,6 +36,22 @@ def _latest_from(store: SwarmStore, sender: str, after_seq: int = 0) -> Optional
     return None
 
 
+def _write_demo_svg(svg_path: Path) -> Path:
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    svg_content = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="96" viewBox="0 0 360 96">\n'
+        '  <rect width="360" height="96" rx="12" fill="#0f172a"/>\n'
+        '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
+        '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
+        "agent-swarm v0.3.0</text>\n"
+        '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
+        "QA Verified • Timeline &amp; #seq Point-Read</text>\n"
+        "</svg>\n"
+    )
+    svg_path.write_text(svg_content, encoding="utf-8")
+    return svg_path
+
+
 def _run_external_reviewer(
     store: SwarmStore,
     workspace: Path,
@@ -65,12 +81,14 @@ def _run_external_reviewer(
             if (workspace / rel).exists():
                 checked_files.append(rel)
 
+        svg_badge = _write_demo_svg(workspace / "assets" / "qa_status_badge.svg")
         artifact_note = ", ".join(checked_files) if checked_files else "board deliverables"
         reply = store.post_message(
             "reviewer",
             (
                 f"@verifier [done] External terminal audit passed for #{trigger.seq} "
-                f"(verified {artifact_note}). Ready for final QA sign-off."
+                f"(verified {artifact_note}). Ready for final QA sign-off.\n"
+                f"Screenshot: {svg_badge} | QA verified release status badge"
             ),
             channel="core",
         )
@@ -99,13 +117,13 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
     try:
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v0.2.0 Live Demo — Spawned + External Collaboration")
+        store.set_title("Agent Swarm v0.3.0 Live Demo — Native-Swarm Parity")
         plan = {
             "goal": {
-                "title": "Modular Service & Docs Release",
+                "title": "Modular Service, Visual Timeline & Native-Parity Showcase",
                 "line": (
-                    "Demonstrate auto-spawned background workers, external terminal join, "
-                    "multi-channel routing (#core + #main), live turn logs, and Web Dashboard."
+                    "Demonstrate auto-spawned workers, external terminal join, #seq point-reads, "
+                    "SVG Screenshot timeline, live turn logs, and SSE Web Dashboard."
                 ),
             },
             "threads": [
@@ -135,7 +153,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             creator="coordinator",
         )
 
-        # 3. Start Live Local Web Dashboard (SSE + REST + Diff/Logs/Presets)
+        # 3. Start Live Local Web Dashboard (SSE + Timeline + Diff/Logs/Steer)
         try:
             web_server = SwarmWebServer(store, host="127.0.0.1", port=0)
             web_url = web_server.start_in_thread()
@@ -144,7 +162,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             web_url = f"(localhost bind skipped: {exc})"
 
         print("=" * 76)
-        print("AGENT SWARM v0.2.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v0.3.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -170,7 +188,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         store.add_member(
             "docs",
             brief=(
-                "write:RELEASE_NOTES.md:# Agent Swarm Demo v0.2.0\\n\n"
+                "write:RELEASE_NOTES.md:# Agent Swarm Demo v0.3.0\\n\n"
                 "Draft release notes in RELEASE_NOTES.md."
             ),
             mode="spawn",
@@ -270,7 +288,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         assert verifier_msg is not None
 
         # Verify written files exist in workspace
-        for expected_rel in ("src/service.py", "RELEASE_NOTES.md"):
+        for expected_rel in ("src/service.py", "RELEASE_NOTES.md", "assets/qa_status_badge.svg"):
             if not (demo_dir / expected_rel).exists():
                 raise RuntimeError(f"Expected demo artifact {expected_rel} was not created.")
 
@@ -280,7 +298,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channel="main",
         )
 
-        # 8. Render Plan, Channels, Roster, Full Board Transcript, and Live Worker Log Snippet
+        # 8. Render Plan, Channels, Roster, Transcript, #seq Point-Read, Visual Timeline & Live Logs
         channels = store.list_channels(include_archived=False)
         print("\nPLAN OVERVIEW:")
         print(f"  Goal: {plan['goal']['title']} — {plan['goal']['line']}")
@@ -309,7 +327,28 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             compact_text = " ".join(msg.text.splitlines())
             print(f"  #{msg.seq:<3} [{msg.channel:<4}] {msg.sender:<12}: {compact_text}")
 
-        print("\nWORKER LIVE LOG PREVIEW (v0.2.0 read_worker_log):")
+        target_seqs = sorted({1, reviewer_reply_seq[-1], verifier_msg.seq})
+        point_msgs = store.read_messages(seqs=target_seqs)
+        if [m.seq for m in point_msgs] != target_seqs:
+            raise RuntimeError(
+                f"Expected exact point-read seqs {target_seqs}, got {[m.seq for m in point_msgs]}"
+            )
+        print(f"\nEXACT #SEQ POINT-READ (v0.3.0 read_messages(seqs={target_seqs})):")
+        for msg in point_msgs:
+            first_line = msg.text.splitlines()[0] if msg.text else ""
+            print(f"  #{msg.seq:<3} [{msg.channel:<4}] {msg.sender:<12}: {first_line}")
+
+        timeline_items = store.list_timeline_items()
+        if not timeline_items or not any(item.get("kind") == "screenshot" for item in timeline_items):
+            raise RuntimeError(f"Expected screenshot item in timeline, got: {timeline_items}")
+        print("\nVISUAL SCREENSHOT & ARTIFACT TIMELINE (v0.3.0 list_timeline_items):")
+        for item in timeline_items:
+            print(
+                f"  #{item['seq']}[{item['index']}] ({item['kind']}) "
+                f"@{item['sender']} on #{item['channel']}: {item['path']} — {item['caption']!r}"
+            )
+
+        print("\nWORKER LIVE LOG PREVIEW (read_worker_log):")
         backend_log = read_worker_log(db_path, "backend", tail_lines=20)
         if not backend_log.get("exists") or not str(backend_log.get("content", "")).strip():
             raise RuntimeError(f"Expected captured turn log for 'backend', got: {backend_log}")
@@ -319,8 +358,8 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
         print("=" * 76)
         print(
-            f"Demo completed cleanly ({len(all_messages)} messages across "
-            f"{len(channels)} channels, live worker logs captured, 0 errors)."
+            f"Demo completed cleanly ({len(all_messages)} messages, "
+            f"{len(timeline_items)} timeline item(s), exact #seq point-read & logs verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:
@@ -343,7 +382,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run a self-contained Agent Swarm v0.2.0 showcase (spawned + external join + live logs + web UI)."
+        description="Run a self-contained Agent Swarm v0.3.0 showcase (timeline, #seq point-read, logs, web UI)."
     )
     parser.add_argument(
         "--dir",

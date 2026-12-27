@@ -12,7 +12,7 @@
     <!-- Top Header -->
     <header class="topbar">
       <div class="topbar-left">
-        <div class="brand-mark" title="Agent Swarm Observability & Control v0.2">
+        <div class="brand-mark" title="Agent Swarm Observability & Control v0.3">
           <span class="brand-glyph"></span>
           <span class="brand-label">SWARM</span>
         </div>
@@ -97,7 +97,7 @@
           </button>
         </div>
 
-        <button class="btn btn-sm btn-subtle active" id="togglePlanBtn" type="button" title="Toggle Swarm Overview & Plan drawer">
+        <button class="btn btn-sm btn-subtle active" id="togglePlanBtn" type="button" title="Toggle Swarm Overview & Visual Timeline drawer">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
             <rect x="2" y="2.5" width="12" height="11" rx="1.8"/>
             <path d="M9.5 2.5v11"/>
@@ -264,19 +264,37 @@
         </div>
       </main>
 
-      <!-- Right Collapsible Overview Drawer (Plan & Threads) -->
+      <!-- Right Collapsible Overview Drawer (Plan & Threads | Visual Timeline) -->
       <aside class="overview-drawer" id="overviewDrawer">
-        <div class="drawer-header">
-          <span class="section-title">SWARM OVERVIEW &amp; PLAN</span>
+        <div class="drawer-header-tabs">
+          <div class="overview-tabs" role="tablist">
+            <button
+              type="button"
+              class="overview-tab active"
+              id="overviewTabPlan"
+              role="tab"
+            >
+              Plan &amp; Threads
+            </button>
+            <button
+              type="button"
+              class="overview-tab"
+              id="overviewTabTimeline"
+              role="tab"
+            >
+              Timeline <span class="timeline-count-pill" id="timelineCountBadge">0</span>
+            </button>
+          </div>
           <button class="btn-mini" id="closeDrawerBtn" type="button" title="Collapse drawer">✕</button>
         </div>
 
         <div class="drawer-body" id="planContent"></div>
+        <div class="drawer-body hidden" id="timelineContent"></div>
       </aside>
     </div>
   </div>
 
-  <!-- Worker Inspector Slide-Over Drawer (Git Diff & Merge + Live Worker Logs) -->
+  <!-- Worker Inspector Slide-Over Drawer (Live Interrupt/Steer, Driver Switcher, Git Diff & Merge, Live Logs) -->
   <div class="slideover-backdrop hidden" id="inspectorBackdrop"></div>
   <aside class="inspector-drawer hidden" id="inspectorDrawer" aria-label="Worker Inspector">
     <div class="inspector-header">
@@ -289,6 +307,52 @@
           <span class="meta-badge" id="inspectorWorkspaceBadge">worktree</span>
         </div>
         <button class="btn-mini" id="closeInspectorBtn" type="button" title="Close Inspector (Esc)">✕</button>
+      </div>
+
+      <!-- v0.3 Live Control Deck: Soft Interrupt / Steer + Cross-Driver Model Switcher -->
+      <div class="inspector-control-deck">
+        <form class="control-row" id="inspectorSteerForm">
+          <span class="control-row-label" title="Send SIGINT soft-interrupt and optional [steer] prompt">Steer</span>
+          <input
+            type="text"
+            id="inspectorSteerInput"
+            class="control-input"
+            placeholder="Optional [steer] redirection (blank = soft SIGINT only)..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-xs btn-steer" id="inspectorInterruptBtn" title="Interrupt active turn & resume with steering instruction">
+            Interrupt / Steer
+          </button>
+        </form>
+
+        <form class="control-row" id="inspectorModelForm">
+          <span class="control-row-label" title="Hot-switch CLI driver, model, or automatic 429 quota fallback chain">Driver</span>
+          <select id="inspectorDriverSelect" class="control-select" title="Target CLI driver">
+            <option value="codex">codex</option>
+            <option value="claude">claude</option>
+            <option value="gemini">gemini</option>
+            <option value="command">command</option>
+            <option value="mock">mock</option>
+          </select>
+          <input
+            type="text"
+            id="inspectorModelInput"
+            class="control-input control-input-sm"
+            placeholder="model (optional)"
+            autocomplete="off"
+          />
+          <input
+            type="text"
+            id="inspectorQuotaFallbackInput"
+            class="control-input control-input-sm"
+            placeholder="fallback: claude,gemini"
+            title="Automatic quota failover driver chain (comma-separated)"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-xs btn-subtle" id="applyModelSwitchBtn">
+            Apply
+          </button>
+        </form>
       </div>
 
       <div class="inspector-tabs" role="tablist">
@@ -422,6 +486,23 @@
           </button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Media Lightbox & Artifact Preview Modal (v0.3) -->
+  <div class="modal-backdrop hidden" id="mediaLightboxModal">
+    <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="mediaModalTitle">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="mediaModalTitle">Media Preview</h3>
+          <p class="modal-subtitle" id="mediaModalSubtitle"></p>
+        </div>
+        <div class="inspector-actions">
+          <button type="button" class="btn btn-xs btn-subtle" id="mediaJumpMsgBtn">Jump to #seq</button>
+          <button class="btn-mini" id="closeMediaModalBtn" type="button" title="Close (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="media-modal-body" id="mediaModalBody"></div>
     </div>
   </div>
 

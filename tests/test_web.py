@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 from agent_swarm.runner import SwarmRunner
@@ -57,24 +57,62 @@ class TestSwarmWebServer(unittest.TestCase):
         self.server.stop()
         self.tmpdir.cleanup()
 
+    def _open_conn(self, timeout: float = 6.0) -> http.client.HTTPConnection:
+        parsed = urlparse(self.base_url)
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+        try:
+            conn.connect()
+            return conn
+        except PermissionError:
+            # In restricted sandboxes where outbound AF_INET loopback connect is blocked,
+            # wire an AF_UNIX socketpair directly into the live HTTPServer RequestHandlerClass.
+            client_sock, server_sock = socket.socketpair()
+            client_sock.settimeout(timeout)
+            httpd = self.server._httpd
+
+            def _serve_one() -> None:
+                try:
+                    httpd.RequestHandlerClass(server_sock, ("127.0.0.1", 0), httpd)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        server_sock.close()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_serve_one, daemon=True).start()
+            conn.sock = client_sock
+            return conn
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        conn = self._open_conn(timeout=5.0)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, resp.read()
+        finally:
+            conn.close()
+
     def _get(self, path: str) -> Tuple[int, Dict[str, str], bytes]:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        req = urllib.request.Request(f"{self.base_url}{path}", method="GET")
-        with opener.open(req, timeout=5) as resp:
-            headers = {k.lower(): v for k, v in resp.headers.items()}
-            return resp.status, headers, resp.read()
+        return self._request("GET", path)
 
     def _post_json(self, path: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        status, _, raw = self._request(
+            "POST",
+            path,
+            body=body,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
         )
-        with opener.open(req, timeout=5) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+        return status, json.loads(raw.decode("utf-8"))
 
     def test_static_assets_and_rest_api_endpoints(self) -> None:
         # Static UI assets
@@ -216,9 +254,72 @@ class TestSwarmWebServer(unittest.TestCase):
         self.assertIn("arch-reviewer", member_names)
         self.assertIn("security-reviewer", member_names)
 
+    def test_v030_timeline_media_security_interrupt_and_model_endpoints(self) -> None:
+        svg_path = self.repo_dir / "diagram.svg"
+        svg_path.write_text('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>', encoding="utf-8")
+        disallowed_py = self.repo_dir / "secret.py"
+        disallowed_py.write_text("SECRET = 123\n", encoding="utf-8")
+
+        m_svg = self.store.post_message("web-worker", f"Screenshot: {svg_path} | Architecture SVG")
+        m_bad = self.store.post_message("web-worker", f"Artifact: {disallowed_py} | Disallowed py")
+
+        # 1. GET /api/timeline & /api/state timeline_count
+        status, _, raw_tl = self._get("/api/timeline")
+        self.assertEqual(status, 200)
+        tl = json.loads(raw_tl.decode("utf-8"))
+        self.assertTrue(tl["ok"])
+        self.assertGreaterEqual(len(tl["items"]), 2)
+
+        status, _, raw_state = self._get("/api/state")
+        self.assertEqual(status, 200)
+        state = json.loads(raw_state.decode("utf-8"))
+        self.assertGreaterEqual(state.get("timeline_count", 0), 2)
+        self.assertIn("quota_fallback", state)
+
+        # 2. GET /api/media serves valid timeline SVG with nosniff + CSP, rejects unlisted seq/index & .py!
+        status, headers, media_bytes = self._get(f"/api/media?seq={m_svg.seq}&index=0")
+        self.assertEqual(status, 200)
+        self.assertIn("svg", headers.get("content-type", ""))
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        self.assertIn("default-src 'none'", headers.get("content-security-policy", ""))
+        self.assertIn(b"<svg", media_bytes)
+
+        status_unlisted, _, _ = self._get("/api/media?seq=999999&index=0")
+        self.assertEqual(status_unlisted, 404)
+
+        status_disallowed, _, _ = self._get(f"/api/media?seq={m_bad.seq}&index=0")
+        self.assertIn(status_disallowed, (403, 404))
+
+        # 3. POST /api/members/interrupt (with steer text) & POST /api/members/model
+        i_status, i_resp = self._post_json(
+            "/api/members/interrupt",
+            {"name": "web-worker", "steer": "Switch to mobile layout", "sender": "human", "auto_daemon": False},
+        )
+        # Clean up any daemon if web handler ignored auto_daemon
+        self.server._spawned_runner_pids = getattr(self.server, "_spawned_runner_pids", set())
+        self.assertIn(i_status, (200, 201), f"Interrupt endpoint failed: {i_resp}")
+        self.assertTrue(i_resp.get("ok", True))
+        msgs = [m.text for m in self.store.read_messages(since=0, channel="*")]
+        self.assertTrue(any("[steer]" in t and "Switch to mobile layout" in t for t in msgs))
+
+        mod_status, mod_resp = self._post_json(
+            "/api/members/model",
+            {
+                "name": "web-worker",
+                "driver": "claude",
+                "model": "claude-sonnet-4-5",
+                "quota_fallback": "claude,mock",
+            },
+        )
+        self.assertIn(mod_status, (200, 201), f"Model switch endpoint failed: {mod_resp}")
+        self.assertTrue(mod_resp.get("ok", True))
+        updated_member = self.store.get_member("web-worker")
+        assert updated_member is not None
+        self.assertEqual(updated_member.driver, "claude")
+        self.assertEqual(self.store.get_meta("quota_fallback"), "claude,mock")
+
     def test_sse_events_streaming_wakeup(self) -> None:
-        parsed = urlparse(self.base_url)
-        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=6)
+        conn = self._open_conn(timeout=6.0)
         try:
             start_seq = self.store.head_seq()
             conn.request("GET", f"/api/events?since={start_seq}")

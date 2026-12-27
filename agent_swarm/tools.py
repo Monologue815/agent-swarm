@@ -25,6 +25,8 @@ VALID_ACTIONS = (
     "diff",
     "logs",
     "preset",
+    "interrupt",
+    "timeline",
     "model",
     "kill",
     "title",
@@ -222,10 +224,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "swarm",
         "description": (
-            "Manage the multi-agent swarm roster, workspaces, diffs, logs, presets, channels, title, and plan. "
+            "Manage the multi-agent swarm roster, workspaces, diffs, logs, presets, interrupts, timeline, channels, title, and plan. "
             "Actions: 'status' lists roster, channels, board head, and dashboard URL; "
             "'models' lists available CLI agent drivers and configured models; "
-            "'add' spawns one or more headless CLI workers (single, homogeneous n>1, or sharded tasks) "
+            "'add' spawns one or more headless CLI workers (single, homogeneous n>1, sharded tasks, or warm fork) "
             "and posts their brief as an @mention on the shared board; "
             "'join' registers an external terminal agent on the shared board; "
             "'leave' marks an external member stopped; "
@@ -233,7 +235,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'logs' reads the live tail of a worker's turn stdout/stderr log; "
             "'merge' merges a worker's isolated git worktree/branch into the main repository; "
             "'preset' lists or launches a heterogeneous multi-agent team preset (e.g. 'codex-claude-cross'); "
-            "'model' switches a member's model while preserving its conversation/history; "
+            "'interrupt' soft-interrupts an active worker turn with SIGINT and optionally posts a '[steer]' redirection; "
+            "'timeline' lists Screenshot and Artifact items posted across the board; "
+            "'model' switches a member's model/driver (recording handoff memory across drivers) and configures quota_fallback; "
             "'kill' permanently stops a worker (or numbered group) and cleans up its isolated workspace; "
             "'title' gets or sets the swarm title; "
             "'channel' creates, lists, subscribes, unsubscribes, or archives board channels; "
@@ -247,7 +251,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "merge, preset, model, kill, title, channel, or plan."
+                        "merge, preset, interrupt, timeline, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -260,21 +264,42 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "brief": {
                     "type": "string",
                     "description": (
-                        "Assignment brief for 'add' (posted publicly as '@<name> <brief>') "
-                        "or optional join announcement for 'join'."
+                        "Assignment brief for 'add' (posted publicly as '@<name> <brief>'), "
+                        "optional join announcement for 'join', or steering message for 'interrupt'."
+                    ),
+                },
+                "fork": {
+                    "type": "string",
+                    "description": (
+                        "Optional roster name of an existing member (or 'coordinator') whose warm context "
+                        "and git worktree branch point the new worker forks from (for 'add')."
+                    ),
+                },
+                "steer": {
+                    "type": "string",
+                    "description": (
+                        "Optional steering instruction posted as '@<name> [steer] <text>' immediately "
+                        "after soft-interrupting an active worker (for 'interrupt')."
                     ),
                 },
                 "driver": {
                     "type": "string",
                     "enum": list(VALID_DRIVERS),
                     "description": (
-                        "CLI driver for 'add' or 'join': codex, claude, gemini, command, mock, or external. "
-                        "Defaults to SWARM_DEFAULT_DRIVER or 'codex' (or 'external' for join)."
+                        "CLI driver for 'add', 'join', or cross-driver 'model' migration: "
+                        "codex, claude, gemini, command, mock, or external."
                     ),
                 },
                 "model": {
                     "type": "string",
                     "description": "Model identifier to pin or switch the worker to (for 'add', 'join', or 'model').",
+                },
+                "quota_fallback": {
+                    "type": "string",
+                    "description": (
+                        "Comma-separated driver failover chain (e.g. 'claude,gemini') for automatic "
+                        "429/quota failover (for 'model')."
+                    ),
                 },
                 "workspace": {
                     "type": "string",
@@ -332,7 +357,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "channel": {
                     "type": "string",
-                    "description": "Channel name for 'channel' operations (or single channel on 'add'/'join').",
+                    "description": "Channel name for 'channel' or 'timeline' operations (or single channel on 'add'/'join').",
                 },
                 "op": {
                     "type": "string",
@@ -371,7 +396,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Post a message to the shared swarm board. Messages are tagged with the caller's identity "
             "and wake sleeping agents explicitly named via @name, @group, @all, or @#channel. "
-            "Prefix final completion reports with '[done]' after the target @mention."
+            "Prefix final completion reports with '[done]' after the target @mention. "
+            "Include 'Screenshot: <path> | <caption>' or 'Artifact: <path> | <caption>' to populate the visual timeline."
         ),
         "inputSchema": {
             "type": "object",
@@ -399,7 +425,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "read_board",
         "description": (
             "Read messages from the shared swarm board, oldest first. Pass the highest sequence number "
-            "already seen as 'since' to fetch only newer posts."
+            "already seen as 'since' to fetch only newer posts, or pass 'seqs' to point-read specific "
+            "referenced messages by sequence number without loading surrounding messages."
         ),
         "inputSchema": {
             "type": "object",
@@ -409,6 +436,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "default": 0,
                     "minimum": 0,
                     "description": "Return messages strictly after this sequence number (default 0).",
+                },
+                "seqs": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": (
+                        "Exact message sequence numbers to point-read (ignoring 'since' and 'limit'). "
+                        "Non-existent sequence numbers are omitted."
+                    ),
                 },
                 "channel": {
                     "type": "string",
@@ -672,6 +707,10 @@ class SwarmToolHandler:
             return self._action_logs(args)
         if action == "preset":
             return self._action_preset(args)
+        if action == "interrupt":
+            return self._action_interrupt(args)
+        if action == "timeline":
+            return self._action_timeline(args)
         if action == "model":
             return self._action_model(args)
         if action == "title":
@@ -694,6 +733,7 @@ class SwarmToolHandler:
             "repo_root": str(self.repo_root),
             "caller": self.caller,
             "head_seq": self.store.head_seq(),
+            "quota_fallback": self.store.get_meta("quota_fallback") or "",
             "members": members,
             "channels": channels,
             "plan": self.store.get_plan(),
@@ -738,6 +778,7 @@ class SwarmToolHandler:
             "action": "models",
             "default_driver": default_driver,
             "default_model": default_model,
+            "quota_fallback": self.store.get_meta("quota_fallback") or os.environ.get("SWARM_QUOTA_FALLBACK", ""),
             "drivers": drivers,
             "configured_members": configured_members,
         }
@@ -809,6 +850,20 @@ class SwarmToolHandler:
         if not base_name:
             raise ValueError("Parameter 'name' is required for swarm action='add'")
 
+        raw_fork = args.get("fork")
+        fork_source: Optional[str] = (
+            str(raw_fork).strip()
+            if raw_fork is not None and str(raw_fork).strip()
+            else None
+        )
+        fork_base_ref: Optional[str] = None
+        if fork_source is not None and fork_source != "coordinator":
+            src_member = self.store.get_member(fork_source)
+            if src_member is None:
+                raise ValueError(f"Unknown fork source member: {fork_source}")
+            if src_member.branch_name:
+                fork_base_ref = src_member.branch_name
+
         brief = str(args.get("brief") or "")
         driver = str(args.get("driver") or "").strip().lower() or self._default_driver()
         if driver not in VALID_DRIVERS:
@@ -877,7 +932,17 @@ class SwarmToolHandler:
         created_members = []
         for target_name, target_brief in targets:
             if wm is not None:
-                workspace_path, branch_name = wm.prepare(target_name, mode=workspace)
+                if fork_base_ref is not None:
+                    try:
+                        workspace_path, branch_name = wm.prepare(
+                            target_name,
+                            mode=workspace,
+                            base_ref=fork_base_ref,
+                        )
+                    except TypeError:
+                        workspace_path, branch_name = wm.prepare(target_name, mode=workspace)
+                else:
+                    workspace_path, branch_name = wm.prepare(target_name, mode=workspace)
             else:
                 workspace_path, branch_name = str(self.repo_root), None
 
@@ -894,6 +959,8 @@ class SwarmToolHandler:
                     channels=channels or None,
                     added_by=added_by,
                 )
+                if fork_source is not None:
+                    self.store.record_fork(member.name, fork_source)
             except Exception:
                 if wm is not None:
                     try:
@@ -916,6 +983,8 @@ class SwarmToolHandler:
             "web_url": svc["web_url"],
             "open_board": svc["open_board"],
         }
+        if fork_source is not None:
+            resp["forked_from"] = fork_source
         if len(added_dicts) == 1:
             resp["member"] = added_dicts[0]
         return resp
@@ -1146,6 +1215,79 @@ class SwarmToolHandler:
         resp["action"] = "logs"
         return resp
 
+    def _action_interrupt(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("Parameter 'name' is required for swarm action='interrupt'")
+
+        member = self.store.get_member(name)
+        if member is None:
+            raise ValueError(f"Unknown member: {name}")
+        if member.status == "killed":
+            raise ValueError(f"Cannot interrupt killed member {name!r}")
+        if (
+            not self._is_privileged_caller()
+            and self.caller != member.name
+            and member.added_by != self.caller
+        ):
+            raise SwarmPermissionError(
+                f"Caller {self.caller!r} cannot interrupt {name!r} (added by {member.added_by!r})"
+            )
+
+        from agent_swarm.runner import interrupt_member_process
+
+        int_res = interrupt_member_process(self.store, name)
+
+        raw_steer = args.get("steer") if args.get("steer") is not None else args.get("brief")
+        steer_text = str(raw_steer).strip() if raw_steer is not None else ""
+        steer_msg_dict: Optional[dict[str, Any]] = None
+        if steer_text:
+            target_ch = member.channels[0] if member.channels else "main"
+            prefix = f"@{name}"
+            if steer_text.startswith(prefix):
+                rest = steer_text[len(prefix) :].strip()
+                body = (
+                    steer_text
+                    if rest.startswith("[steer]")
+                    else f"{prefix} [steer] {rest}".rstrip()
+                )
+            else:
+                body = (
+                    f"{prefix} {steer_text}"
+                    if steer_text.startswith("[steer]")
+                    else f"{prefix} [steer] {steer_text}"
+                )
+            msg = self.store.post_message(sender=self.caller, text=body, channel=target_ch)
+            steer_msg_dict = msg.to_dict()
+
+        if self.auto_daemon and self._has_spawn_members():
+            self._ensure_runner_only()
+
+        return {
+            "ok": True,
+            "action": "interrupt",
+            "worker": name,
+            "interrupt": int_res,
+            "steered": steer_msg_dict is not None,
+            "steer_message": steer_msg_dict,
+            "head_seq": self.store.head_seq(),
+        }
+
+    def _action_timeline(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_channel = args.get("channel")
+        channel: Optional[str] = None
+        if raw_channel is not None and str(raw_channel).strip():
+            cleaned = str(raw_channel).strip()
+            channel = "*" if cleaned == "*" else cleaned.lstrip("#")
+        items = self.store.list_timeline_items(channel)
+        return {
+            "ok": True,
+            "action": "timeline",
+            "channel": channel or "*",
+            "items": items,
+            "count": len(items),
+        }
+
     def _unique_member_name(self, base_name: str) -> str:
         if self.store.get_member(base_name) is None:
             return base_name
@@ -1312,12 +1454,52 @@ class SwarmToolHandler:
         }
 
     def _action_model(self, args: dict[str, Any]) -> dict[str, Any]:
-        target = str(args.get("name") or self.caller).strip()
+        raw_quota_fb = args.get("quota_fallback")
+        if raw_quota_fb is not None:
+            fb_parts = [p.strip().lower() for p in str(raw_quota_fb).split(",") if p.strip()]
+            for drv in fb_parts:
+                if drv not in VALID_DRIVERS:
+                    raise ValueError(
+                        f"Invalid driver {drv!r} in quota_fallback; expected {', '.join(VALID_DRIVERS)}"
+                    )
+            self.store.set_meta("quota_fallback", ",".join(fb_parts))
+
+        raw_driver = args.get("driver")
+        new_driver: Optional[str] = (
+            str(raw_driver).strip().lower()
+            if raw_driver is not None and str(raw_driver).strip()
+            else None
+        )
+        if new_driver is not None and new_driver not in VALID_DRIVERS:
+            raise ValueError(
+                f"Invalid driver {new_driver!r}; expected one of {', '.join(VALID_DRIVERS)}"
+            )
+
+        has_explicit_model = "model" in args and args.get("model") is not None
         raw_model = args.get("model")
         resolved_model: Optional[str] = (
             str(raw_model).strip() if raw_model is not None and str(raw_model).strip() else None
         )
-        if resolved_model is None and not self._is_privileged_caller():
+
+        raw_name = str(args.get("name") or "").strip()
+        if not raw_name and new_driver is None and not has_explicit_model and raw_quota_fb is not None:
+            return {
+                "ok": True,
+                "action": "model",
+                "driver": None,
+                "model": None,
+                "quota_fallback": self.store.get_meta("quota_fallback") or "",
+                "updated": [],
+                "count": 0,
+            }
+
+        target = raw_name or self.caller
+        if (
+            resolved_model is None
+            and new_driver is None
+            and raw_quota_fb is None
+            and not self._is_privileged_caller()
+        ):
             caller_rec = self.store.get_member(self.caller)
             if caller_rec is not None and caller_rec.model:
                 resolved_model = caller_rec.model
@@ -1325,12 +1507,24 @@ class SwarmToolHandler:
         if target == "coordinator" and self.store.get_member("coordinator") is None:
             if not self._is_privileged_caller():
                 raise SwarmPermissionError("Only coordinator can switch coordinator's model")
-            self.store.set_meta("coordinator_model", resolved_model or "")
+            if new_driver is not None:
+                self.store.set_meta("coordinator_driver", new_driver)
+            if has_explicit_model or new_driver is not None or raw_quota_fb is None:
+                self.store.set_meta("coordinator_model", resolved_model or "")
             return {
                 "ok": True,
                 "action": "model",
+                "driver": new_driver,
                 "model": resolved_model,
-                "updated": [{"name": "coordinator", "model": resolved_model}],
+                "quota_fallback": self.store.get_meta("quota_fallback") or "",
+                "updated": [
+                    {
+                        "name": "coordinator",
+                        "driver": new_driver or self.store.get_meta("coordinator_driver") or "codex",
+                        "model": resolved_model,
+                    }
+                ],
+                "count": 1,
             }
 
         candidates = []
@@ -1368,13 +1562,43 @@ class SwarmToolHandler:
                         )
                 candidates.extend(group_matches)
 
-        updated = [
-            self.store.update_member(m.name, model=resolved_model).to_dict() for m in candidates
-        ]
+        updated: list[dict[str, Any]] = []
+        for m in candidates:
+            if new_driver is not None and new_driver != m.driver:
+                self.store.record_handoff(
+                    m.name,
+                    m.driver,
+                    m.model,
+                    m.session_id,
+                    reason="driver_switch",
+                )
+                next_mode = "external" if new_driver == "external" else "spawn"
+                rec = self.store.update_member(
+                    m.name,
+                    driver=new_driver,
+                    mode=next_mode,
+                    session_id=None,
+                    model=resolved_model,
+                )
+                updated.append(rec.to_dict())
+            else:
+                update_fields: dict[str, Any] = {}
+                if new_driver is not None:
+                    update_fields["driver"] = new_driver
+                if has_explicit_model or (new_driver is None and raw_quota_fb is None):
+                    update_fields["model"] = resolved_model
+                if update_fields:
+                    rec = self.store.update_member(m.name, **update_fields)
+                    updated.append(rec.to_dict())
+                else:
+                    updated.append(m.to_dict())
+
         return {
             "ok": True,
             "action": "model",
+            "driver": new_driver,
             "model": resolved_model,
+            "quota_fallback": self.store.get_meta("quota_fallback") or "",
             "updated": updated,
             "count": len(updated),
         }
@@ -1521,6 +1745,16 @@ class SwarmToolHandler:
 
     def handle_read_board(self, args: dict[str, Any]) -> dict[str, Any]:
         since = int(args.get("since", 0) or 0)
+        raw_seqs = args.get("seqs")
+        seqs: Optional[list[int]] = None
+        if raw_seqs is not None:
+            if isinstance(raw_seqs, (list, tuple)):
+                seqs = [int(s) for s in raw_seqs]
+            elif isinstance(raw_seqs, str):
+                seqs = [int(p.strip()) for p in raw_seqs.split(",") if p.strip()]
+            else:
+                raise ValueError("Parameter 'seqs' must be a list of integers")
+
         raw_channel = args.get("channel")
         channel: Optional[str] = None
         if raw_channel is not None and str(raw_channel).strip():
@@ -1532,16 +1766,17 @@ class SwarmToolHandler:
 
         messages = self.store.read_messages(
             since=since,
+            seqs=seqs,
             channel=channel,
             viewer=viewer,
             mentions_only=mentions_only,
             limit=limit,
         )
-        if messages:
+        if messages and seqs is None:
             self._advance_external_cursor(viewer, messages[-1].seq)
         head = self.store.head_seq()
-        next_since = messages[-1].seq if messages else since
-        return {
+        next_since = messages[-1].seq if (messages and seqs is None) else since
+        resp: dict[str, Any] = {
             "ok": True,
             "messages": [m.to_dict() for m in messages],
             "count": len(messages),
@@ -1549,6 +1784,9 @@ class SwarmToolHandler:
             "next_since": next_since,
             "head_seq": head,
         }
+        if seqs is not None:
+            resp["seqs"] = seqs
+        return resp
 
     # ------------------------------------------------------------------
     # Tool: swarm_wait

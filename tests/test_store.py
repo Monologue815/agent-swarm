@@ -12,6 +12,7 @@ from agent_swarm.protocol import (
     MemberRecord,
     MessageRecord,
     parse_mentions,
+    parse_screenshots,
     resolve_db_path,
     validate_member_name,
 )
@@ -367,6 +368,100 @@ class TestSwarmStore(unittest.TestCase):
         time.sleep(0.05)
         done_info = self.store.detect_stall(idle_seconds=0.01)
         self.assertFalse(done_info["unfinished_work"])
+
+    def test_v030_seqs_point_read_timeline_and_fork_handoff_digests(self) -> None:
+        # 1. parse_screenshots
+        sample_text = (
+            "Finished UI pass!\n"
+            "Screenshot: `/tmp/board_dark.png` | Dark mode dashboard\n"
+            "Screenshot: /tmp/board_dark.png | Duplicate should be ignored\n"
+            "Artifact: '/tmp/perf_report.md' | Latency numbers\n"
+            "... [offloaded 9400 chars to /tmp/.swarm/artifacts/msg_ui_1.md] ...\n"
+        )
+        items = parse_screenshots(sample_text)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(
+            items[0],
+            {"kind": "screenshot", "path": "/tmp/board_dark.png", "caption": "Dark mode dashboard"},
+        )
+        self.assertEqual(
+            items[1],
+            {"kind": "artifact", "path": "/tmp/perf_report.md", "caption": "Latency numbers"},
+        )
+        self.assertEqual(items[2]["kind"], "artifact")
+        self.assertEqual(items[2]["path"], "/tmp/.swarm/artifacts/msg_ui_1.md")
+
+        # 2. read_messages(seqs=[...]) exact point-read across channels, ignoring since & limit
+        self.store.create_channel("design", topic="Design assets")
+        m1 = self.store.post_message("coordinator", "Post one on main", channel="main")
+        m2 = self.store.post_message("coordinator", "Screenshot: /tmp/a.svg | Wireframe A", channel="design")
+        m3 = self.store.post_message("coordinator", "Post three on main", channel="main")
+        m4 = self.store.post_message("coordinator", "Artifact: /tmp/spec.md | API contract", channel="design")
+
+        self.assertEqual(self.store.read_messages(seqs=[]), [])
+        picked = self.store.read_messages(since=999, seqs=[m4.seq, 99999, m1.seq, m2.seq], limit=1)
+        self.assertEqual([m.seq for m in picked], [m1.seq, m2.seq, m4.seq])
+
+        design_only = self.store.read_messages(seqs=[m1.seq, m2.seq, m4.seq], channel="design")
+        self.assertEqual([m.seq for m in design_only], [m2.seq, m4.seq])
+
+        # 3. list_timeline_items
+        all_tl = self.store.list_timeline_items()
+        self.assertEqual(len(all_tl), 2)
+        self.assertEqual(all_tl[0]["seq"], m2.seq)
+        self.assertEqual(all_tl[0]["kind"], "screenshot")
+        self.assertEqual(all_tl[0]["path"], "/tmp/a.svg")
+        self.assertEqual(all_tl[1]["seq"], m4.seq)
+        self.assertEqual(all_tl[1]["kind"], "artifact")
+        self.assertEqual(len(self.store.list_timeline_items(channel="main")), 0)
+        self.assertEqual(len(self.store.list_timeline_items(channel="design")), 2)
+
+        # 4. build_context_digest, record_fork, and record_handoff
+        self.store.set_title("v0.3.0 Fork Test")
+        self.store.set_plan({"goal": {"title": "Forking", "line": "Warm memory"}, "threads": []})
+        self.store.add_member(
+            "parent-w",
+            brief="Investigate auth bug",
+            driver="claude",
+            model="claude-sonnet-4-5",
+            workspace_mode="worktree",
+            workspace_path="/tmp/wt/parent-w",
+            branch_name="swarm/parent-w",
+        )
+        self.store.update_member("parent-w", session_id="claude-parent-sess-77")
+        self.store.post_message("parent-w", "Found root cause in token refresh handler")
+
+        digest = self.store.build_context_digest("parent-w")
+        self.assertEqual(digest["source"], "parent-w")
+        self.assertIn("token refresh handler", digest["summary_text"])
+        coord_digest = self.store.build_context_digest("coordinator")
+        self.assertEqual(coord_digest["source"], "coordinator")
+        self.assertTrue(coord_digest["summary_text"])
+
+        fork_rec = self.store.record_fork("child-w", "parent-w")
+        self.assertEqual(fork_rec["source"], "parent-w")
+        self.assertEqual(fork_rec["source_session_id"], "claude-parent-sess-77")
+        self.assertEqual(fork_rec["source_branch_name"], "swarm/parent-w")
+        loaded_fork = self.store.get_fork_info("child-w")
+        assert loaded_fork is not None
+        self.assertFalse(loaded_fork.get("consumed", False))
+        self.store.mark_fork_consumed("child-w")
+        consumed_fork = self.store.get_fork_info("child-w")
+        assert consumed_fork is not None
+        self.assertTrue(consumed_fork.get("consumed"))
+
+        handoff_rec = self.store.record_handoff(
+            "parent-w",
+            "claude",
+            "claude-sonnet-4-5",
+            "claude-parent-sess-77",
+            reason="quota_exhausted",
+        )
+        self.assertEqual(handoff_rec["old_driver"], "claude")
+        self.assertEqual(handoff_rec["reason"], "quota_exhausted")
+        self.assertIsNotNone(self.store.get_handoff_info("parent-w"))
+        self.store.clear_handoff_info("parent-w")
+        self.assertIsNone(self.store.get_handoff_info("parent-w"))
 
 
 if __name__ == "__main__":

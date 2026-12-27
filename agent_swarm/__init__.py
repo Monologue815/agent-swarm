@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
     "ChannelRecord",
+    "CoordinatorSupervisor",
     "MCPServer",
     "MemberRecord",
     "MessageRecord",
@@ -21,9 +22,12 @@ __all__ = [
     "build_gui_safe_path",
     "ensure_runner_daemon",
     "ensure_web_daemon",
+    "interrupt_member_process",
     "parse_mentions",
+    "parse_screenshots",
     "read_worker_log",
     "resolve_db_path",
+    "send_desktop_notification",
     "validate_member_name",
 ]
 
@@ -34,6 +38,7 @@ def __getattr__(name: str) -> Any:
         "MemberRecord",
         "MessageRecord",
         "parse_mentions",
+        "parse_screenshots",
         "resolve_db_path",
         "validate_member_name",
     ):
@@ -60,7 +65,14 @@ def __getattr__(name: str) -> Any:
         from agent_swarm.adapters import build_gui_safe_path
 
         return build_gui_safe_path
-    if name in ("SwarmRunner", "ensure_runner_daemon", "read_worker_log"):
+    if name in (
+        "CoordinatorSupervisor",
+        "SwarmRunner",
+        "ensure_runner_daemon",
+        "interrupt_member_process",
+        "read_worker_log",
+        "send_desktop_notification",
+    ):
         from agent_swarm import runner
 
         return getattr(runner, name)

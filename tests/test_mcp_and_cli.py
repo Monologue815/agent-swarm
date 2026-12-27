@@ -82,9 +82,32 @@ class TestMCPStdioServer(unittest.TestCase):
             self.assertEqual(init_resp["id"], 1)
             self.assertEqual(init_resp["result"]["serverInfo"]["name"], "agent-swarm")
             self.assertIn("tools", init_resp["result"]["capabilities"])
+            self.assertIn("resources", init_resp["result"]["capabilities"])
 
             # notification
             send_ndjson({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            # resources/list & resources/read (v0.3.0 MCP Resources)
+            res_list = send_ndjson({"jsonrpc": "2.0", "id": 101, "method": "resources/list", "params": {}})
+            assert res_list is not None
+            uris = {r["uri"] for r in res_list["result"]["resources"]}
+            expected_uris = {
+                "swarm://board/status",
+                "swarm://board/messages",
+                "swarm://board/timeline",
+                "swarm://ui/dashboard",
+            }
+            self.assertTrue(expected_uris.issubset(uris), f"Missing MCP resources: {uris}")
+
+            for idx_u, uri in enumerate(sorted(expected_uris), start=102):
+                r_read = send_ndjson(
+                    {"jsonrpc": "2.0", "id": idx_u, "method": "resources/read", "params": {"uri": uri}}
+                )
+                assert r_read is not None
+                contents = r_read["result"]["contents"]
+                self.assertGreaterEqual(len(contents), 1)
+                self.assertEqual(contents[0]["uri"], uri)
+                self.assertTrue(contents[0]["text"])
 
             # 2. tools/list
             list_resp = send_ndjson({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
@@ -485,6 +508,68 @@ class TestCLISubcommands(unittest.TestCase):
         r_logs = self._run_cli("logs", target_worker, "--lines", "50")
         self.assertEqual(r_logs.returncode, 0, f"cli logs failed: {r_logs.stderr}\n{r_logs.stdout}")
         self.assertIn("Turn", r_logs.stdout)
+
+    def test_v030_cli_seqs_fork_interrupt_model_timeline_and_supervise(self) -> None:
+        from agent_swarm.store import SwarmStore
+        from agent_swarm.tools import SwarmToolHandler
+
+        self._run_cli("init", "--title", "v0.3.0 CLI Test")
+        self._run_cli("add", "base-w", "--driver", "mock", "--brief", "Parent context")
+        self._run_cli("down")
+
+        # add --fork
+        r_fork = self._run_cli("add", "fork-w", "--driver", "mock", "--fork", "base-w", "--brief", "Forked task")
+        self.assertEqual(r_fork.returncode, 0, f"add --fork failed: {r_fork.stderr}\n{r_fork.stdout}")
+        self._run_cli("down")
+
+        store = SwarmStore(self.db_path)
+        self.assertIsNotNone(store.get_fork_info("fork-w"))
+
+        # Post messages including a Screenshot: line and test read --seq & timeline
+        m_a = store.post_message("coordinator", "Alpha milestone note")
+        m_b = store.post_message("coordinator", "Screenshot: /tmp/preview.svg | Architecture preview")
+        m_c = store.post_message("coordinator", "Gamma milestone note")
+
+        r_seq = self._run_cli("read", "--seq", str(m_c.seq), "--seq", str(m_a.seq))
+        self.assertEqual(r_seq.returncode, 0, f"read --seq failed: {r_seq.stderr}\n{r_seq.stdout}")
+        self.assertIn("Alpha milestone note", r_seq.stdout)
+        self.assertIn("Gamma milestone note", r_seq.stdout)
+        self.assertNotIn("Architecture preview", r_seq.stdout)
+
+        # Tool handler read_board with seqs & timeline action
+        handler = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
+        rb = handler.handle_tool("read_board", {"seqs": [m_b.seq]})
+        self.assertEqual(len(rb["messages"]), 1)
+        self.assertEqual(rb["messages"][0]["seq"], m_b.seq)
+
+        tl_tool = handler.handle_tool("swarm", {"action": "timeline"})
+        self.assertTrue(tl_tool.get("ok", True))
+        self.assertEqual(len(tl_tool["items"]), 1)
+        self.assertEqual(tl_tool["items"][0]["path"], "/tmp/preview.svg")
+
+        r_tl = self._run_cli("timeline")
+        self.assertEqual(r_tl.returncode, 0, f"timeline CLI failed: {r_tl.stderr}\n{r_tl.stdout}")
+        self.assertIn("/tmp/preview.svg", r_tl.stdout)
+
+        # interrupt --steer
+        r_int = self._run_cli("interrupt", "fork-w", "--steer", "Focus on unit tests")
+        self.assertEqual(r_int.returncode, 0, f"interrupt --steer failed: {r_int.stderr}\n{r_int.stdout}")
+        self._run_cli("down")
+        all_texts = [m.text for m in store.read_messages(since=0, channel="*")]
+        self.assertTrue(any("[steer]" in t and "Focus on unit tests" in t for t in all_texts))
+
+        # model --driver --quota-fallback
+        r_mod = self._run_cli("model", "fork-w", "--driver", "claude", "--quota-fallback", "claude,mock")
+        self.assertEqual(r_mod.returncode, 0, f"model --driver failed: {r_mod.stderr}\n{r_mod.stdout}")
+        self.assertEqual(store.get_member("fork-w").driver, "claude")
+        self.assertEqual(store.get_meta("quota_fallback"), "claude,mock")
+        self.assertIsNotNone(store.get_handoff_info("fork-w"))
+
+        # supervise --once
+        store.post_message("fork-w", "@coordinator [done] ready for supervisor check")
+        r_sup = self._run_cli("supervise", "--driver", "mock", "--once")
+        self.assertEqual(r_sup.returncode, 0, f"supervise --once failed: {r_sup.stderr}\n{r_sup.stdout}")
+        self._run_cli("down")
 
 
 if __name__ == "__main__":

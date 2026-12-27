@@ -8,10 +8,11 @@ import shlex
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Type, Union
+from typing import IO, TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 if TYPE_CHECKING:
     from agent_swarm.protocol import MemberRecord, MessageRecord
@@ -61,10 +62,16 @@ _RESUME_ERROR_HINTS = (
     "thread not found",
     "no such session",
     "could not resume",
+    "--fork-session",
 )
 
 _WRITE_DIRECTIVE_RE = re.compile(r"(?:^|\n|\s)write:([^\s:]+):([^\n]+)")
 _APPEND_DIRECTIVE_RE = re.compile(r"(?:^|\n|\s)append:([^\s:]+):([^\n]+)")
+_SLEEP_DIRECTIVE_RE = re.compile(r"(?:^|\n|\s)sleep:([0-9]+(?:\.[0-9]+)?)")
+_SCREENSHOT_DIRECTIVE_RE = re.compile(
+    r"(?:^|\n|\s)screenshot:([^\n|]+)(?:\|([^\n]*))?",
+    re.IGNORECASE,
+)
 _TARGET_DIRECTIVE_RE = re.compile(
     r"(?:reply|handoff|notify):@([a-z0-9][a-z0-9_-]{0,23})",
     re.IGNORECASE,
@@ -73,6 +80,8 @@ _NATURAL_TARGET_RE = re.compile(
     r"(?:report(?:\s+back)?\s+to|handoff\s+to|notify|post(?:\s+to)?)\s+@([a-z0-9][a-z0-9_-]{0,23})",
     re.IGNORECASE,
 )
+
+ProcessStartCallback = Callable[[subprocess.Popen[Any]], None]
 
 
 @dataclass
@@ -151,6 +160,7 @@ def build_worker_prompt(
     unread: List[MessageRecord],
     db_path: Path,
     cli_bin: Path,
+    warm_context: Optional[str] = None,
 ) -> str:
     db_str = str(Path(db_path).expanduser().resolve())
     cli_str = str(Path(cli_bin))
@@ -191,15 +201,31 @@ def build_worker_prompt(
             "1. Shell CLI:",
             f'   - Post a message: {shlex.quote(cli_str)} --db {shlex.quote(db_str)} post --as {shlex.quote(member.name)} "@peer [done] concise summary"',
             f"   - Read recent posts: {shlex.quote(cli_str)} --db {shlex.quote(db_str)} read --as {shlex.quote(member.name)} --since {member.last_seen_seq}",
+            f"   - Point-read specific #seq posts: {shlex.quote(cli_str)} --db {shlex.quote(db_str)} read --seq N",
             "2. MCP Tools (if connected):",
             '   - post_message(text="@peer [done] concise summary", channel="main")',
-            f"   - read_board(since={member.last_seen_seq})",
+            f"   - read_board(since={member.last_seen_seq}) or exact point-read read_board(seqs=[...])",
             "",
-            "## @mention Doorbell Discipline",
+            "## @mention Doorbell & Visual Timeline Discipline",
             "- Every @name mention wakes that agent. Mention ONLY the next peer who needs to act (e.g. @verifier or @coordinator).",
             "- Do NOT send greetings or 'acknowledged' messages; execute the requested work and post concrete results.",
-            "- Reference earlier messages by sequence number (e.g. #3) instead of re-quoting.",
+            "- Reference earlier messages by sequence number (e.g. #3) and use read_board(seqs=[3]) / `agent-swarm read --seq 3` instead of re-quoting.",
+            "- When capturing UI screenshots or saved reports, include `Screenshot: <path> | <caption>` (or `Artifact: <path> | <caption>`) on its own line in your post.",
             f'- Start your final deliverable post with [done] right after the @mention (e.g. "@verifier [done] <summary>" or "@coordinator [done] <summary>").',
+        ]
+    )
+
+    if warm_context and warm_context.strip():
+        lines.extend(
+            [
+                "",
+                "## Warm Context / Handoff Memory",
+                warm_context.strip(),
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             f"## Unread Board Messages Waking You (up to #{latest_seq})",
         ]
@@ -322,14 +348,13 @@ class BaseAdapter:
 
         env["SWARM_DB"] = str(resolved_db)
         env["SWARM_AGENT_NAME"] = member.name
-        env["SWARM_ROLE"] = "worker"
+        env["SWARM_ROLE"] = "coordinator" if member.name == "coordinator" else "worker"
         env["SWARM_WORKSPACE"] = str(ws_path)
         env["SWARM_UNREAD_JSON"] = json.dumps(
             [m.to_dict() for m in unread],
             ensure_ascii=False,
         )
 
-        # Ensure `agent-swarm` CLI, standard macOS GUI dirs (/opt/homebrew/bin, etc.), and package root are reachable
         path_entries: List[str] = []
         if repo_root is not None:
             repo_bin = Path(repo_root).expanduser().resolve() / "bin"
@@ -363,10 +388,11 @@ class BaseAdapter:
         max_unread_seq: int,
         timeout: Optional[float],
         stdin_text: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
         write_turn_header: bool = True,
         write_turn_footer: bool = True,
     ) -> Tuple[int, str, str]:
-        """Executes a worker subprocess while streaming stdout & stderr lines live to log_path."""
+        """Executes a worker subprocess in its own process group while streaming stdout/stderr live."""
         log_lock = threading.Lock()
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
@@ -386,6 +412,7 @@ class BaseAdapter:
                     stderr=subprocess.PIPE,
                     text=True,
                     bufsize=1,
+                    start_new_session=(os.name != "nt"),
                 )
             except FileNotFoundError as exc:
                 msg = f"Executable not found ({cmd[0]}): {exc}\n"
@@ -401,6 +428,12 @@ class BaseAdapter:
                     log_fh.write("=== Turn end (rc=127) ===\n")
                 log_fh.flush()
                 raise
+
+            if on_process_start is not None:
+                try:
+                    on_process_start(proc)
+                except Exception:
+                    pass
 
             def _feed_stdin() -> None:
                 if proc.stdin is None:
@@ -456,7 +489,13 @@ class BaseAdapter:
             try:
                 returncode = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, 9)
+                    else:
+                        proc.kill()
+                except OSError:
+                    proc.kill()
                 proc.wait()
                 out_thread.join(timeout=2.0)
                 err_thread.join(timeout=2.0)
@@ -489,6 +528,9 @@ class BaseAdapter:
         store: Optional[SwarmStore] = None,
         repo_root: Optional[Union[str, Path]] = None,
         timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
     ) -> AdapterResult:
         raise NotImplementedError
 
@@ -659,13 +701,17 @@ class CodexAdapter(BaseAdapter):
         store: Optional[SwarmStore] = None,
         repo_root: Optional[Union[str, Path]] = None,
         timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
     ) -> AdapterResult:
+        del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin)
+        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -679,6 +725,7 @@ class CodexAdapter(BaseAdapter):
                 log_path=log_path,
                 max_unread_seq=max_seq,
                 timeout=eff_timeout,
+                on_process_start=on_process_start,
             )
         except FileNotFoundError as exc:
             return AdapterResult(
@@ -699,7 +746,6 @@ class CodexAdapter(BaseAdapter):
 
         result = self.parse_output(out_str, err_str, rc, member.session_id)
 
-        # Smooth fallback if `codex exec resume` failed due to CLI flag differences or expired session
         if not result.ok and use_resume and not result.quota_exhausted:
             diag_lower = f"{err_str}\n{out_str}\n{result.error or ''}".lower()
             if any(hint in diag_lower for hint in _RESUME_ERROR_HINTS):
@@ -712,6 +758,7 @@ class CodexAdapter(BaseAdapter):
                         log_path=log_path,
                         max_unread_seq=max_seq,
                         timeout=eff_timeout,
+                        on_process_start=on_process_start,
                     )
                     return self.parse_output(out2, err2, rc2, None)
                 except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -733,6 +780,8 @@ class ClaudeAdapter(BaseAdapter):
         prompt: str,
         *,
         resume: bool = True,
+        fork_session_id: Optional[str] = None,
+        use_fork_flag: bool = True,
     ) -> List[str]:
         prefix = self.resolve_command_prefix()
         cmd = [
@@ -746,6 +795,8 @@ class ClaudeAdapter(BaseAdapter):
         ]
         if resume and member.session_id:
             cmd.extend(["--resume", member.session_id])
+        elif not member.session_id and fork_session_id and use_fork_flag:
+            cmd.extend(["--resume", fork_session_id, "--fork-session"])
         if member.model:
             cmd.extend(["--model", member.model])
         return cmd
@@ -829,17 +880,27 @@ class ClaudeAdapter(BaseAdapter):
         store: Optional[SwarmStore] = None,
         repo_root: Optional[Union[str, Path]] = None,
         timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
     ) -> AdapterResult:
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin)
+        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
-        cmd = self.build_command(member, prompt, resume=bool(member.session_id))
+        trying_fork = bool(not member.session_id and fork_session_id)
+        cmd = self.build_command(
+            member,
+            prompt,
+            resume=bool(member.session_id),
+            fork_session_id=fork_session_id,
+            use_fork_flag=True,
+        )
         try:
             rc, out_str, err_str = self._run_subprocess_streaming(
                 cmd,
@@ -848,6 +909,7 @@ class ClaudeAdapter(BaseAdapter):
                 log_path=log_path,
                 max_unread_seq=max_seq,
                 timeout=eff_timeout,
+                on_process_start=on_process_start,
             )
         except FileNotFoundError as exc:
             return AdapterResult(
@@ -866,7 +928,34 @@ class ClaudeAdapter(BaseAdapter):
                 returncode=124,
             )
 
-        return self.parse_output(out_str, err_str, rc, member.session_id)
+        result = self.parse_output(out_str, err_str, rc, member.session_id)
+
+        # Automatic retry without --fork-session if older Claude CLI rejects the flag
+        if not result.ok and trying_fork and not result.quota_exhausted:
+            diag_lower = f"{err_str}\n{out_str}\n{result.error or ''}".lower()
+            if any(hint in diag_lower for hint in _RESUME_ERROR_HINTS):
+                fallback_cmd = self.build_command(
+                    member,
+                    prompt,
+                    resume=False,
+                    fork_session_id=fork_session_id,
+                    use_fork_flag=False,
+                )
+                try:
+                    rc2, out2, err2 = self._run_subprocess_streaming(
+                        fallback_cmd,
+                        cwd=ws_path,
+                        env=env,
+                        log_path=log_path,
+                        max_unread_seq=max_seq,
+                        timeout=eff_timeout,
+                        on_process_start=on_process_start,
+                    )
+                    return self.parse_output(out2, err2, rc2, None)
+                except (FileNotFoundError, subprocess.TimeoutExpired):
+                    pass
+
+        return result
 
 
 class GeminiAdapter(BaseAdapter):
@@ -891,13 +980,17 @@ class GeminiAdapter(BaseAdapter):
         store: Optional[SwarmStore] = None,
         repo_root: Optional[Union[str, Path]] = None,
         timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
     ) -> AdapterResult:
+        del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin)
+        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -910,6 +1003,7 @@ class GeminiAdapter(BaseAdapter):
                 log_path=log_path,
                 max_unread_seq=max_seq,
                 timeout=eff_timeout,
+                on_process_start=on_process_start,
             )
         except FileNotFoundError as exc:
             return AdapterResult(
@@ -1003,7 +1097,11 @@ class CommandAdapter(BaseAdapter):
         store: Optional[SwarmStore] = None,
         repo_root: Optional[Union[str, Path]] = None,
         timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
     ) -> AdapterResult:
+        del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
@@ -1025,7 +1123,7 @@ class CommandAdapter(BaseAdapter):
             )
 
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin)
+        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -1038,6 +1136,7 @@ class CommandAdapter(BaseAdapter):
                 max_unread_seq=max_seq,
                 timeout=eff_timeout,
                 stdin_text=prompt,
+                on_process_start=on_process_start,
             )
         except subprocess.TimeoutExpired:
             return AdapterResult(
@@ -1172,8 +1271,11 @@ class MockAdapter(BaseAdapter):
         store: Optional[SwarmStore] = None,
         repo_root: Optional[Union[str, Path]] = None,
         timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
     ) -> AdapterResult:
-        del timeout
+        del timeout, fork_session_id, on_process_start
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
@@ -1181,11 +1283,44 @@ class MockAdapter(BaseAdapter):
         session_id = f"mock-{member.name}"
 
         text_chunks: List[str] = []
-        if not member.session_id and member.brief:
+        if not unread and member.brief:
             text_chunks.append(member.brief)
         for msg in unread:
             text_chunks.append(msg.text)
         combined = "\n".join(text_chunks)
+
+        # Interruptible sleep:<seconds> directive (polls interrupt meta every 0.05s)
+        for sleep_match in _SLEEP_DIRECTIVE_RE.finditer(combined):
+            try:
+                duration = float(sleep_match.group(1))
+            except ValueError:
+                duration = 0.0
+            if duration > 0:
+                deadline = time.monotonic() + duration
+                while time.monotonic() < deadline:
+                    if store is not None and bool(store.get_meta(f"interrupt:{member.name}")):
+                        self._write_mock_turn_log(log_path, max_seq, "[interrupted]", 130)
+                        return AdapterResult(
+                            ok=False,
+                            output="",
+                            session_id=session_id,
+                            error="interrupted",
+                            returncode=130,
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.05, remaining))
+
+        if store is not None and bool(store.get_meta(f"interrupt:{member.name}")):
+            self._write_mock_turn_log(log_path, max_seq, "[interrupted]", 130)
+            return AdapterResult(
+                ok=False,
+                output="",
+                session_id=session_id,
+                error="interrupted",
+                returncode=130,
+            )
 
         for line in combined.splitlines():
             stripped = line.strip()
@@ -1237,44 +1372,64 @@ class MockAdapter(BaseAdapter):
 
         self._auto_commit_if_isolated(member, ws_path, written_files)
 
-        target = self._select_target(member, combined, unread, store)
+        screenshot_lines: List[str] = []
+        for sc_match in _SCREENSHOT_DIRECTIVE_RE.finditer(combined):
+            sc_path = sc_match.group(1).strip()
+            sc_caption = (sc_match.group(2) or "").strip()
+            if sc_path:
+                if sc_caption:
+                    screenshot_lines.append(f"Screenshot: {sc_path} | {sc_caption}")
+                else:
+                    screenshot_lines.append(f"Screenshot: {sc_path}")
+
         seq_refs = ", ".join(f"#{m.seq}" for m in unread) if unread else "brief"
         actions: List[str] = []
         if written_files:
             actions.append(f"wrote {', '.join(written_files)}")
 
-        is_verifier = member.name == "verifier" or member.name.startswith("verifier-")
-        if is_verifier:
-            senders = ", ".join(sorted({m.sender for m in unread if m.sender != member.name})) or "peers"
-            actions.append(f"verified deliverables from {senders} ({seq_refs})")
+        if member.name == "coordinator":
+            reply_text = f"[done] coordinator: synthesized {seq_refs}"
         else:
-            snippet_src = unread[-1].text if unread else (member.brief or "task")
-            clean_snippet = re.sub(r"@[a-zA-Z0-9_#-]+", "", snippet_src).strip()
-            clean_snippet = " ".join(clean_snippet.split())
-            if len(clean_snippet) > 80:
-                clean_snippet = clean_snippet[:77] + "..."
-            actions.append(f"completed {seq_refs}" + (f" ({clean_snippet})" if clean_snippet else ""))
+            target = self._select_target(member, combined, unread, store)
+            is_verifier = member.name == "verifier" or member.name.startswith("verifier-")
+            if is_verifier:
+                senders = ", ".join(sorted({m.sender for m in unread if m.sender != member.name})) or "peers"
+                actions.append(f"verified deliverables from {senders} ({seq_refs})")
+            else:
+                snippet_src = unread[-1].text if unread else (member.brief or "task")
+                clean_snippet = re.sub(r"@[a-zA-Z0-9_#-]+", "", snippet_src).strip()
+                clean_snippet = " ".join(clean_snippet.split())
+                if len(clean_snippet) > 80:
+                    clean_snippet = clean_snippet[:77] + "..."
+                actions.append(f"completed {seq_refs}" + (f" ({clean_snippet})" if clean_snippet else ""))
+            reply_text = f"@{target} [done] {member.name}: {'; '.join(actions)}"
 
-        reply_text = f"@{target} [done] {member.name}: {'; '.join(actions)}"
+        if screenshot_lines:
+            reply_text = reply_text + "\n" + "\n".join(screenshot_lines)
 
         if store is not None:
             reply_channel = "main"
-            if unread and unread[-1].channel:
-                candidate_ch = unread[-1].channel
-                active_channels = {
-                    ch.name for ch in store.list_channels(include_archived=False)
-                }
-                if candidate_ch in active_channels:
-                    reply_channel = candidate_ch
-            elif member.channels:
-                active_channels = {
-                    ch.name for ch in store.list_channels(include_archived=False)
-                }
-                if member.channels[0] in active_channels:
-                    reply_channel = member.channels[0]
+            if member.name != "coordinator":
+                if unread and unread[-1].channel:
+                    candidate_ch = unread[-1].channel
+                    active_channels = {
+                        ch.name for ch in store.list_channels(include_archived=False)
+                    }
+                    if candidate_ch in active_channels:
+                        reply_channel = candidate_ch
+                elif member.channels:
+                    active_channels = {
+                        ch.name for ch in store.list_channels(include_archived=False)
+                    }
+                    if member.channels[0] in active_channels:
+                        reply_channel = member.channels[0]
             store.post_message(member.name, reply_text, channel=reply_channel)
 
-        self._write_mock_turn_log(log_path, max_seq, reply_text, 0)
+        log_lines: List[str] = []
+        if warm_context and warm_context.strip():
+            log_lines.append(f"[warm_context] injected ({len(warm_context)} chars)\n{warm_context.strip()}")
+        log_lines.append(reply_text)
+        self._write_mock_turn_log(log_path, max_seq, "\n".join(log_lines), 0)
 
         return AdapterResult(
             ok=True,

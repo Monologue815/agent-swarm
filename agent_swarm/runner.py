@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -16,6 +18,7 @@ from agent_swarm.adapters import (
     AdapterResult,
     get_adapter,
     is_quota_error,
+    list_available_drivers,
 )
 from agent_swarm.protocol import (
     MemberRecord,
@@ -44,6 +47,22 @@ def _is_pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
+        return False
+
+
+def _signal_pid_or_group(pid: int, sig: int) -> bool:
+    if pid <= 1 or pid == os.getpid():
+        return False
+    if os.name != "nt":
+        try:
+            os.killpg(pid, sig)
+            return True
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        os.kill(pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
         return False
 
 
@@ -99,6 +118,93 @@ def read_worker_log(
     }
 
 
+def interrupt_member_process(
+    store: SwarmStore,
+    name: str,
+    grace_seconds: float = 1.5,
+) -> Dict[str, Any]:
+    """Soft-interrupts an active worker turn with SIGINT (escalating to SIGTERM) without killing the member."""
+    member = store.get_member(name)
+    if member is None:
+        raise ValueError(f"Member {name!r} does not exist")
+
+    previous_status = member.status
+    pid = member.pid
+    has_live_pid = bool(pid is not None and pid > 1 and pid != os.getpid() and _is_pid_alive(pid))
+
+    # Set interrupt marker only when a turn is in-flight so idle workers don't abort future turns
+    if previous_status == "working" or has_live_pid:
+        store.set_meta(f"interrupt:{name}", str(time.time()))
+    else:
+        store.set_meta(f"interrupt:{name}", None)
+
+    signaled = False
+    if has_live_pid and pid is not None:
+        signaled = _signal_pid_or_group(pid, signal.SIGINT)
+        if signaled:
+            deadline = time.monotonic() + max(0.05, float(grace_seconds))
+            while time.monotonic() < deadline:
+                if not _is_pid_alive(pid):
+                    break
+                time.sleep(0.05)
+
+            if _is_pid_alive(pid):
+                _signal_pid_or_group(pid, signal.SIGTERM)
+                term_deadline = time.monotonic() + 0.3
+                while time.monotonic() < term_deadline:
+                    if not _is_pid_alive(pid):
+                        break
+                    time.sleep(0.05)
+
+    return {
+        "ok": True,
+        "worker": name,
+        "pid": pid,
+        "signaled": signaled,
+        "previous_status": previous_status,
+    }
+
+
+def send_desktop_notification(
+    title: str,
+    message: str,
+    subtitle: str = "",
+) -> bool:
+    """Sends a macOS Notification Center alert via osascript (returns False cleanly if unavailable)."""
+    if sys.platform != "darwin":
+        return False
+    osascript = shutil.which("osascript") or (
+        "/usr/bin/osascript" if os.path.exists("/usr/bin/osascript") else None
+    )
+    if not osascript:
+        return False
+
+    def _esc(val: str) -> str:
+        return (
+            (val or "")
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", " ")
+            .replace("\n", " ")
+        )
+
+    script = f'display notification "{_esc(message)}" with title "{_esc(title)}"'
+    if subtitle:
+        script += f' subtitle "{_esc(subtitle)}"'
+
+    try:
+        proc = subprocess.run(
+            [osascript, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class SwarmRunner:
     """Polls SwarmStore for unread @mentions and dispatches spawned CLI worker turns."""
 
@@ -126,6 +232,7 @@ class SwarmRunner:
             thread_name_prefix="swarm-worker",
         )
         self._active_futures: Dict[str, Future[None]] = {}
+        self._active_procs: Dict[str, subprocess.Popen[Any]] = {}
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -152,6 +259,63 @@ class SwarmRunner:
                     return ch_name
         return "main"
 
+    def _pick_quota_fallback_driver(self, current_driver: str) -> Optional[str]:
+        raw_chain = (
+            self.store.get_meta("quota_fallback")
+            or os.environ.get("SWARM_QUOTA_FALLBACK", "")
+            or ""
+        ).strip()
+        if not raw_chain:
+            return None
+
+        candidates = [item.strip().lower() for item in raw_chain.split(",") if item.strip()]
+        if not candidates:
+            return None
+
+        avail_map = {
+            str(entry.get("driver")): bool(entry.get("available"))
+            for entry in list_available_drivers()
+        }
+        cur_norm = (current_driver or "").strip().lower()
+        for cand in candidates:
+            if cand == cur_norm:
+                continue
+            if cand == "mock" or avail_map.get(cand, False):
+                return cand
+        return None
+
+    def _prepare_warm_context(
+        self,
+        member: MemberRecord,
+    ) -> tuple[Optional[str], Optional[str], bool]:
+        warm_parts: List[str] = []
+        fork_session_id: Optional[str] = None
+        has_handoff = False
+
+        if hasattr(self.store, "get_fork_info"):
+            fork_info = self.store.get_fork_info(member.name)
+            if isinstance(fork_info, dict) and not fork_info.get("consumed"):
+                summary = str(fork_info.get("summary_text") or "").strip()
+                if summary:
+                    warm_parts.append(summary)
+                src_driver = fork_info.get("source_driver")
+                src_sid = fork_info.get("source_session_id")
+                if src_driver == member.driver and isinstance(src_sid, str) and src_sid.strip():
+                    fork_session_id = src_sid.strip()
+                if hasattr(self.store, "mark_fork_consumed"):
+                    self.store.mark_fork_consumed(member.name)
+
+        if hasattr(self.store, "get_handoff_info"):
+            handoff_info = self.store.get_handoff_info(member.name)
+            if isinstance(handoff_info, dict):
+                has_handoff = True
+                h_summary = str(handoff_info.get("summary_text") or "").strip()
+                if h_summary:
+                    warm_parts.append(h_summary)
+
+        warm_context = "\n\n".join(warm_parts) if warm_parts else None
+        return warm_context, fork_session_id, has_handoff
+
     def _execute_worker_turn(
         self,
         member: MemberRecord,
@@ -159,15 +323,36 @@ class SwarmRunner:
     ) -> None:
         max_unread_seq = unread[-1].seq if unread else member.last_seen_seq
         pre_head_seq = self.store.head_seq()
+        warm_context, fork_session_id, has_handoff = self._prepare_warm_context(member)
+
+        def _on_proc_start(proc: subprocess.Popen[Any]) -> None:
+            with self._lock:
+                self._active_procs[member.name] = proc
+            try:
+                self.store.update_member(member.name, pid=proc.pid)
+            except Exception:
+                pass
 
         try:
-            adapter = get_adapter(member.driver)
-            result = adapter.run(
-                member,
-                unread,
-                store=self.store,
-                repo_root=self.repo_root,
-            )
+            if bool(self.store.get_meta(f"interrupt:{member.name}")):
+                result = AdapterResult(
+                    ok=False,
+                    output="",
+                    session_id=member.session_id,
+                    error="interrupted",
+                    returncode=130,
+                )
+            else:
+                adapter = get_adapter(member.driver)
+                result = adapter.run(
+                    member,
+                    unread,
+                    store=self.store,
+                    repo_root=self.repo_root,
+                    warm_context=warm_context,
+                    fork_session_id=fork_session_id,
+                    on_process_start=_on_proc_start,
+                )
         except Exception as exc:
             err_str = f"{type(exc).__name__}: {exc}"
             result = AdapterResult(
@@ -178,6 +363,9 @@ class SwarmRunner:
                 quota_exhausted=is_quota_error(err_str),
                 returncode=1,
             )
+        finally:
+            with self._lock:
+                self._active_procs.pop(member.name, None)
 
         current = self.store.get_member(member.name)
         was_killed = current is not None and current.status == "killed"
@@ -188,10 +376,28 @@ class SwarmRunner:
             max_unread_seq,
         )
         next_session_id = (
-            result.session_id if result.session_id is not None else (current.session_id if current else member.session_id)
+            result.session_id
+            if result.session_id is not None
+            else (current.session_id if current else member.session_id)
         )
 
+        # 1. Soft-interrupted turn: clear interrupt marker, advance past interrupted batch without posting [error]
+        if bool(self.store.get_meta(f"interrupt:{member.name}")):
+            self.store.set_meta(f"interrupt:{member.name}", None)
+            self.store.update_member(
+                member.name,
+                session_id=next_session_id,
+                last_seen_seq=next_seen_seq,
+                status=next_status,
+                pid=None,
+            )
+            return
+
+        # 2. Successful turn
         if result.ok:
+            if has_handoff and hasattr(self.store, "clear_handoff_info"):
+                self.store.clear_handoff_info(member.name)
+
             recent_posts = self.store.read_messages(since=pre_head_seq, channel="*", limit=1000)
             worker_posted = any(msg.sender == member.name for msg in recent_posts)
             out_text = (result.output or "").strip()
@@ -211,9 +417,41 @@ class SwarmRunner:
                 last_seen_seq=next_seen_seq,
                 last_error=None,
                 status=next_status,
+                pid=None,
             )
             return
 
+        # 3. Automatic Quota Failover across drivers
+        if result.quota_exhausted and not was_killed:
+            next_driver = self._pick_quota_fallback_driver(member.driver)
+            if next_driver is not None:
+                if hasattr(self.store, "record_handoff"):
+                    self.store.record_handoff(
+                        member.name,
+                        member.driver,
+                        member.model,
+                        member.session_id,
+                        reason="quota_exhausted",
+                    )
+                # Keep last_seen_seq unadvanced so the pending unread turn re-runs immediately on next_driver
+                self.store.update_member(
+                    member.name,
+                    driver=next_driver,
+                    model=None,
+                    session_id=None,
+                    status="waiting",
+                    pid=None,
+                    last_error=None,
+                )
+                self.store.post_message(
+                    "monitor",
+                    f"@coordinator [quota-failover] Worker {member.name} hit quota on {member.driver}; "
+                    f"failing over automatically to {next_driver}.",
+                    channel="main",
+                )
+                return
+
+        # 4. Standard failure reporting
         raw_err = result.error or result.output or f"exit status {result.returncode}"
         short_err = " ".join(raw_err.strip().split())
         if len(short_err) > 240:
@@ -225,6 +463,7 @@ class SwarmRunner:
             last_seen_seq=next_seen_seq,
             last_error=short_err,
             status=next_status,
+            pid=None,
         )
 
         if not was_killed:
@@ -258,7 +497,6 @@ class SwarmRunner:
 
         head_seq = int(info.get("head_seq") or 0)
 
-        # Do not self-trigger a cascading stall alert on monitor's own [stall] post
         if head_seq > 0:
             tail_msgs = self.store.read_messages(since=max(0, head_seq - 1), channel="*", limit=5)
             if tail_msgs and tail_msgs[-1].sender == "monitor" and "[stall]" in tail_msgs[-1].text:
@@ -360,6 +598,200 @@ class SwarmRunner:
         if executor is not None:
             executor.shutdown(wait=wait)
         self._prune_completed_futures()
+
+
+class CoordinatorSupervisor:
+    """Non-blocking event-driven supervisor waking a headless Coordinator driver or desktop alerts."""
+
+    def __init__(
+        self,
+        store: SwarmStore,
+        repo_root: Optional[Union[str, Path]] = None,
+        *,
+        driver: Optional[str] = None,
+        model: Optional[str] = None,
+        notify: bool = False,
+        poll_interval: float = 0.2,
+    ) -> None:
+        self.store: SwarmStore = store
+        self.repo_root: Path = (
+            Path(repo_root).expanduser().resolve()
+            if repo_root is not None
+            else _infer_repo_root(store.db_path)
+        )
+        self.driver: Optional[str] = driver.strip().lower() if driver and driver.strip() else None
+        self.model: Optional[str] = model.strip() if model and model.strip() else None
+        self.notify: bool = bool(notify)
+        self.poll_interval: float = max(0.02, float(poll_interval))
+
+    def _get_cursor(self) -> int:
+        raw = self.store.get_meta("supervisor_cursor")
+        if raw and raw.isdigit():
+            return int(raw)
+        return 0
+
+    def _set_cursor(self, seq: int) -> None:
+        self.store.set_meta("supervisor_cursor", str(max(0, int(seq))))
+
+    def _is_swarm_done(self) -> bool:
+        msgs = self.store.read_messages(since=0, channel="*", limit=1000)
+        for msg in reversed(msgs):
+            if msg.sender == "coordinator" and "[done]" in msg.text.lower():
+                return True
+        return False
+
+    def _build_coordinator_context(self) -> str:
+        title = self.store.get_title() or "Agent Swarm"
+        members = self.store.list_members(include_killed=True)
+        roster_lines = [f"Swarm Title: {title}", "Roster:"]
+        for m in members:
+            roster_lines.append(
+                f"- @{m.name}: status={m.status}, driver={m.driver}, workspace={m.workspace_mode}, last_seen_seq={m.last_seen_seq}"
+            )
+        plan = self.store.get_plan()
+        if plan:
+            roster_lines.append(f"Plan Goal: {plan.get('goal', '')}")
+        roster_lines.append(
+            "As coordinator, inspect verified deliverables, merge worktrees if needed, "
+            "or post `[done] <final summary>` when the entire swarm goal is complete."
+        )
+        return "\n".join(roster_lines)
+
+    def step_once(self) -> Dict[str, Any]:
+        cursor = self._get_cursor()
+        unread = self.store.read_messages(
+            since=cursor,
+            channel="*",
+            viewer="coordinator",
+            mentions_only=True,
+            limit=200,
+        )
+        if not unread:
+            done = self._is_swarm_done()
+            return {
+                "ok": True,
+                "triggered": False,
+                "done": done,
+                "cursor": cursor,
+                "unread_count": 0,
+                "output": "",
+            }
+
+        max_seq = unread[-1].seq
+        notified = False
+        if self.notify:
+            title = self.store.get_title() or "Agent Swarm"
+            latest = unread[-1]
+            notified = send_desktop_notification(
+                title=title,
+                subtitle=f"@{latest.sender} (#{latest.seq})",
+                message=latest.text[:180],
+            )
+
+        ok = True
+        output = ""
+        error: Optional[str] = None
+
+        if self.driver:
+            pre_head = self.store.head_seq()
+            session_id = self.store.get_meta("supervisor_session_id") or None
+            coord_member = MemberRecord(
+                name="coordinator",
+                status="working",
+                mode="spawn",
+                driver=self.driver,
+                model=self.model,
+                workspace_mode="inherit",
+                workspace_path=str(self.repo_root),
+                branch_name=None,
+                brief="Coordinate swarm workers and post `[done] <summary>` when all deliverables are complete.",
+                session_id=session_id,
+                pid=None,
+                channels=["main"],
+                added_by="system",
+                last_seen_seq=cursor,
+                last_error=None,
+                created_at="",
+                updated_at="",
+            )
+            adapter = get_adapter(self.driver)
+            res = adapter.run(
+                coord_member,
+                unread,
+                store=self.store,
+                repo_root=self.repo_root,
+                warm_context=self._build_coordinator_context(),
+            )
+            ok = res.ok
+            output = res.output
+            error = res.error
+            if res.session_id:
+                self.store.set_meta("supervisor_session_id", res.session_id)
+            if res.ok:
+                recent = self.store.read_messages(since=pre_head, channel="*", limit=500)
+                coord_posted = any(m.sender == "coordinator" for m in recent)
+                if not coord_posted and (res.output or "").strip():
+                    self.store.post_message("coordinator", res.output.strip(), channel="main")
+
+        self._set_cursor(max_seq)
+        done = self._is_swarm_done()
+        return {
+            "ok": ok,
+            "triggered": True,
+            "done": done,
+            "cursor": max_seq,
+            "unread_count": len(unread),
+            "notified": notified,
+            "output": output,
+            "error": error,
+        }
+
+    def run_until_done(
+        self,
+        timeout: float = 600.0,
+        max_turns: int = 20,
+    ) -> Dict[str, Any]:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        limit_turns = max(1, int(max_turns))
+        turns = 0
+
+        while True:
+            step = self.step_once()
+            if step.get("triggered"):
+                turns += 1
+            if step.get("done"):
+                return {
+                    "ok": bool(step.get("ok", True)),
+                    "done": True,
+                    "turns": turns,
+                    "cursor": step.get("cursor", self._get_cursor()),
+                    "reason": "completed",
+                }
+            if turns >= limit_turns:
+                return {
+                    "ok": True,
+                    "done": False,
+                    "turns": turns,
+                    "cursor": step.get("cursor", self._get_cursor()),
+                    "reason": "max_turns",
+                }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "ok": True,
+                    "done": False,
+                    "turns": turns,
+                    "cursor": step.get("cursor", self._get_cursor()),
+                    "reason": "timeout",
+                }
+            wait_window = min(self.poll_interval, remaining)
+            self.store.wait_for_messages(
+                since=int(step.get("cursor", 0)),
+                viewer="coordinator",
+                mentions_only=True,
+                timeout=wait_window,
+                poll_interval=min(0.05, self.poll_interval),
+            )
 
 
 def ensure_runner_daemon(
