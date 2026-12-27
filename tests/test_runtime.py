@@ -780,6 +780,44 @@ class TestAdaptersAndRunner(unittest.TestCase):
         self.assertIsNone(healed.pid)
         self.assertFalse(self.store.get_meta("runner_pid"))
 
+    def test_v050_three_node_mock_task_dag_auto_pipeline(self) -> None:
+        # Register w1, w2, and qa with post_brief=False so only DAG task dispatch wakes them
+        self.store.add_member("w1", mode="spawn", driver="mock", post_brief=False, workspace_path=str(self.root))
+        self.store.add_member("w2", mode="spawn", driver="mock", post_brief=False, workspace_path=str(self.root))
+        self.store.add_member("qa", mode="spawn", driver="mock", post_brief=False, workspace_path=str(self.root))
+
+        t1 = self.store.create_task("t-1", title="Implement data model", assignee="w1")
+        t2 = self.store.create_task(
+            "t-2",
+            title="Implement API handler",
+            assignee="w2",
+            verifier="qa",
+            depends_on=["t-1"],
+        )
+        self.assertEqual(t1.status, "pending")
+        self.assertEqual(t2.status, "blocked")
+
+        runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05)
+
+        saw_review_stage = False
+        for _ in range(6):
+            runner.tick_once()
+            cur_t2 = self.store.get_task("t-2")
+            assert cur_t2 is not None
+            if cur_t2.status == "review":
+                saw_review_stage = True
+            if cur_t2.status == "done":
+                break
+
+        final_t1 = self.store.get_task("t-1")
+        final_t2 = self.store.get_task("t-2")
+        assert final_t1 is not None and final_t2 is not None
+        self.assertEqual(final_t1.status, "done")
+        self.assertIsNotNone(final_t1.result_seq)
+        self.assertTrue(saw_review_stage, "Expected t-2 to pass through 'review' when w2 hands off to @qa")
+        self.assertEqual(final_t2.status, "done")
+        self.assertIsNotNone(final_t2.result_seq)
+
 
 if __name__ == "__main__":
     unittest.main()

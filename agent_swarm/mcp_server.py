@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.5.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
@@ -29,6 +29,15 @@ MCP_RESOURCES: list[dict[str, Any]] = [
         "uri": "swarm://board/messages",
         "name": "Swarm Board Messages",
         "description": "Recent messages posted across all channels on the shared swarm board.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "swarm://board/tasks",
+        "name": "Swarm Task DAG & Pipeline Board",
+        "description": (
+            "Structured task board, acyclic dependency edges, topological execution layers, "
+            "and per-status task counts."
+        ),
         "mimeType": "application/json",
     },
     {
@@ -412,6 +421,26 @@ class MCPServer:
                         "head_seq": store.head_seq(),
                         "count": len(msgs),
                         "messages": msgs,
+                    }
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
+                    )
+
+                if uri == "swarm://board/tasks":
+                    task_graph = store.build_task_graph()
+                    payload = {
+                        "ok": True,
+                        "title": store.get_title(),
+                        **task_graph,
                     }
                     return self._ok_response(
                         req_id,

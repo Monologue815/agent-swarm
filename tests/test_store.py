@@ -8,9 +8,11 @@ import unittest
 from pathlib import Path
 
 from agent_swarm.protocol import (
+    VALID_TASK_STATUSES,
     ChannelRecord,
     MemberRecord,
     MessageRecord,
+    TaskRecord,
     dump_swarm_config_toml,
     load_swarm_config,
     parse_mentions,
@@ -20,6 +22,7 @@ from agent_swarm.protocol import (
     render_swarm_config_template,
     resolve_db_path,
     validate_member_name,
+    validate_task_id,
 )
 from agent_swarm.store import SwarmStore
 
@@ -546,6 +549,97 @@ Keep 100% Python 3.9 compatibility."""
         self.assertGreaterEqual(hc["member_counts"].get("killed", 0), 1)
         self.assertGreaterEqual(hc["channel_count"], 2)
         self.assertTrue(hc["dirs_writable"])
+
+    def test_v050_task_dag_store_cycles_unblocking_and_toml_roundtrip(self) -> None:
+        self.assertIn("blocked", VALID_TASK_STATUSES)
+        self.assertIn("review", VALID_TASK_STATUSES)
+        self.assertEqual(validate_task_id("t-1"), "t-1")
+        with self.assertRaises(ValueError):
+            validate_task_id("Invalid_Upper")
+        with self.assertRaises(ValueError):
+            validate_task_id("-bad")
+
+        # 1. Auto-ID & explicit ID creation + initial pending vs blocked status
+        auto1 = self.store.create_task(title="Auto task 1")
+        auto2 = self.store.create_task(title="Auto task 2")
+        self.assertEqual(auto1.id, "t-1")
+        self.assertEqual(auto2.id, "t-2")
+        self.assertIsInstance(auto1, TaskRecord)
+
+        t_a = self.store.create_task("schema", title="Design DB schema")
+        t_b = self.store.create_task("auth", title="Build auth middleware")
+        t_c = self.store.create_task(
+            "api",
+            title="Implement REST API",
+            assignee="api-worker",
+            verifier="qa",
+            depends_on=["schema", "auth"],
+        )
+        self.assertEqual(t_a.status, "pending")
+        self.assertEqual(t_b.status, "pending")
+        self.assertEqual(t_c.status, "blocked")
+
+        # 2. Missing dependency, self-dependency, and cycle rejection
+        with self.assertRaises(ValueError):
+            self.store.create_task("bad-dep", title="Missing dep", depends_on=["does-not-exist"])
+        with self.assertRaises(ValueError):
+            self.store.update_task("schema", depends_on=["schema"])
+        with self.assertRaises(ValueError) as ctx:
+            self.store.update_task("schema", depends_on=["api"])
+        self.assertIn("cycle", str(ctx.exception).lower())
+
+        # 3. Fan-in unblock: t_c unblocks ONLY after BOTH schema and auth are done
+        _, unblocked_partial = self.store.update_task("schema", status="done")
+        self.assertEqual(unblocked_partial, [])
+        self.assertEqual(self.store.get_task("api").status, "blocked")
+
+        _, unblocked_all = self.store.update_task("auth", status="done")
+        self.assertEqual([t.id for t in unblocked_all], ["api"])
+        self.assertEqual(self.store.get_task("api").status, "pending")
+
+        # 4. delete_task dependency guard
+        self.store.create_task("deploy", title="Deploy prod", depends_on=["api"])
+        with self.assertRaises(ValueError):
+            self.store.delete_task("api")
+        self.assertTrue(self.store.delete_task("deploy"))
+
+        # 5. claim_ready_tasks & build_task_graph topological layers
+        claimed = self.store.claim_ready_tasks()
+        self.assertEqual([t.id for t in claimed], ["api"])
+        self.assertEqual(self.store.get_task("api").status, "in_progress")
+        self.assertTrue(self.store.get_task("api").dispatched)
+        self.assertEqual(self.store.claim_ready_tasks(), [])
+
+        graph = self.store.build_task_graph()
+        self.assertGreaterEqual(len(graph["edges"]), 2)
+        layers = graph["layers"]
+        self.assertGreaterEqual(len(layers), 2)
+        self.assertIn("schema", layers[0])
+        self.assertIn("auth", layers[0])
+        self.assertIn("api", layers[1])
+
+        # 6. [[tasks]] in swarm.toml round-trip
+        toml_with_tasks = (
+            'title = "DAG Swarm"\n\n'
+            "[[tasks]]\n"
+            'id = "step-1"\n'
+            'title = "Prepare schema"\n'
+            'assignee = "w1"\n\n'
+            "[[tasks]]\n"
+            'id = "step-2"\n'
+            'title = "Build endpoint"\n'
+            'assignee = "w2"\n'
+            'verifier = "qa"\n'
+            'depends_on = ["step-1"]\n'
+        )
+        cfg = parse_swarm_config_text(toml_with_tasks)
+        self.assertEqual(len(cfg["tasks"]), 2)
+        self.assertEqual(cfg["tasks"][1]["depends_on"], ["step-1"])
+        dumped = dump_swarm_config_toml(cfg)
+        cfg2 = parse_swarm_config_text(dumped)
+        self.assertEqual(len(cfg2["tasks"]), 2)
+        self.assertEqual(cfg2["tasks"][1]["id"], "step-2")
+        self.assertEqual(cfg2["tasks"][1]["depends_on"], ["step-1"])
 
 
 if __name__ == "__main__":

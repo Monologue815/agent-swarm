@@ -1401,6 +1401,240 @@ kbd,
   border: 1px solid rgba(251, 146, 60, 0.42);
 }
 
+/* v0.5 [task:id] Message Board Chip & Task DAG Pipeline UI */
+.task-ref-pill {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-indigo);
+  background: var(--accent-indigo-bg);
+  border: 1px solid rgba(129, 140, 248, 0.4);
+  border-radius: 4px;
+  padding: 0 6px;
+  cursor: pointer;
+}
+
+.task-ref-pill:hover {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.btn-mini-accent {
+  color: var(--accent-primary);
+  border-color: rgba(56, 189, 248, 0.38);
+  background: var(--accent-primary-bg);
+}
+
+.dag-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dag-counts-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.new-task-form {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.task-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.dep-quick-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.dep-pick-chip {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.dep-pick-chip:hover {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.task-dag-layers {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dag-layer-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dag-layer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.dag-layer-connector {
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin: -3px 0;
+}
+
+.dag-task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 0.2s, background 0.3s, box-shadow 0.3s;
+}
+
+.dag-task-card:hover {
+  border-color: var(--border-strong);
+}
+
+.dag-task-card.task-highlighted {
+  background: var(--highlight-seq-bg);
+  border-color: var(--highlight-seq-border);
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.28);
+}
+
+.dag-task-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dag-task-id-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dag-task-id {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent-indigo);
+}
+
+.task-st-pill {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.task-st-blocked {
+  color: var(--status-stopped);
+  background: var(--status-stopped-bg);
+}
+
+.task-st-pending {
+  color: var(--accent-primary);
+  background: var(--accent-primary-bg);
+}
+
+.task-st-in_progress {
+  color: var(--status-working);
+  background: var(--status-working-bg);
+}
+
+.task-st-review {
+  color: var(--accent-purple);
+  background: var(--accent-purple-bg);
+}
+
+.task-st-done {
+  color: var(--status-waiting);
+  background: var(--status-waiting-bg);
+}
+
+.task-st-failed,
+.task-st-cancelled {
+  color: var(--status-killed);
+  background: var(--status-killed-bg);
+}
+
+.dag-task-title {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.dag-task-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.dag-task-deps,
+.dag-task-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dag-dep-chip {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.dag-dep-chip.dep-done {
+  color: var(--status-waiting);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.dag-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 /* Floating Jump Button */
 .jump-latest-btn {
   position: absolute;

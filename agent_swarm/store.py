@@ -16,9 +16,11 @@ from agent_swarm.protocol import (
     MemberRecord,
     MessageRecord,
     PRIVILEGED_VIEWERS,
+    TaskRecord,
     VALID_DRIVERS,
     VALID_MODES,
     VALID_STATUSES,
+    VALID_TASK_STATUSES,
     VALID_WORKSPACE_MODES,
     WAKE_ALL_CHANNEL_VIEWERS,
     parse_mentions,
@@ -27,6 +29,7 @@ from agent_swarm.protocol import (
     split_group_member_name,
     validate_channel_name,
     validate_member_name,
+    validate_task_id,
 )
 
 
@@ -203,6 +206,25 @@ class SwarmStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    assignee TEXT,
+                    verifier TEXT,
+                    channel TEXT NOT NULL DEFAULT 'main',
+                    depends_on_json TEXT NOT NULL DEFAULT '[]',
+                    dispatched INTEGER NOT NULL DEFAULT 0,
+                    result_seq INTEGER,
+                    result_summary TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
             )
             conn.execute(
                 """
@@ -1390,4 +1412,463 @@ class SwarmStore:
             "member_counts": member_counts,
             "channel_count": channel_count,
             "dirs_writable": dirs_writable,
+        }
+
+    # ------------------------------------------------------------------
+    # Structured Task Board & Acyclic DAG Dependencies (v0.5.0)
+    # ------------------------------------------------------------------
+
+    _UPDATABLE_TASK_FIELDS = {
+        "title",
+        "description",
+        "status",
+        "assignee",
+        "verifier",
+        "channel",
+        "depends_on",
+        "dispatched",
+        "result_seq",
+        "result_summary",
+    }
+
+    @staticmethod
+    def _row_to_task(row: sqlite3.Row) -> TaskRecord:
+        return TaskRecord(
+            id=str(row["id"]),
+            title=str(row["title"]),
+            description=str(row["description"] or ""),
+            status=str(row["status"]),
+            assignee=row["assignee"],
+            verifier=row["verifier"],
+            channel=str(row["channel"] or "main"),
+            depends_on=list(json.loads(row["depends_on_json"])),
+            dispatched=bool(row["dispatched"]),
+            result_seq=int(row["result_seq"]) if row["result_seq"] is not None else None,
+            result_summary=str(row["result_summary"] or ""),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _normalize_optional_actor(
+        actor: Optional[str],
+        *,
+        allow_coordinator: bool = False,
+    ) -> Optional[str]:
+        if actor is None:
+            return None
+        if not isinstance(actor, str):
+            raise ValueError(f"Expected actor name string, got {actor!r}")
+        cleaned = actor.strip()
+        if not cleaned:
+            return None
+        if allow_coordinator and cleaned == "coordinator":
+            return "coordinator"
+        return validate_member_name(cleaned)
+
+    def _validate_task_dag_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        depends_on: Optional[Sequence[str]],
+    ) -> list[str]:
+        clean_deps: list[str] = []
+        if depends_on:
+            for raw_dep in depends_on:
+                dep_id = validate_task_id(raw_dep.strip() if isinstance(raw_dep, str) else raw_dep)
+                if dep_id == task_id:
+                    raise ValueError(
+                        f"Task {task_id!r} cannot depend on itself (dependency cycle)"
+                    )
+                if dep_id not in clean_deps:
+                    clean_deps.append(dep_id)
+
+        rows = conn.execute("SELECT id, depends_on_json FROM tasks").fetchall()
+        adj: dict[str, list[str]] = {
+            str(r["id"]): list(json.loads(r["depends_on_json"])) for r in rows
+        }
+
+        for dep_id in clean_deps:
+            if dep_id not in adj:
+                raise ValueError(f"Dependency task {dep_id!r} does not exist")
+
+        adj[task_id] = clean_deps
+
+        stack = list(clean_deps)
+        visited: set[str] = set()
+        while stack:
+            curr = stack.pop()
+            if curr == task_id:
+                raise ValueError(f"Dependency cycle detected involving task {task_id!r}")
+            if curr not in visited:
+                visited.add(curr)
+                stack.extend(adj.get(curr, []))
+
+        return clean_deps
+
+    @staticmethod
+    def _deps_all_done_in_tx(conn: sqlite3.Connection, deps: Sequence[str]) -> bool:
+        if not deps:
+            return True
+        placeholders = ", ".join("?" for _ in deps)
+        rows = conn.execute(
+            f"SELECT id, status FROM tasks WHERE id IN ({placeholders})",
+            tuple(deps),
+        ).fetchall()
+        status_by_id = {str(r["id"]): str(r["status"]) for r in rows}
+        return all(status_by_id.get(dep) == "done" for dep in deps)
+
+    def create_task(
+        self,
+        task_id: Optional[str] = None,
+        title: str = "",
+        *,
+        description: str = "",
+        assignee: Optional[str] = None,
+        verifier: Optional[str] = None,
+        channel: str = "main",
+        depends_on: Optional[Sequence[str]] = None,
+    ) -> TaskRecord:
+        clean_title = title.strip() if isinstance(title, str) else ""
+        if not clean_title:
+            raise ValueError("Task title must be a non-empty string")
+        if description is not None and not isinstance(description, str):
+            raise ValueError("Task description must be a string")
+
+        norm_assignee = self._normalize_optional_actor(assignee, allow_coordinator=False)
+        norm_verifier = self._normalize_optional_actor(verifier, allow_coordinator=True)
+        norm_channel = validate_channel_name(channel or "main")
+
+        with self._write_tx() as conn:
+            self._ensure_channel_usable_in_tx(conn, norm_channel, auto_create=True)
+
+            if task_id is None or (isinstance(task_id, str) and not task_id.strip()):
+                existing_ids = {
+                    str(r["id"]) for r in conn.execute("SELECT id FROM tasks").fetchall()
+                }
+                idx = 1
+                while f"t-{idx}" in existing_ids:
+                    idx += 1
+                tid = f"t-{idx}"
+            else:
+                tid = validate_task_id(task_id.strip() if isinstance(task_id, str) else task_id)
+                dup = conn.execute("SELECT id FROM tasks WHERE id = ?", (tid,)).fetchone()
+                if dup is not None:
+                    raise ValueError(f"Task {tid!r} already exists")
+
+            clean_deps = self._validate_task_dag_in_tx(conn, tid, depends_on)
+            initial_status = (
+                "pending" if self._deps_all_done_in_tx(conn, clean_deps) else "blocked"
+            )
+            now_epoch = time.time()
+
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, title, description, status, assignee, verifier, channel,
+                    depends_on_json, dispatched, result_seq, result_summary,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, '', ?, ?)
+                """,
+                (
+                    tid,
+                    clean_title,
+                    str(description or ""),
+                    initial_status,
+                    norm_assignee,
+                    norm_verifier,
+                    norm_channel,
+                    json.dumps(clean_deps),
+                    now_epoch,
+                    now_epoch,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+            return self._row_to_task(row)
+
+    def get_task(self, task_id: str) -> Optional[TaskRecord]:
+        conn = self._get_conn()
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        return self._row_to_task(row)
+
+    def list_tasks(
+        self,
+        status: Optional[str] = None,
+        assignee: Optional[str] = None,
+    ) -> list[TaskRecord]:
+        conn = self._get_conn()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None and status != "":
+            if status not in VALID_TASK_STATUSES:
+                raise ValueError(
+                    f"Invalid task status {status!r}; expected one of {VALID_TASK_STATUSES}"
+                )
+            clauses.append("status = ?")
+            params.append(status)
+        if assignee is not None and assignee != "":
+            clauses.append("assignee = ?")
+            params.append(assignee)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"SELECT * FROM tasks {where_sql} ORDER BY rowid ASC",
+            tuple(params),
+        ).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    def update_task(
+        self,
+        task_id: str,
+        **fields: Any,
+    ) -> tuple[TaskRecord, list[TaskRecord]]:
+        unknown = set(fields.keys()) - self._UPDATABLE_TASK_FIELDS
+        if unknown:
+            raise ValueError(f"Unknown task fields: {sorted(unknown)}")
+
+        if "status" in fields and fields["status"] not in VALID_TASK_STATUSES:
+            raise ValueError(
+                f"Invalid task status {fields['status']!r}; expected one of {VALID_TASK_STATUSES}"
+            )
+
+        with self._write_tx() as conn:
+            existing = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if existing is None:
+                raise ValueError(f"Task {task_id!r} does not exist")
+
+            current = self._row_to_task(existing)
+
+            new_title = current.title
+            if "title" in fields:
+                raw_title = fields["title"]
+                clean_title = raw_title.strip() if isinstance(raw_title, str) else ""
+                if not clean_title:
+                    raise ValueError("Task title must be a non-empty string")
+                new_title = clean_title
+
+            new_desc = current.description
+            if "description" in fields:
+                if fields["description"] is not None and not isinstance(fields["description"], str):
+                    raise ValueError("Task description must be a string")
+                new_desc = str(fields["description"] or "")
+
+            new_assignee = current.assignee
+            if "assignee" in fields:
+                new_assignee = self._normalize_optional_actor(
+                    fields["assignee"], allow_coordinator=False
+                )
+
+            new_verifier = current.verifier
+            if "verifier" in fields:
+                new_verifier = self._normalize_optional_actor(
+                    fields["verifier"], allow_coordinator=True
+                )
+
+            new_channel = current.channel
+            if "channel" in fields:
+                new_channel = validate_channel_name(fields["channel"] or "main")
+                self._ensure_channel_usable_in_tx(conn, new_channel, auto_create=True)
+
+            new_deps = current.depends_on
+            deps_changed = "depends_on" in fields
+            if deps_changed:
+                new_deps = self._validate_task_dag_in_tx(conn, task_id, fields["depends_on"])
+
+            new_status = str(fields["status"]) if "status" in fields else current.status
+            if deps_changed and "status" not in fields and current.status in ("pending", "blocked"):
+                new_status = (
+                    "pending" if self._deps_all_done_in_tx(conn, new_deps) else "blocked"
+                )
+            elif (
+                "status" in fields
+                and new_status in ("pending", "blocked")
+                and deps_changed
+            ):
+                new_status = (
+                    "pending" if self._deps_all_done_in_tx(conn, new_deps) else "blocked"
+                )
+
+            if "dispatched" in fields:
+                new_dispatched = 1 if bool(fields["dispatched"]) else 0
+            elif new_status == "pending" and current.status != "pending":
+                new_dispatched = 0
+            else:
+                new_dispatched = 1 if current.dispatched else 0
+
+            new_result_seq = (
+                (int(fields["result_seq"]) if fields["result_seq"] is not None else None)
+                if "result_seq" in fields
+                else current.result_seq
+            )
+            new_result_summary = (
+                str(fields["result_summary"] or "")
+                if "result_summary" in fields
+                else current.result_summary
+            )
+            now_epoch = time.time()
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET title = ?,
+                    description = ?,
+                    status = ?,
+                    assignee = ?,
+                    verifier = ?,
+                    channel = ?,
+                    depends_on_json = ?,
+                    dispatched = ?,
+                    result_seq = ?,
+                    result_summary = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_title,
+                    new_desc,
+                    new_status,
+                    new_assignee,
+                    new_verifier,
+                    new_channel,
+                    json.dumps(new_deps),
+                    new_dispatched,
+                    new_result_seq,
+                    new_result_summary,
+                    now_epoch,
+                    task_id,
+                ),
+            )
+
+            updated_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            updated_record = self._row_to_task(updated_row)
+
+            newly_unblocked: list[TaskRecord] = []
+            if new_status == "done":
+                all_rows = conn.execute("SELECT * FROM tasks ORDER BY rowid ASC").fetchall()
+                status_map = {str(r["id"]): str(r["status"]) for r in all_rows}
+                for row in all_rows:
+                    if str(row["status"]) != "blocked":
+                        continue
+                    r_deps = list(json.loads(row["depends_on_json"]))
+                    if all(status_map.get(dep) == "done" for dep in r_deps):
+                        r_id = str(row["id"])
+                        conn.execute(
+                            """
+                            UPDATE tasks
+                            SET status = 'pending', dispatched = 0, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (now_epoch, r_id),
+                        )
+                        refreshed = conn.execute(
+                            "SELECT * FROM tasks WHERE id = ?",
+                            (r_id,),
+                        ).fetchone()
+                        newly_unblocked.append(self._row_to_task(refreshed))
+
+            return (updated_record, newly_unblocked)
+
+    def delete_task(self, task_id: str) -> bool:
+        with self._write_tx() as conn:
+            existing = conn.execute("SELECT id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if existing is None:
+                return False
+
+            others = conn.execute(
+                "SELECT id, status, depends_on_json FROM tasks WHERE id != ?",
+                (task_id,),
+            ).fetchall()
+            for row in others:
+                st = str(row["status"])
+                if st in ("done", "cancelled"):
+                    continue
+                deps = list(json.loads(row["depends_on_json"]))
+                if task_id in deps:
+                    raise ValueError(
+                        f"Cannot delete task {task_id!r}: dependent task {row['id']!r} "
+                        f"(status={st!r}) still depends on it"
+                    )
+
+            conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            return True
+
+    def claim_ready_tasks(self) -> list[TaskRecord]:
+        now_epoch = time.time()
+        with self._write_tx() as conn:
+            ready_rows = conn.execute(
+                """
+                SELECT id FROM tasks
+                WHERE status = 'pending'
+                  AND assignee IS NOT NULL
+                  AND assignee != ''
+                  AND dispatched = 0
+                ORDER BY rowid ASC
+                """
+            ).fetchall()
+            if not ready_rows:
+                return []
+
+            claimed: list[TaskRecord] = []
+            for r in ready_rows:
+                tid = str(r["id"])
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'in_progress', dispatched = 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_epoch, tid),
+                )
+                updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+                claimed.append(self._row_to_task(updated))
+            return claimed
+
+    def build_task_graph(self) -> dict[str, Any]:
+        tasks = self.list_tasks()
+        task_ids = [t.id for t in tasks]
+        task_set = set(task_ids)
+        order_idx = {tid: idx for idx, tid in enumerate(task_ids)}
+
+        edges: list[dict[str, str]] = []
+        in_degree: dict[str, int] = {tid: 0 for tid in task_ids}
+        dependents: dict[str, list[str]] = {tid: [] for tid in task_ids}
+
+        for t in tasks:
+            for dep in t.depends_on:
+                edges.append({"from": dep, "to": t.id})
+                if dep in task_set:
+                    in_degree[t.id] += 1
+                    dependents[dep].append(t.id)
+
+        layers: list[list[str]] = []
+        current_layer = [tid for tid in task_ids if in_degree[tid] == 0]
+        visited: set[str] = set()
+        while current_layer:
+            layers.append(current_layer)
+            visited.update(current_layer)
+            next_layer: list[str] = []
+            for u in current_layer:
+                for v in dependents[u]:
+                    in_degree[v] -= 1
+                    if in_degree[v] == 0:
+                        next_layer.append(v)
+            next_layer.sort(key=lambda x: order_idx[x])
+            current_layer = next_layer
+
+        remaining = [tid for tid in task_ids if tid not in visited]
+        if remaining:
+            layers.append(remaining)
+
+        counts: dict[str, int] = {st: 0 for st in VALID_TASK_STATUSES}
+        for t in tasks:
+            counts[t.status] = counts.get(t.status, 0) + 1
+
+        return {
+            "tasks": [t.to_dict() for t in tasks],
+            "edges": edges,
+            "layers": layers,
+            "counts": counts,
         }

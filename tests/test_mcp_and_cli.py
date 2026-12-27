@@ -95,6 +95,7 @@ class TestMCPStdioServer(unittest.TestCase):
                 "swarm://board/status",
                 "swarm://board/messages",
                 "swarm://board/timeline",
+                "swarm://board/tasks",
                 "swarm://ui/dashboard",
             }
             self.assertTrue(expected_uris.issubset(uris), f"Missing MCP resources: {uris}")
@@ -636,6 +637,62 @@ class TestCLISubcommands(unittest.TestCase):
 
         r_doc = self._run_cli("doctor", "--repair")
         self.assertEqual(r_doc.returncode, 0, f"doctor --repair failed: {r_doc.stderr}\n{r_doc.stdout}")
+
+    def test_v050_task_dag_cli_mcp_and_config_tasks(self) -> None:
+        from agent_swarm.store import SwarmStore
+        from agent_swarm.tools import SwarmToolHandler
+
+        self._run_cli("init", "--title", "v0.5.0 Task CLI Swarm")
+
+        # 1. CLI task add, list, show, graph, done
+        r_t1 = self._run_cli("task", "add", "Design schema", "--id", "t-schema")
+        self.assertEqual(r_t1.returncode, 0, f"task add t-schema failed: {r_t1.stderr}\n{r_t1.stdout}")
+
+        r_t2 = self._run_cli("task", "add", "Build service", "--id", "t-svc", "--depends-on", "t-schema")
+        self.assertEqual(r_t2.returncode, 0, f"task add t-svc failed: {r_t2.stderr}\n{r_t2.stdout}")
+        self._run_cli("down")
+
+        store = SwarmStore(self.db_path)
+        self.assertEqual(store.get_task("t-schema").status, "pending")
+        self.assertEqual(store.get_task("t-svc").status, "blocked")
+
+        r_list = self._run_cli("task", "list")
+        self.assertEqual(r_list.returncode, 0, f"task list failed: {r_list.stderr}\n{r_list.stdout}")
+        self.assertIn("t-schema", r_list.stdout)
+        self.assertIn("t-svc", r_list.stdout)
+
+        r_graph = self._run_cli("task", "graph")
+        self.assertEqual(r_graph.returncode, 0, f"task graph failed: {r_graph.stderr}\n{r_graph.stdout}")
+        self.assertIn("t-schema", r_graph.stdout)
+        self.assertIn("t-svc", r_graph.stdout)
+
+        r_done = self._run_cli("task", "done", "t-schema", "--summary", "Schema finalized")
+        self.assertEqual(r_done.returncode, 0, f"task done failed: {r_done.stderr}\n{r_done.stdout}")
+        self._run_cli("down")
+        self.assertEqual(store.get_task("t-svc").status, "pending")
+
+        # 2. SwarmToolHandler task action & config export/apply with [[tasks]]
+        handler = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
+        g_res = handler.handle_tool("swarm", {"action": "task", "op": "graph"})
+        self.assertTrue(g_res["ok"])
+        self.assertEqual(len(g_res["tasks"]), 2)
+
+        exported = handler.handle_tool("swarm", {"action": "config", "op": "export"})
+        self.assertIn("[[tasks]]", exported["toml"])
+        self.assertIn("t-svc", exported["toml"])
+
+        # Apply [[tasks]] into a fresh DB via config apply
+        fresh_db = self.root / ".swarm" / "fresh_tasks.db"
+        fresh_store = SwarmStore(fresh_db)
+        fresh_handler = SwarmToolHandler(
+            fresh_store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False
+        )
+        apply_res = fresh_handler.handle_tool(
+            "swarm", {"action": "config", "op": "apply", "toml_text": exported["toml"]}
+        )
+        self.assertTrue(apply_res["ok"])
+        self.assertIsNotNone(fresh_store.get_task("t-schema"))
+        self.assertIsNotNone(fresh_store.get_task("t-svc"))
 
 
 if __name__ == "__main__":

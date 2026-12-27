@@ -275,7 +275,7 @@
         </div>
       </main>
 
-      <!-- Right Collapsible Overview Drawer (Plan & Threads | Visual Timeline) -->
+      <!-- Right Collapsible Overview Drawer (Plan & Threads | Tasks / DAG | Visual Timeline) -->
       <aside class="overview-drawer" id="overviewDrawer">
         <div class="drawer-header-tabs">
           <div class="overview-tabs" role="tablist">
@@ -285,7 +285,15 @@
               id="overviewTabPlan"
               role="tab"
             >
-              Plan &amp; Threads
+              Plan
+            </button>
+            <button
+              type="button"
+              class="overview-tab"
+              id="overviewTabTasks"
+              role="tab"
+            >
+              Tasks / DAG <span class="timeline-count-pill" id="tasksCountBadge">0/0</span>
             </button>
             <button
               type="button"
@@ -300,6 +308,74 @@
         </div>
 
         <div class="drawer-body" id="planContent"></div>
+
+        <div class="drawer-body hidden" id="tasksContent">
+          <div class="dag-toolbar">
+            <div class="dag-counts-bar" id="dagCountsBar"></div>
+            <div class="inspector-actions">
+              <button type="button" class="btn-mini" id="dispatchReadyTasksBtn" title="Dispatch any ready pending tasks to their assignees">
+                Dispatch
+              </button>
+              <button type="button" class="btn-mini btn-mini-accent" id="toggleNewTaskBtn">
+                + Add Task
+              </button>
+            </div>
+          </div>
+
+          <form class="new-task-form hidden" id="newTaskForm">
+            <div class="task-form-grid">
+              <input
+                type="text"
+                id="newTaskId"
+                class="topic-input mono"
+                placeholder="ID (auto e.g. t-1)"
+                maxlength="32"
+                autocomplete="off"
+              />
+              <select id="newTaskChannel" class="topic-input mono" title="Dispatch channel">
+                <option value="main">#main</option>
+              </select>
+            </div>
+            <input
+              type="text"
+              id="newTaskTitle"
+              class="topic-input"
+              placeholder="Task title (required)..."
+              maxlength="160"
+              autocomplete="off"
+              required
+            />
+            <div class="task-form-grid">
+              <select id="newTaskAssignee" class="topic-input mono" title="Worker assignee">
+                <option value="">Assignee (optional)</option>
+              </select>
+              <select id="newTaskVerifier" class="topic-input mono" title="Optional peer verifier">
+                <option value="">Verifier (none)</option>
+              </select>
+            </div>
+            <input
+              type="text"
+              id="newTaskDependsOn"
+              class="topic-input mono"
+              placeholder="Depends on task IDs (comma-sep, e.g. t-1,t-2)"
+              autocomplete="off"
+            />
+            <div class="dep-quick-picks" id="newTaskDepPicks"></div>
+            <textarea
+              id="newTaskDesc"
+              class="topic-input"
+              rows="2"
+              placeholder="Optional description / acceptance criteria..."
+            ></textarea>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-xs btn-primary" id="createTaskSubmitBtn">Add DAG Task</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="cancelNewTaskBtn">Cancel</button>
+            </div>
+          </form>
+
+          <div class="task-dag-layers" id="taskDagLayers"></div>
+        </div>
+
         <div class="drawer-body hidden" id="timelineContent"></div>
       </aside>
     </div>

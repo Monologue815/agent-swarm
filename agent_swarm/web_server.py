@@ -85,11 +85,19 @@ def _safe_list_timeline(store: SwarmStore, channel: Optional[str] = None) -> Lis
     return []
 
 
+def _safe_task_graph(store: SwarmStore) -> Dict[str, Any]:
+    fn = getattr(store, "build_task_graph", None)
+    if callable(fn):
+        return dict(fn())
+    return {"tasks": [], "edges": [], "layers": [], "counts": {}}
+
+
 def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
     members = [_to_dict(m) for m in store.list_members(include_killed=True)]
     channels = [_to_dict(c) for c in store.list_channels(include_archived=True)]
     stall = store.detect_stall()
     timeline_items = _safe_list_timeline(store, None)
+    task_graph = _safe_task_graph(store)
     return {
         "title": store.get_title(),
         "db_path": str(store.db_path),
@@ -99,6 +107,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
         "channels": channels,
         "stall": stall,
         "timeline_count": len(timeline_items),
+        "task_counts": task_graph.get("counts", {}),
         "quota_fallback": store.get_meta("quota_fallback") or "",
         "web_url": store.get_meta("web_url"),
         "runner_pid": store.get_meta("runner_pid"),
@@ -114,6 +123,7 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
         "members": snapshot.get("members"),
         "channels": snapshot.get("channels"),
         "timeline_count": snapshot.get("timeline_count"),
+        "task_counts": snapshot.get("task_counts"),
         "quota_fallback": snapshot.get("quota_fallback"),
         "stalled": bool(stall.get("stalled")),
         "unfinished_work": bool(stall.get("unfinished_work")),
@@ -385,6 +395,10 @@ class SwarmWebServer:
                     self._handle_config_export()
                     return
 
+                if route == "/api/tasks":
+                    self._handle_get_tasks()
+                    return
+
                 if route == "/api/events":
                     self._handle_events(query)
                     return
@@ -433,6 +447,10 @@ class SwarmWebServer:
 
                 if route == "/api/config/apply":
                     self._handle_config_apply()
+                    return
+
+                if route == "/api/tasks":
+                    self._handle_post_tasks()
                     return
 
                 if route == "/api/title":
@@ -938,6 +956,58 @@ class SwarmWebServer:
                     )
                     res = dict(handler.handle_tool("swarm", {"action": "config", "op": "export"}))
                     res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_get_tasks(self) -> None:
+                try:
+                    graph = _safe_task_graph(server_owner.store)
+                    payload: Dict[str, Any] = {"ok": True}
+                    payload.update(graph)
+                    self._send_json(200, payload)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_post_tasks(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                op = str(body.get("op") or "create").strip().lower()
+                tool_args: Dict[str, Any] = dict(body)
+                tool_args["action"] = "task"
+                tool_args["op"] = op
+                if "id" in body and "task_id" not in tool_args:
+                    tool_args["task_id"] = body["id"]
+
+                raw_deps = tool_args.get("depends_on")
+                if isinstance(raw_deps, str):
+                    tool_args["depends_on"] = [p.strip() for p in raw_deps.split(",") if p.strip()]
+
+                sender = str(body.get("sender") or "coordinator").strip() or "coordinator"
+                auto_daemon = bool(body.get("auto_daemon", True))
+                store = server_owner.store
+                before_runner_pid = store.get_meta("runner_pid")
+
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller=sender,
+                        auto_daemon=auto_daemon,
+                        auto_web=False,
+                    )
+                    res = dict(handler.handle_tool("swarm", tool_args))
+                    res.setdefault("ok", True)
+                    server_owner._track_spawned_runner(before_runner_pid)
                     self._send_json(200, res)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})

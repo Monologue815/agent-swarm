@@ -34,9 +34,11 @@
     channels: [],
     stall: null,
     timelineCount: 0,
+    taskCounts: {},
+    taskGraph: { tasks: [], edges: [], layers: [], counts: {} },
     quotaFallback: "",
     timelineItems: [],
-    overviewTab: "plan", // "plan" | "timeline"
+    overviewTab: "plan", // "plan" | "tasks" | "timeline"
     messages: [],
     messagesBySeq: new Map(),
     activeChannel: "*",
@@ -92,7 +94,9 @@
     togglePlanBtn: document.getElementById("togglePlanBtn"),
     closeDrawerBtn: document.getElementById("closeDrawerBtn"),
     overviewTabPlan: document.getElementById("overviewTabPlan"),
+    overviewTabTasks: document.getElementById("overviewTabTasks"),
     overviewTabTimeline: document.getElementById("overviewTabTimeline"),
+    tasksCountBadge: document.getElementById("tasksCountBadge"),
     timelineCountBadge: document.getElementById("timelineCountBadge"),
     themeToggleBtn: document.getElementById("themeToggleBtn"),
     themeIconMoon: document.getElementById("themeIconMoon"),
@@ -120,6 +124,22 @@
     composerInput: document.getElementById("composerInput"),
     sendMsgBtn: document.getElementById("sendMsgBtn"),
     planContent: document.getElementById("planContent"),
+    tasksContent: document.getElementById("tasksContent"),
+    dagCountsBar: document.getElementById("dagCountsBar"),
+    dispatchReadyTasksBtn: document.getElementById("dispatchReadyTasksBtn"),
+    toggleNewTaskBtn: document.getElementById("toggleNewTaskBtn"),
+    newTaskForm: document.getElementById("newTaskForm"),
+    newTaskId: document.getElementById("newTaskId"),
+    newTaskChannel: document.getElementById("newTaskChannel"),
+    newTaskTitle: document.getElementById("newTaskTitle"),
+    newTaskAssignee: document.getElementById("newTaskAssignee"),
+    newTaskVerifier: document.getElementById("newTaskVerifier"),
+    newTaskDependsOn: document.getElementById("newTaskDependsOn"),
+    newTaskDepPicks: document.getElementById("newTaskDepPicks"),
+    newTaskDesc: document.getElementById("newTaskDesc"),
+    createTaskSubmitBtn: document.getElementById("createTaskSubmitBtn"),
+    cancelNewTaskBtn: document.getElementById("cancelNewTaskBtn"),
+    taskDagLayers: document.getElementById("taskDagLayers"),
     timelineContent: document.getElementById("timelineContent"),
 
     // Inspector Drawer + v0.3 Control Deck
@@ -349,6 +369,14 @@
     );
 
     out = out.replace(
+      /\[task:([a-z0-9][a-z0-9_-]{0,31})\]/gi,
+      function (_, tid) {
+        const cleanId = tid.toLowerCase();
+        return `<button type="button" class="task-ref-pill" data-task-ref="${escapeHtml(cleanId)}" title="Inspect task ${escapeHtml(cleanId)} in Tasks / DAG pipeline">[task:${escapeHtml(cleanId)}]</button>`;
+      }
+    );
+
+    out = out.replace(
       /(^|[^\w@])@#([a-z0-9][a-z0-9_-]{0,23})\b/g,
       function (_, prefix, ch) {
         return `${prefix}<span class="mention-pill mention-channel" data-channel="${ch}" title="Switch to #${ch}">@#${ch}</span>`;
@@ -489,6 +517,10 @@
     document.title = `${state.title || "Agent Swarm"} · Swarm Board`;
     el.headSeqPill.textContent = `head #${state.headSeq}`;
     el.timelineCountBadge.textContent = String(state.timelineCount || 0);
+    const counts = state.taskCounts || {};
+    const totalTasks = Object.values(counts).reduce((acc, v) => acc + Number(v || 0), 0);
+    const doneTasks = Number(counts.done || 0);
+    el.tasksCountBadge.textContent = `${doneTasks}/${totalTasks}`;
     if (state.dbPath) {
       el.dbPathLabel.textContent = state.dbPath;
       el.dbPathLabel.title = state.dbPath;
@@ -708,15 +740,219 @@
   }
 
   function switchOverviewTab(tab) {
-    state.overviewTab = tab === "timeline" ? "timeline" : "plan";
-    const isPlan = state.overviewTab === "plan";
-    el.overviewTabPlan.classList.toggle("active", isPlan);
-    el.overviewTabTimeline.classList.toggle("active", !isPlan);
-    el.planContent.classList.toggle("hidden", !isPlan);
-    el.timelineContent.classList.toggle("hidden", isPlan);
-    if (!isPlan) {
+    state.overviewTab = tab === "timeline" ? "timeline" : tab === "tasks" ? "tasks" : "plan";
+    el.overviewTabPlan.classList.toggle("active", state.overviewTab === "plan");
+    el.overviewTabTasks.classList.toggle("active", state.overviewTab === "tasks");
+    el.overviewTabTimeline.classList.toggle("active", state.overviewTab === "timeline");
+    el.planContent.classList.toggle("hidden", state.overviewTab !== "plan");
+    el.tasksContent.classList.toggle("hidden", state.overviewTab !== "tasks");
+    el.timelineContent.classList.toggle("hidden", state.overviewTab !== "timeline");
+    if (state.overviewTab === "timeline") {
       loadTimeline();
+    } else if (state.overviewTab === "tasks") {
+      syncTaskFormSelectors();
+      loadTaskGraph();
     }
+  }
+
+  function syncTaskFormSelectors() {
+    const activeMembers = state.members.filter((m) => m.status !== "killed");
+    const prevAssignee = el.newTaskAssignee.value;
+    const prevVerifier = el.newTaskVerifier.value;
+    const prevChannel = el.newTaskChannel.value;
+
+    el.newTaskAssignee.innerHTML =
+      `<option value="">Assignee (optional)</option>` +
+      activeMembers
+        .map((m) => `<option value="${escapeHtml(m.name)}">@${escapeHtml(m.name)}</option>`)
+        .join("");
+    if (activeMembers.some((m) => m.name === prevAssignee)) {
+      el.newTaskAssignee.value = prevAssignee;
+    }
+
+    el.newTaskVerifier.innerHTML =
+      `<option value="">Verifier (none)</option>` +
+      activeMembers
+        .map((m) => `<option value="${escapeHtml(m.name)}">@${escapeHtml(m.name)}</option>`)
+        .join("");
+    if (activeMembers.some((m) => m.name === prevVerifier)) {
+      el.newTaskVerifier.value = prevVerifier;
+    }
+
+    const writableChannels = (state.channels.length ? state.channels : [{ name: "main" }]).filter(
+      (c) => !c.archived
+    );
+    el.newTaskChannel.innerHTML = writableChannels
+      .map((c) => `<option value="${escapeHtml(c.name)}">#${escapeHtml(c.name)}</option>`)
+      .join("");
+    if (writableChannels.some((c) => c.name === prevChannel)) {
+      el.newTaskChannel.value = prevChannel;
+    }
+
+    const existingTasks = (state.taskGraph && state.taskGraph.tasks) || [];
+    el.newTaskDepPicks.innerHTML = existingTasks.length
+      ? existingTasks
+          .map(
+            (t) =>
+              `<button type="button" class="dep-pick-chip" data-pick-dep="${escapeHtml(t.id)}" title="${escapeHtml(t.title)}">+ ${escapeHtml(t.id)}</button>`
+          )
+          .join("")
+      : "";
+  }
+
+  async function loadTaskGraph() {
+    try {
+      const data = await apiRequest("/api/tasks");
+      state.taskGraph = {
+        tasks: Array.isArray(data.tasks) ? data.tasks : [],
+        edges: Array.isArray(data.edges) ? data.edges : [],
+        layers: Array.isArray(data.layers) ? data.layers : [],
+        counts: data.counts || {},
+      };
+      state.taskCounts = state.taskGraph.counts;
+      renderHeader();
+      syncTaskFormSelectors();
+      renderTaskDag();
+    } catch (err) {
+      el.taskDagLayers.innerHTML = `<div class="diff-empty-banner">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderTaskDag() {
+    const graph = state.taskGraph || { tasks: [], layers: [], counts: {} };
+    const tasks = graph.tasks || [];
+    const counts = graph.counts || {};
+
+    const countPills = [];
+    for (const key of ["done", "in_progress", "review", "pending", "blocked", "failed"]) {
+      if (counts[key]) {
+        countPills.push(`<span class="task-st-pill task-st-${key}">${counts[key]} ${escapeHtml(key.replace("_", " "))}</span>`);
+      }
+    }
+    el.dagCountsBar.innerHTML = countPills.length
+      ? countPills.join("")
+      : `<span class="meta-badge">0 tasks</span>`;
+
+    if (tasks.length === 0) {
+      el.taskDagLayers.innerHTML = `
+        <div class="plan-empty-card">
+          <h4>No DAG Tasks Defined Yet</h4>
+          <p style="margin:0">Click <strong>+ Add Task</strong> above or define <code>[[tasks]]</code> with <code>depends_on</code> so downstream workers wake automatically as upstream stages complete:</p>
+          <pre>agent-swarm task add "Design API" --id t-api --assignee backend
+agent-swarm task add "Write Docs" --id t-docs --assignee docs --depends-on t-api</pre>
+        </div>
+      `;
+      return;
+    }
+
+    const byId = new Map(tasks.map((t) => [t.id, t]));
+    const layers =
+      Array.isArray(graph.layers) && graph.layers.length > 0
+        ? graph.layers
+        : [tasks.map((t) => t.id)];
+
+    const layerHtml = layers
+      .map((layerIds, idx) => {
+        const cards = layerIds
+          .map((tid) => byId.get(tid))
+          .filter(Boolean)
+          .map((task) => {
+            const st = task.status || "pending";
+            const deps = Array.isArray(task.depends_on) ? task.depends_on : [];
+            const depChips = deps
+              .map((depId) => {
+                const upstream = byId.get(depId);
+                const isDone = upstream && upstream.status === "done";
+                return `<button type="button" class="dag-dep-chip ${isDone ? "dep-done" : ""}" data-jump-task="${escapeHtml(depId)}" title="Upstream task ${escapeHtml(depId)} (${escapeHtml((upstream && upstream.status) || "unknown")})">${isDone ? "✓ " : "↳ "}${escapeHtml(depId)}</button>`;
+              })
+              .join("");
+
+            const canFinish = st !== "done" && st !== "cancelled";
+            return `
+              <div class="dag-task-card" id="task-card-${escapeHtml(task.id)}" data-task-card="${escapeHtml(task.id)}">
+                <div class="dag-task-top">
+                  <div class="dag-task-id-wrap">
+                    <span class="dag-task-id">[task:${escapeHtml(task.id)}]</span>
+                    <span class="task-st-pill task-st-${escapeHtml(st)}">${escapeHtml(st.replace("_", " "))}</span>
+                  </div>
+                  <div class="dag-task-actions">
+                    ${
+                      canFinish
+                        ? `<button type="button" class="btn-mini" data-task-action="done" data-task-id="${escapeHtml(task.id)}" title="Mark task done & unblock dependents">Done</button>
+                           <button type="button" class="btn-mini" data-task-action="cancel" data-task-id="${escapeHtml(task.id)}" title="Cancel task">✕</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+                <div class="dag-task-title">${escapeHtml(task.title)}</div>
+                ${task.description ? `<div class="dag-task-desc">${escapeHtml(task.description)}</div>` : ""}
+                ${
+                  depChips
+                    ? `<div class="dag-task-deps"><span class="meta-badge">depends on</span>${depChips}</div>`
+                    : ""
+                }
+                <div class="dag-task-meta">
+                  ${
+                    task.assignee
+                      ? `<span class="thread-worker-pill" data-inspect-or-mention="${escapeHtml(task.assignee)}">@${escapeHtml(task.assignee)}</span>`
+                      : `<span class="meta-badge">unassigned</span>`
+                  }
+                  ${
+                    task.verifier
+                      ? `<span class="meta-badge" title="Required verifier">verify: @${escapeHtml(task.verifier)}</span>`
+                      : ""
+                  }
+                  <span class="meta-badge">#${escapeHtml(task.channel || "main")}</span>
+                  ${
+                    task.result_seq
+                      ? `<button type="button" class="seq-ref-chip" data-seq-ref="${task.result_seq}" title="Jump to result message #${task.result_seq}">#${task.result_seq}</button>`
+                      : ""
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+
+        const connector =
+          idx < layers.length - 1
+            ? `<div class="dag-layer-connector">↓ unblocks stage ${idx + 2}</div>`
+            : "";
+
+        return `
+          <div class="dag-layer-group">
+            <div class="dag-layer-header">
+              <span>STAGE ${idx + 1}${idx === 0 ? " · ENTRY" : ` · DEPENDS ON STAGE ${idx}`}</span>
+              <span>${layerIds.length} task${layerIds.length === 1 ? "" : "s"}</span>
+            </div>
+            ${cards}
+          </div>
+          ${connector}
+        `;
+      })
+      .join("");
+
+    el.taskDagLayers.innerHTML = layerHtml;
+  }
+
+  async function jumpToTaskCard(taskId) {
+    toggleDrawer(true);
+    if (state.overviewTab !== "tasks") {
+      switchOverviewTab("tasks");
+    }
+    await loadTaskGraph();
+    const card = document.getElementById(`task-card-${taskId}`);
+    if (!card) {
+      showToast(`Task '${taskId}' not found on DAG board`, "error");
+      return;
+    }
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    card.classList.remove("task-highlighted");
+    void card.offsetWidth;
+    card.classList.add("task-highlighted");
+    setTimeout(() => {
+      card.classList.remove("task-highlighted");
+    }, 1900);
   }
 
   function renderPlan() {
@@ -1715,6 +1951,10 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     if (typeof snap.timeline_count === "number") {
       state.timelineCount = snap.timeline_count;
     }
+    const prevTaskDigest = JSON.stringify(state.taskCounts || {});
+    if (snap.task_counts && typeof snap.task_counts === "object") {
+      state.taskCounts = snap.task_counts;
+    }
 
     renderHeader();
     renderChannels();
@@ -1722,6 +1962,9 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     renderPlan();
     if (state.overviewTab === "timeline" && state.timelineCount !== prevTimelineCount) {
       loadTimeline();
+    }
+    if (state.overviewTab === "tasks" && JSON.stringify(state.taskCounts) !== prevTaskDigest) {
+      loadTaskGraph();
     }
   }
 
@@ -1829,7 +2072,111 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.togglePlanBtn.addEventListener("click", () => toggleDrawer());
     el.closeDrawerBtn.addEventListener("click", () => toggleDrawer(false));
     el.overviewTabPlan.addEventListener("click", () => switchOverviewTab("plan"));
+    el.overviewTabTasks.addEventListener("click", () => switchOverviewTab("tasks"));
     el.overviewTabTimeline.addEventListener("click", () => switchOverviewTab("timeline"));
+
+    // v0.5 Task DAG events
+    el.toggleNewTaskBtn.addEventListener("click", () => {
+      const willOpen = el.newTaskForm.classList.contains("hidden");
+      el.newTaskForm.classList.toggle("hidden", !willOpen);
+      if (willOpen) {
+        syncTaskFormSelectors();
+        el.newTaskTitle.focus();
+      }
+    });
+    el.cancelNewTaskBtn.addEventListener("click", () => {
+      el.newTaskForm.classList.add("hidden");
+      el.newTaskForm.reset();
+    });
+    el.newTaskDepPicks.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-pick-dep]");
+      if (!btn) return;
+      const depId = btn.dataset.pickDep;
+      const existing = el.newTaskDependsOn.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!existing.includes(depId)) {
+        existing.push(depId);
+        el.newTaskDependsOn.value = existing.join(", ");
+      }
+    });
+    el.dispatchReadyTasksBtn.addEventListener("click", async () => {
+      try {
+        await apiRequest("/api/tasks", { method: "POST", body: { op: "dispatch" } });
+        await loadTaskGraph();
+        showToast("Checked & dispatched ready DAG tasks", "ok");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+    el.newTaskForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const title = el.newTaskTitle.value.trim();
+      if (!title) return;
+      const payload = {
+        op: "create",
+        title,
+        channel: el.newTaskChannel.value || "main",
+      };
+      if (el.newTaskId.value.trim()) payload.task_id = el.newTaskId.value.trim().toLowerCase();
+      if (el.newTaskAssignee.value) payload.assignee = el.newTaskAssignee.value;
+      if (el.newTaskVerifier.value) payload.verifier = el.newTaskVerifier.value;
+      if (el.newTaskDesc.value.trim()) payload.description = el.newTaskDesc.value.trim();
+      const deps = el.newTaskDependsOn.value
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (deps.length > 0) payload.depends_on = deps;
+
+      el.createTaskSubmitBtn.disabled = true;
+      try {
+        const res = await apiRequest("/api/tasks", { method: "POST", body: payload });
+        el.newTaskForm.reset();
+        el.newTaskForm.classList.add("hidden");
+        await loadTaskGraph();
+        const createdId = (res.task && res.task.id) || payload.task_id || "task";
+        showToast(`Created DAG task ${createdId}`, "ok");
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        el.createTaskSubmitBtn.disabled = false;
+      }
+    });
+    el.taskDagLayers.addEventListener("click", async (e) => {
+      const actBtn = e.target.closest("[data-task-action]");
+      if (actBtn) {
+        const op = actBtn.dataset.taskAction;
+        const tid = actBtn.dataset.taskId;
+        try {
+          await apiRequest("/api/tasks", { method: "POST", body: { op, task_id: tid } });
+          await loadTaskGraph();
+          showToast(`Task ${tid} marked ${op}`, "ok");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+      const jumpTaskBtn = e.target.closest("[data-jump-task]");
+      if (jumpTaskBtn) {
+        jumpToTaskCard(jumpTaskBtn.dataset.jumpTask);
+        return;
+      }
+      const seqRef = e.target.closest("[data-seq-ref]");
+      if (seqRef) {
+        jumpToSequence(seqRef.dataset.seqRef);
+        return;
+      }
+      const workerPill = e.target.closest("[data-inspect-or-mention]");
+      if (workerPill) {
+        const name = workerPill.dataset.inspectOrMention;
+        if (state.members.some((m) => m.name === name)) {
+          openInspector(name, "diff", false);
+        } else {
+          insertIntoComposer(`@${name}`);
+        }
+      }
+    });
 
     // Global Escape handler for modals & slide-over inspector
     document.addEventListener("keydown", (e) => {
@@ -2129,6 +2476,11 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
         jumpToSequence(seqRef.dataset.seqRef);
         return;
       }
+      const taskRef = e.target.closest("[data-task-ref]");
+      if (taskRef) {
+        jumpToTaskCard(taskRef.dataset.taskRef);
+        return;
+      }
       const mediaTrigger = e.target.closest("[data-open-media-seq]");
       if (mediaTrigger) {
         openMediaPreview(
@@ -2162,6 +2514,11 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       const seqRef = e.target.closest("[data-seq-ref]");
       if (seqRef) {
         jumpToSequence(seqRef.dataset.seqRef);
+        return;
+      }
+      const taskRef = e.target.closest("[data-task-ref]");
+      if (taskRef) {
+        jumpToTaskCard(taskRef.dataset.taskRef);
         return;
       }
       const insertSeq = e.target.closest("[data-insert-seq]");

@@ -29,6 +29,7 @@ VALID_ACTIONS = (
     "timeline",
     "doctor",
     "config",
+    "task",
     "model",
     "kill",
     "title",
@@ -40,7 +41,26 @@ VALID_DRIVERS = ("codex", "claude", "gemini", "command", "mock", "external")
 VALID_WORKSPACES = ("inherit", "worktree", "branch")
 VALID_CHANNEL_OPS = ("create", "list", "subscribe", "unsubscribe", "archive")
 VALID_CONFIG_OPS = ("init", "validate", "apply", "export")
-VALID_ALL_OPS = tuple(dict.fromkeys(list(VALID_CHANNEL_OPS) + list(VALID_CONFIG_OPS)))
+VALID_TASK_OPS = (
+    "create",
+    "list",
+    "get",
+    "update",
+    "done",
+    "fail",
+    "cancel",
+    "delete",
+    "graph",
+    "dispatch",
+)
+VALID_ALL_OPS = tuple(
+    dict.fromkeys(
+        list(VALID_CHANNEL_OPS)
+        + list(VALID_CONFIG_OPS)
+        + list(VALID_TASK_OPS)
+        + ["add", "show"]
+    )
+)
 
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -243,6 +263,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'timeline' lists Screenshot and Artifact items posted across the board; "
             "'doctor' runs environment, driver, Codex App, SQLite WAL, and stale daemon/worker health checks (with optional self-repair); "
             "'config' initializes, validates, applies, or exports declarative swarm.toml configurations; "
+            "'task' creates, lists, inspects, updates, completes, graphs, and auto-dispatches structured DAG tasks; "
             "'model' switches a member's model/driver (recording handoff memory across drivers) and configures quota_fallback; "
             "'kill' permanently stops a worker (or numbered group) and cleans up its isolated workspace; "
             "'title' gets or sets the swarm title; "
@@ -257,7 +278,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "merge, preset, interrupt, timeline, doctor, config, model, kill, title, channel, or plan."
+                        "merge, preset, interrupt, timeline, doctor, config, task, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -369,9 +390,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": list(VALID_ALL_OPS),
                     "description": (
-                        "Sub-operation for action='channel' (create, list, subscribe, unsubscribe, archive) "
-                        "or action='config' (init, validate, apply, export)."
+                        "Sub-operation for action='channel' (create, list, subscribe, unsubscribe, archive), "
+                        "action='config' (init, validate, apply, export), or "
+                        "action='task' (create, list, get, update, done, fail, cancel, delete, graph, dispatch)."
                     ),
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Task identifier (e.g. 't-1' or 'build-api') for action='task'.",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Detailed task instructions for action='task' (op='create' or 'update').",
+                },
+                "assignee": {
+                    "type": "string",
+                    "description": "Worker roster name assigned to execute or filter tasks (action='task').",
+                },
+                "verifier": {
+                    "type": "string",
+                    "description": "Optional verifier roster name required before a task marks done (action='task').",
+                },
+                "depends_on": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Upstream task IDs that must reach 'done' before this task unblocks (action='task').",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "blocked", "in_progress", "review", "done", "failed", "cancelled"],
+                    "description": "Task status filter (op='list') or new task status (op='update') for action='task'.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Completion or failure summary for action='task' (op='done', 'fail', or 'cancel').",
+                },
+                "auto_dispatch": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Automatically dispatch ready pending tasks with assignees onto the board (default true).",
                 },
                 "repair": {
                     "type": "boolean",
@@ -401,7 +458,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "title": {
                     "type": "string",
-                    "description": "Swarm title for action='title'.",
+                    "description": "Swarm title for action='title' (or task title for action='task', op='create'|'update').",
                 },
                 "plan": {
                     "type": "object",
@@ -742,6 +799,8 @@ class SwarmToolHandler:
             return self._action_doctor(args)
         if action == "config":
             return self._action_config(args)
+        if action == "task":
+            return self._action_task(args)
         if action == "model":
             return self._action_model(args)
         if action == "title":
@@ -1515,6 +1574,44 @@ class SwarmToolHandler:
                             added_workers.append(rec_d["name"])
                             added_records.append(rec_d)
 
+            added_tasks: list[str] = []
+            skipped_tasks: list[str] = []
+            dispatched_tasks: list[dict[str, Any]] = []
+            raw_cfg_tasks = cfg.get("tasks")
+            if isinstance(raw_cfg_tasks, list) and raw_cfg_tasks:
+                ordered_tasks = self._topo_order_config_tasks(raw_cfg_tasks)
+                for t_spec in ordered_tasks:
+                    raw_tid = t_spec.get("id")
+                    tid = str(raw_tid).strip() if raw_tid is not None and str(raw_tid).strip() else None
+                    if tid and self.store.get_task(tid) is not None:
+                        skipped_tasks.append(tid)
+                        continue
+                    t_ch = str(t_spec.get("channel") or "main").strip().lstrip("#") or "main"
+                    if t_ch != "main":
+                        self._ensure_channels_exist([t_ch])
+                    t_assignee = (
+                        str(t_spec["assignee"]).strip().lstrip("@")
+                        if t_spec.get("assignee") is not None and str(t_spec["assignee"]).strip()
+                        else None
+                    )
+                    t_verifier = (
+                        str(t_spec["verifier"]).strip().lstrip("@")
+                        if t_spec.get("verifier") is not None and str(t_spec["verifier"]).strip()
+                        else None
+                    )
+                    t_deps = self._normalize_depends_on(t_spec.get("depends_on")) or []
+                    created_task = self.store.create_task(
+                        task_id=tid,
+                        title=str(t_spec.get("title") or "").strip(),
+                        description=str(t_spec.get("description") or ""),
+                        assignee=t_assignee,
+                        verifier=t_verifier,
+                        channel=t_ch,
+                        depends_on=t_deps,
+                    )
+                    added_tasks.append(created_task.id)
+                dispatched_tasks = self._dispatch_ready_tasks(auto_dispatch=True)
+
             svc = self._ensure_services()
             return {
                 "ok": True,
@@ -1527,6 +1624,9 @@ class SwarmToolHandler:
                 "skipped_channels": skipped_channels,
                 "added_workers": added_workers,
                 "skipped_workers": skipped_workers,
+                "added_tasks": added_tasks,
+                "skipped_tasks": skipped_tasks,
+                "dispatched_tasks": dispatched_tasks,
                 "added": added_records,
                 "head_seq": self.store.head_seq(),
                 "runner_pid": svc["runner_pid"],
@@ -1564,6 +1664,25 @@ class SwarmToolHandler:
                 w_dict["fork"] = str(fork_meta["source"])
             export_workers.append(w_dict)
 
+        export_tasks: list[dict[str, Any]] = []
+        if hasattr(self.store, "list_tasks"):
+            for t in self.store.list_tasks():
+                t_dict: dict[str, Any] = {
+                    "id": t.id,
+                    "title": t.title,
+                }
+                if t.description:
+                    t_dict["description"] = t.description
+                if t.assignee:
+                    t_dict["assignee"] = t.assignee
+                if t.verifier:
+                    t_dict["verifier"] = t.verifier
+                if t.channel and t.channel != "main":
+                    t_dict["channel"] = t.channel
+                if t.depends_on:
+                    t_dict["depends_on"] = list(t.depends_on)
+                export_tasks.append(t_dict)
+
         export_cfg: dict[str, Any] = {
             "title": self.store.get_title(),
             "quota_fallback": self.store.get_meta("quota_fallback") or "",
@@ -1571,6 +1690,7 @@ class SwarmToolHandler:
             "plan": self.store.get_plan(),
             "channels": export_channels,
             "workers": export_workers,
+            "tasks": export_tasks,
         }
         toml_str = dump_swarm_config_toml(export_cfg)
 
@@ -1594,6 +1714,301 @@ class SwarmToolHandler:
             "config": export_cfg,
             "toml": toml_str,
         }
+
+    @staticmethod
+    def _normalize_depends_on(raw_deps: Any) -> Optional[list[str]]:
+        if raw_deps is None:
+            return None
+        if isinstance(raw_deps, str):
+            return [p.strip() for p in raw_deps.split(",") if p.strip()]
+        if isinstance(raw_deps, (list, tuple)):
+            out: list[str] = []
+            for item in raw_deps:
+                if item is not None:
+                    cleaned = str(item).strip()
+                    if cleaned:
+                        out.append(cleaned)
+            return out
+        raise ValueError("Parameter 'depends_on' must be a list of task ID strings")
+
+    def _topo_order_config_tasks(self, task_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        specs = [s for s in task_specs if isinstance(s, dict)]
+        by_id: dict[str, dict[str, Any]] = {}
+        without_id: list[dict[str, Any]] = []
+        for s in specs:
+            raw_id = s.get("id")
+            tid = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else ""
+            if tid:
+                by_id[tid] = s
+            else:
+                without_id.append(s)
+
+        visiting: set[str] = set()
+        visited: set[str] = set()
+        ordered: list[dict[str, Any]] = []
+
+        def visit(tid: str) -> None:
+            if tid in visited:
+                return
+            if tid in visiting:
+                raise ValueError(f"Dependency cycle detected in [[tasks]] involving {tid!r}")
+            visiting.add(tid)
+            spec = by_id[tid]
+            deps = self._normalize_depends_on(spec.get("depends_on")) or []
+            for dep in deps:
+                if dep in by_id:
+                    visit(dep)
+            visiting.remove(tid)
+            visited.add(tid)
+            ordered.append(spec)
+
+        for tid in by_id:
+            visit(tid)
+        ordered.extend(without_id)
+        return ordered
+
+    def _dispatch_ready_tasks(self, auto_dispatch: bool = True) -> list[dict[str, Any]]:
+        if not auto_dispatch:
+            return []
+        from agent_swarm.runner import SwarmRunner
+
+        runner = SwarmRunner(self.store, repo_root=self.repo_root)
+        if not hasattr(runner, "dispatch_ready_tasks"):
+            return []
+        dispatched_msgs = runner.dispatch_ready_tasks()
+        if dispatched_msgs and self.auto_daemon and self._has_spawn_members():
+            self._ensure_runner_only()
+        return [m.to_dict() for m in dispatched_msgs]
+
+    def _action_task(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_op = str(args.get("op") or "list").strip().lower()
+        op_aliases = {"add": "create", "show": "get"}
+        op = op_aliases.get(raw_op, raw_op)
+        if op not in VALID_TASK_OPS:
+            raise ValueError(
+                f"Invalid task op {raw_op!r}; expected one of {', '.join(VALID_TASK_OPS)}"
+            )
+
+        raw_tid = (
+            args.get("task_id")
+            if args.get("task_id") is not None
+            else (args.get("id") if args.get("id") is not None else args.get("name"))
+        )
+        task_id: Optional[str] = (
+            str(raw_tid).strip() if raw_tid is not None and str(raw_tid).strip() else None
+        )
+        auto_dispatch = (
+            bool(args.get("auto_dispatch"))
+            if "auto_dispatch" in args and args.get("auto_dispatch") is not None
+            else True
+        )
+
+        if op == "create":
+            title = str(args.get("title") or args.get("task") or "").strip()
+            if not title:
+                raise ValueError("Parameter 'title' is required for task op='create'")
+            description = str(
+                args.get("description")
+                if args.get("description") is not None
+                else (args.get("brief") or "")
+            )
+            raw_assignee = args.get("assignee")
+            assignee = (
+                str(raw_assignee).strip().lstrip("@")
+                if raw_assignee is not None and str(raw_assignee).strip()
+                else None
+            )
+            raw_verifier = args.get("verifier")
+            verifier = (
+                str(raw_verifier).strip().lstrip("@")
+                if raw_verifier is not None and str(raw_verifier).strip()
+                else None
+            )
+            channel = str(args.get("channel") or "main").strip().lstrip("#") or "main"
+            if channel != "main":
+                self._ensure_channels_exist([channel])
+            depends_on = self._normalize_depends_on(args.get("depends_on")) or []
+
+            rec = self.store.create_task(
+                task_id=task_id,
+                title=title,
+                description=description,
+                assignee=assignee,
+                verifier=verifier,
+                channel=channel,
+                depends_on=depends_on,
+            )
+            dispatched: list[dict[str, Any]] = []
+            if auto_dispatch and rec.status == "pending" and rec.assignee:
+                dispatched = self._dispatch_ready_tasks(auto_dispatch=True)
+                refreshed = self.store.get_task(rec.id)
+                if refreshed is not None:
+                    rec = refreshed
+            return {
+                "ok": True,
+                "action": "task",
+                "op": "create",
+                "task": rec.to_dict(),
+                "dispatched": dispatched,
+            }
+
+        if op == "list":
+            st_filter = (
+                str(args.get("status")).strip().lower()
+                if args.get("status") is not None and str(args.get("status")).strip()
+                else None
+            )
+            as_filter = (
+                str(args.get("assignee")).strip().lstrip("@")
+                if args.get("assignee") is not None and str(args.get("assignee")).strip()
+                else None
+            )
+            records = self.store.list_tasks(status=st_filter, assignee=as_filter)
+            counts = self.store.build_task_graph().get("counts", {})
+            return {
+                "ok": True,
+                "action": "task",
+                "op": "list",
+                "tasks": [t.to_dict() for t in records],
+                "count": len(records),
+                "counts": counts,
+            }
+
+        if op == "get":
+            if not task_id:
+                raise ValueError("Parameter 'task_id' is required for task op='get'")
+            rec = self.store.get_task(task_id)
+            if rec is None:
+                raise ValueError(f"Unknown task: {task_id}")
+            return {
+                "ok": True,
+                "action": "task",
+                "op": "get",
+                "task": rec.to_dict(),
+            }
+
+        if op == "update":
+            if not task_id:
+                raise ValueError("Parameter 'task_id' is required for task op='update'")
+            fields: dict[str, Any] = {}
+            if "title" in args and args.get("title") is not None:
+                fields["title"] = str(args["title"]).strip()
+            if "description" in args and args.get("description") is not None:
+                fields["description"] = str(args["description"])
+            elif "brief" in args and args.get("brief") is not None:
+                fields["description"] = str(args["brief"])
+            if "status" in args and args.get("status") is not None:
+                fields["status"] = str(args["status"]).strip().lower()
+            if "assignee" in args:
+                raw_a = args.get("assignee")
+                fields["assignee"] = (
+                    str(raw_a).strip().lstrip("@")
+                    if raw_a is not None and str(raw_a).strip()
+                    else None
+                )
+            if "verifier" in args:
+                raw_v = args.get("verifier")
+                fields["verifier"] = (
+                    str(raw_v).strip().lstrip("@")
+                    if raw_v is not None and str(raw_v).strip()
+                    else None
+                )
+            if "channel" in args and args.get("channel") is not None:
+                ch_val = str(args["channel"]).strip().lstrip("#") or "main"
+                if ch_val != "main":
+                    self._ensure_channels_exist([ch_val])
+                fields["channel"] = ch_val
+            if "depends_on" in args and args.get("depends_on") is not None:
+                fields["depends_on"] = self._normalize_depends_on(args["depends_on"]) or []
+            if "result_seq" in args and args.get("result_seq") is not None:
+                fields["result_seq"] = int(args["result_seq"])
+            if "result_summary" in args and args.get("result_summary") is not None:
+                fields["result_summary"] = str(args["result_summary"])
+            elif "summary" in args and args.get("summary") is not None:
+                fields["result_summary"] = str(args["summary"])
+
+            updated_rec, unblocked = self.store.update_task(task_id, **fields)
+            dispatched = self._dispatch_ready_tasks(auto_dispatch=auto_dispatch)
+            refreshed = self.store.get_task(task_id)
+            if refreshed is not None:
+                updated_rec = refreshed
+            return {
+                "ok": True,
+                "action": "task",
+                "op": "update",
+                "task": updated_rec.to_dict(),
+                "newly_unblocked": [u.to_dict() for u in unblocked],
+                "dispatched": dispatched,
+            }
+
+        if op in ("done", "fail", "cancel"):
+            if not task_id:
+                raise ValueError(f"Parameter 'task_id' is required for task op={op!r}")
+            status_map = {"done": "done", "fail": "failed", "cancel": "cancelled"}
+            fields = {"status": status_map[op]}
+            raw_summary = (
+                args.get("summary")
+                if args.get("summary") is not None
+                else (
+                    args.get("result_summary")
+                    if args.get("result_summary") is not None
+                    else args.get("brief")
+                )
+            )
+            if raw_summary is not None:
+                fields["result_summary"] = str(raw_summary)
+            if args.get("result_seq") is not None:
+                fields["result_seq"] = int(args["result_seq"])
+
+            updated_rec, unblocked = self.store.update_task(task_id, **fields)
+            dispatched = (
+                self._dispatch_ready_tasks(auto_dispatch=True)
+                if (op == "done" and auto_dispatch)
+                else []
+            )
+            return {
+                "ok": True,
+                "action": "task",
+                "op": op,
+                "task": updated_rec.to_dict(),
+                "newly_unblocked": [u.to_dict() for u in unblocked],
+                "dispatched": dispatched,
+            }
+
+        if op == "delete":
+            if not task_id:
+                raise ValueError("Parameter 'task_id' is required for task op='delete'")
+            deleted = self.store.delete_task(task_id)
+            if not deleted:
+                raise ValueError(f"Unknown task: {task_id}")
+            return {
+                "ok": True,
+                "action": "task",
+                "op": "delete",
+                "task_id": task_id,
+                "deleted": True,
+            }
+
+        if op == "graph":
+            graph = self.store.build_task_graph()
+            return {
+                "ok": True,
+                "action": "task",
+                "op": "graph",
+                **graph,
+            }
+
+        if op == "dispatch":
+            dispatched = self._dispatch_ready_tasks(auto_dispatch=True)
+            return {
+                "ok": True,
+                "action": "task",
+                "op": "dispatch",
+                "dispatched": dispatched,
+                "count": len(dispatched),
+            }
+
+        raise ValueError(f"Unsupported task op: {op}")
 
     def _unique_member_name(self, base_name: str) -> str:
         if self.store.get_member(base_name) is None:

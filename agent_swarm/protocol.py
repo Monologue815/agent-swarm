@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,20 @@ VALID_STATUSES = ("waiting", "working", "stopped", "killed")
 VALID_MODES = ("spawn", "external")
 VALID_DRIVERS = ("codex", "claude", "gemini", "command", "mock", "external")
 VALID_WORKSPACE_MODES = ("inherit", "worktree", "branch")
+VALID_TASK_STATUSES = (
+    "pending",
+    "blocked",
+    "in_progress",
+    "review",
+    "done",
+    "failed",
+    "cancelled",
+)
 PRIVILEGED_VIEWERS = ("coordinator", "monitor", "narrator", "human")
 WAKE_ALL_CHANNEL_VIEWERS = ("coordinator", "monitor", "narrator")
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+_TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _CHANNEL_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@#([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEMBER_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEDIA_LINE_RE = re.compile(r"(?:^|[\s>*(\[-])(screenshot|artifact):\s*(.+)$", re.IGNORECASE)
@@ -63,6 +74,15 @@ def validate_channel_name(name: str) -> str:
             f"Invalid channel name {name!r}: must match lowercase [a-z0-9][a-z0-9_-]{{0,23}}"
         )
     return normalized
+
+
+def validate_task_id(task_id: str) -> str:
+    """Validate a DAG task identifier (lowercase [a-z0-9][a-z0-9_-]{0,31})."""
+    if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id):
+        raise ValueError(
+            f"Invalid task_id {task_id!r}: must match lowercase [a-z0-9][a-z0-9_-]{{0,31}}"
+        )
+    return task_id
 
 
 def parse_mentions(text: str) -> tuple[list[str], list[str], bool]:
@@ -231,6 +251,46 @@ class ChannelRecord:
             "archived": bool(self.archived),
             "subscribers": list(self.subscribers),
             "created_at": self.created_at,
+        }
+
+
+def _epoch_to_iso(ts: Union[float, int, str]) -> str:
+    if isinstance(ts, str):
+        return ts
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+@dataclass
+class TaskRecord:
+    id: str
+    title: str
+    description: str = ""
+    status: str = "pending"
+    assignee: Optional[str] = None
+    verifier: Optional[str] = None
+    channel: str = "main"
+    depends_on: list[str] = field(default_factory=list)
+    dispatched: bool = False
+    result_seq: Optional[int] = None
+    result_summary: str = ""
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "description": self.description,
+            "status": self.status,
+            "assignee": self.assignee,
+            "verifier": self.verifier,
+            "channel": self.channel,
+            "depends_on": list(self.depends_on),
+            "dispatched": bool(self.dispatched),
+            "result_seq": self.result_seq,
+            "result_summary": self.result_summary,
+            "created_at": _epoch_to_iso(self.created_at),
+            "updated_at": _epoch_to_iso(self.updated_at),
         }
 
 
@@ -737,6 +797,99 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    raw_tasks = raw.get("tasks", sec.get("tasks", []))
+    if raw_tasks is None:
+        raw_tasks = []
+    if not isinstance(raw_tasks, list):
+        raise ValueError("'tasks' must be an array of tables")
+    tasks: list[dict[str, Any]] = []
+    seen_task_ids: set[str] = set()
+    auto_idx = 1
+    for idx, t_item in enumerate(raw_tasks):
+        t_obj = t_item.to_dict() if isinstance(t_item, TaskRecord) else t_item
+        if not isinstance(t_obj, dict):
+            raise ValueError(f"tasks[{idx}] must be a table")
+        raw_tid = t_obj.get("id")
+        if raw_tid is None or (isinstance(raw_tid, str) and not raw_tid.strip()):
+            while f"t-{auto_idx}" in seen_task_ids:
+                auto_idx += 1
+            tid = f"t-{auto_idx}"
+            auto_idx += 1
+        else:
+            tid = validate_task_id(raw_tid.strip() if isinstance(raw_tid, str) else raw_tid)
+        if tid in seen_task_ids:
+            raise ValueError(f"Duplicate task id {tid!r} in config")
+        seen_task_ids.add(tid)
+
+        t_title = t_obj.get("title", "")
+        if not isinstance(t_title, str) or not t_title.strip():
+            raise ValueError(f"tasks[{idx}].title must be a non-empty string")
+
+        t_desc = t_obj.get("description", "")
+        if t_desc is not None and not isinstance(t_desc, str):
+            raise ValueError(f"tasks[{idx}].description must be a string")
+
+        t_assignee_raw = t_obj.get("assignee")
+        if t_assignee_raw is not None and not isinstance(t_assignee_raw, str):
+            raise ValueError(f"tasks[{idx}].assignee must be a string")
+        t_assignee = (
+            validate_member_name(t_assignee_raw.strip())
+            if isinstance(t_assignee_raw, str) and t_assignee_raw.strip()
+            else None
+        )
+
+        t_verifier_raw = t_obj.get("verifier")
+        if t_verifier_raw is not None and not isinstance(t_verifier_raw, str):
+            raise ValueError(f"tasks[{idx}].verifier must be a string")
+        if isinstance(t_verifier_raw, str) and t_verifier_raw.strip():
+            v_clean = t_verifier_raw.strip()
+            t_verifier: Optional[str] = (
+                "coordinator" if v_clean == "coordinator" else validate_member_name(v_clean)
+            )
+        else:
+            t_verifier = None
+
+        t_ch_raw = t_obj.get("channel") or "main"
+        t_channel = validate_channel_name(t_ch_raw)
+
+        t_deps_raw = t_obj.get("depends_on", [])
+        if t_deps_raw is None:
+            t_deps_raw = []
+        if not isinstance(t_deps_raw, list):
+            raise ValueError(f"tasks[{idx}].depends_on must be a list of task IDs")
+        t_deps: list[str] = []
+        for dep in t_deps_raw:
+            dep_id = validate_task_id(dep.strip() if isinstance(dep, str) else dep)
+            if dep_id == tid:
+                raise ValueError(f"Task {tid!r} cannot depend on itself (dependency cycle)")
+            if dep_id not in t_deps:
+                t_deps.append(dep_id)
+
+        tasks.append(
+            {
+                "id": tid,
+                "title": t_title.strip(),
+                "description": str(t_desc or ""),
+                "assignee": t_assignee,
+                "verifier": t_verifier,
+                "channel": t_channel,
+                "depends_on": t_deps,
+            }
+        )
+
+    # Check cycle freedom across tasks defined in config
+    cfg_adj: dict[str, list[str]] = {t["id"]: list(t["depends_on"]) for t in tasks}
+    for start_id in cfg_adj:
+        stack = list(cfg_adj[start_id])
+        visited: set[str] = set()
+        while stack:
+            curr = stack.pop()
+            if curr == start_id:
+                raise ValueError(f"Dependency cycle detected in config tasks involving {start_id!r}")
+            if curr not in visited and curr in cfg_adj:
+                visited.add(curr)
+                stack.extend(cfg_adj[curr])
+
     return {
         "title": title,
         "quota_fallback": quota_fallback,
@@ -744,6 +897,7 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
         "plan": plan,
         "channels": channels,
         "workers": workers,
+        "tasks": tasks,
     }
 
 
@@ -913,6 +1067,23 @@ def dump_swarm_config_toml(config: dict[str, Any]) -> str:
         if w.get("fork"):
             lines.append(f"fork = {_format_toml_basic_string(w['fork'])}")
         lines.append(f"brief = {_format_toml_multiline_or_basic(w.get('brief', ''))}")
+        lines.append("")
+
+    for t in norm.get("tasks", []):
+        lines.append("[[tasks]]")
+        lines.append(f"id = {_format_toml_basic_string(t['id'])}")
+        lines.append(f"title = {_format_toml_basic_string(t['title'])}")
+        if t.get("assignee"):
+            lines.append(f"assignee = {_format_toml_basic_string(t['assignee'])}")
+        if t.get("verifier"):
+            lines.append(f"verifier = {_format_toml_basic_string(t['verifier'])}")
+        lines.append(f"channel = {_format_toml_basic_string(t.get('channel', 'main'))}")
+        if t.get("depends_on"):
+            lines.append(f"depends_on = {_format_toml_value(t['depends_on'])}")
+        if t.get("description"):
+            lines.append(
+                f"description = {_format_toml_multiline_or_basic(t.get('description', ''))}"
+            )
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

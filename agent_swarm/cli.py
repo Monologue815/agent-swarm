@@ -1039,6 +1039,65 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow overwriting an existing swarm.toml file on init or export.",
     )
 
+    # task
+    p_task = sub.add_parser(
+        "task",
+        parents=[common],
+        help="Manage structured DAG tasks (add, list, show, update, done, fail, cancel, delete, graph, dispatch).",
+    )
+    p_task.add_argument(
+        "op",
+        nargs="?",
+        choices=[
+            "add",
+            "create",
+            "list",
+            "show",
+            "get",
+            "update",
+            "done",
+            "fail",
+            "cancel",
+            "delete",
+            "graph",
+            "dispatch",
+        ],
+        default="list",
+        help="Task operation.",
+    )
+    p_task.add_argument(
+        "target_arg",
+        nargs="?",
+        default=None,
+        help="Task title (for 'add'/'create') or task ID (for 'show'/'update'/'done'/'fail'/'cancel'/'delete').",
+    )
+    p_task.add_argument("--id", dest="task_id", default=None, help="Explicit task ID (e.g. t-1 or build-api).")
+    p_task.add_argument("--title", default=None, help="Task title.")
+    p_task.add_argument(
+        "--desc",
+        "--description",
+        dest="description",
+        default=None,
+        help="Detailed task instructions.",
+    )
+    p_task.add_argument("--assignee", default=None, help="Assigned worker name.")
+    p_task.add_argument("--verifier", default=None, help="Optional verifier worker name.")
+    p_task.add_argument("--channel", "-c", default=None, help="Target channel (default: main).")
+    p_task.add_argument(
+        "--depends-on",
+        dest="depends_on",
+        action="append",
+        default=None,
+        help="Upstream task IDs (comma-separated or repeatable: --depends-on t-1,t-2).",
+    )
+    p_task.add_argument("--status", default=None, help="Status filter (for list) or new status (for update).")
+    p_task.add_argument("--summary", default=None, help="Completion or failure summary (for done/fail/cancel).")
+    p_task.add_argument(
+        "--no-dispatch",
+        action="store_true",
+        help="Create/update task without auto-dispatching ready tasks onto the board.",
+    )
+
     return parser
 
 
@@ -2113,6 +2172,184 @@ def _cmd_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _flatten_csv_items(raw_items: Optional[list[str]]) -> list[str]:
+    if not raw_items:
+        return []
+    out: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+    return out
+
+
+def _cmd_task(args: argparse.Namespace) -> int:
+    raw_op = str(args.op or "list").strip().lower()
+    op_map = {"add": "create", "show": "get"}
+    op = op_map.get(raw_op, raw_op)
+
+    may_dispatch = op in ("create", "update", "done", "dispatch") and not bool(args.no_dispatch)
+    _, handler, _ = _build_context(
+        args,
+        auto_daemon=None if may_dispatch else False,
+        auto_web=False,
+    )
+
+    tool_args: dict[str, Any] = {
+        "action": "task",
+        "op": op,
+        "auto_dispatch": not bool(args.no_dispatch),
+    }
+
+    deps = _flatten_csv_items(args.depends_on)
+
+    if op == "create":
+        title = args.title if args.title is not None else args.target_arg
+        if title is not None:
+            tool_args["title"] = title
+        if args.task_id:
+            tool_args["task_id"] = args.task_id
+        if args.description is not None:
+            tool_args["description"] = args.description
+        if args.assignee is not None:
+            tool_args["assignee"] = args.assignee
+        if args.verifier is not None:
+            tool_args["verifier"] = args.verifier
+        if args.channel is not None:
+            tool_args["channel"] = args.channel
+        if deps:
+            tool_args["depends_on"] = deps
+    elif op == "list":
+        if args.status:
+            tool_args["status"] = args.status
+        if args.assignee:
+            tool_args["assignee"] = args.assignee
+    elif op in ("get", "delete", "done", "fail", "cancel", "update"):
+        tid = args.task_id or args.target_arg
+        if tid:
+            tool_args["task_id"] = tid
+        if args.summary is not None:
+            tool_args["summary"] = args.summary
+        if op == "update":
+            if args.title is not None:
+                tool_args["title"] = args.title
+            if args.description is not None:
+                tool_args["description"] = args.description
+            if args.status is not None:
+                tool_args["status"] = args.status
+            if args.assignee is not None:
+                tool_args["assignee"] = args.assignee
+            if args.verifier is not None:
+                tool_args["verifier"] = args.verifier
+            if args.channel is not None:
+                tool_args["channel"] = args.channel
+            if args.depends_on is not None:
+                tool_args["depends_on"] = deps
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    if op == "create":
+        t = res["task"]
+        deps_str = ",".join(t.get("depends_on") or []) or "-"
+        print(
+            f"Created task {t['id']} [{t['status']}]: {t['title']} "
+            f"(assignee={t.get('assignee') or '-'}, depends_on={deps_str})"
+        )
+        for dm in res.get("dispatched") or []:
+            print("Dispatched: " + _format_message_line(dm))
+        return 0
+
+    if op == "list":
+        tasks = res.get("tasks") or []
+        if not tasks:
+            print("(no tasks)")
+            return 0
+        rows: list[list[str]] = []
+        for t in tasks:
+            rows.append(
+                [
+                    str(t.get("id") or ""),
+                    str(t.get("status") or ""),
+                    f"@{t['assignee']}" if t.get("assignee") else "-",
+                    f"@{t['verifier']}" if t.get("verifier") else "-",
+                    ",".join(t.get("depends_on") or []) or "-",
+                    f"#{t['result_seq']}" if t.get("result_seq") is not None else "-",
+                    str(t.get("title") or ""),
+                ]
+            )
+        print(_format_table(["ID", "STATUS", "ASSIGNEE", "VERIFIER", "DEPENDS_ON", "SEQ", "TITLE"], rows))
+        return 0
+
+    if op == "get":
+        t = res["task"]
+        print(f"Task:        {t['id']}")
+        print(f"Title:       {t['title']}")
+        print(f"Status:      {t['status']}")
+        print(f"Assignee:    {('@' + t['assignee']) if t.get('assignee') else '-'}")
+        print(f"Verifier:    {('@' + t['verifier']) if t.get('verifier') else '-'}")
+        print(f"Channel:     #{t.get('channel') or 'main'}")
+        print(f"Depends On:  {', '.join(t.get('depends_on') or []) or '(none)'}")
+        print(f"Dispatched:  {'yes' if t.get('dispatched') else 'no'}")
+        if t.get("result_seq") is not None:
+            print(f"Result Seq:  #{t['result_seq']}")
+        if t.get("result_summary"):
+            print(f"Summary:     {t['result_summary']}")
+        if t.get("description"):
+            print(f"\nDescription:\n{t['description']}")
+        return 0
+
+    if op in ("update", "done", "fail", "cancel"):
+        t = res["task"]
+        print(f"Task {t['id']} -> [{t['status']}]: {t['title']}")
+        unblocked = res.get("newly_unblocked") or []
+        if unblocked:
+            ub_ids = ", ".join(u["id"] for u in unblocked)
+            print(f"Unblocked downstream task(s): {ub_ids}")
+        for dm in res.get("dispatched") or []:
+            print("Dispatched: " + _format_message_line(dm))
+        return 0
+
+    if op == "delete":
+        print(f"Deleted task {res['task_id']}.")
+        return 0
+
+    if op == "dispatch":
+        dispatched = res.get("dispatched") or []
+        if not dispatched:
+            print("No ready pending tasks to dispatch.")
+        else:
+            for dm in dispatched:
+                print("Dispatched: " + _format_message_line(dm))
+        return 0
+
+    if op == "graph":
+        tasks = res.get("tasks") or []
+        layers = res.get("layers") or []
+        if not tasks:
+            print("(empty task graph)")
+            return 0
+        by_id = {str(t["id"]): t for t in tasks}
+        parts: list[str] = []
+        for idx, layer_ids in enumerate(layers):
+            entries: list[str] = []
+            for tid in layer_ids:
+                t = by_id.get(str(tid), {"id": tid, "status": "?", "title": ""})
+                who = f" @{t['assignee']}" if t.get("assignee") else ""
+                deps_list = t.get("depends_on") or []
+                dep_note = f" <- [{','.join(deps_list)}]" if deps_list else ""
+                entries.append(f"{tid}[{t.get('status', '?')}{who}]{dep_note}: {t.get('title', '')}")
+            prefix = "-> " if idx > 0 else "   "
+            parts.append(f"{prefix}Layer {idx}: " + " | ".join(entries))
+        print("\n".join(parts))
+        return 0
+
+    return 0
+
+
 # ----------------------------------------------------------------------
 # Entrypoint
 # ----------------------------------------------------------------------
@@ -2164,6 +2401,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "install": _cmd_install,
         "doctor": _cmd_doctor,
         "config": _cmd_config,
+        "task": _cmd_task,
     }
 
     fn = dispatch.get(args.subcommand)

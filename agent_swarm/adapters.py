@@ -77,9 +77,10 @@ _TARGET_DIRECTIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _NATURAL_TARGET_RE = re.compile(
-    r"(?:report(?:\s+back)?\s+to|handoff\s+to|notify|post(?:\s+to)?)\s+@([a-z0-9][a-z0-9_-]{0,23})",
+    r"(?:report(?:\s+back)?\s+to|handoff\s+to|notify|post(?:\s+to)?)\s+[`\"']*@([a-z0-9][a-z0-9_-]{0,23})",
     re.IGNORECASE,
 )
+_TASK_TAG_RE = re.compile(r"\[task:([a-z0-9][a-z0-9_-]{0,31})\]", re.IGNORECASE)
 
 ProcessStartCallback = Callable[[subprocess.Popen[Any]], None]
 
@@ -211,6 +212,7 @@ def build_worker_prompt(
             "- Do NOT send greetings or 'acknowledged' messages; execute the requested work and post concrete results.",
             "- Reference earlier messages by sequence number (e.g. #3) and use read_board(seqs=[3]) / `agent-swarm read --seq 3` instead of re-quoting.",
             "- When capturing UI screenshots or saved reports, include `Screenshot: <path> | <caption>` (or `Artifact: <path> | <caption>`) on its own line in your post.",
+            "- When an unread message contains `[task:<id>]`, include `[task:<id>]` in your `[done]` handoff post (e.g. \"@verifier [done] [task:t-1] <summary>\").",
             f'- Start your final deliverable post with [done] right after the @mention (e.g. "@verifier [done] <summary>" or "@coordinator [done] <summary>").',
         ]
     )
@@ -1247,11 +1249,24 @@ class MockAdapter(BaseAdapter):
         combined_text: str,
         unread: List[MessageRecord],
         store: Optional[SwarmStore],
+        task_ids: Optional[Sequence[str]] = None,
     ) -> str:
         for match in _TARGET_DIRECTIVE_RE.finditer(combined_text):
             candidate = match.group(1).lower()
             if candidate not in (member.name, "all"):
                 return candidate
+
+        if task_ids and store is not None and hasattr(store, "get_task"):
+            for tid in task_ids:
+                task = store.get_task(tid)
+                if task is None:
+                    continue
+                if task.verifier == member.name:
+                    return "coordinator"
+                if task.assignee == member.name:
+                    if task.verifier and task.verifier != member.name:
+                        return task.verifier
+                    return "coordinator"
 
         for match in _NATURAL_TARGET_RE.finditer(combined_text):
             candidate = match.group(1).lower()
@@ -1389,27 +1404,47 @@ class MockAdapter(BaseAdapter):
                 else:
                     screenshot_lines.append(f"Screenshot: {sc_path}")
 
+        task_ids: List[str] = []
+        task_scan_texts = [m.text for m in unread] if unread else [combined]
+        for chunk in task_scan_texts:
+            for t_match in _TASK_TAG_RE.finditer(chunk):
+                tid = t_match.group(1).lower()
+                if tid not in task_ids:
+                    task_ids.append(tid)
+        task_prefix = (" ".join(f"[task:{tid}]" for tid in task_ids) + " ") if task_ids else ""
+
         seq_refs = ", ".join(f"#{m.seq}" for m in unread) if unread else "brief"
         actions: List[str] = []
         if written_files:
             actions.append(f"wrote {', '.join(written_files)}")
 
         if member.name == "coordinator":
-            reply_text = f"[done] coordinator: synthesized {seq_refs}"
+            reply_text = f"[done] {task_prefix}coordinator: synthesized {seq_refs}"
         else:
-            target = self._select_target(member, combined, unread, store)
-            is_verifier = member.name == "verifier" or member.name.startswith("verifier-")
+            target = self._select_target(member, combined, unread, store, task_ids=task_ids)
+            is_task_verifier = False
+            if task_ids and store is not None and hasattr(store, "get_task"):
+                is_task_verifier = any(
+                    (store.get_task(tid) is not None and store.get_task(tid).verifier == member.name)
+                    for tid in task_ids
+                )
+            is_verifier = (
+                is_task_verifier
+                or member.name == "verifier"
+                or member.name.startswith("verifier-")
+            )
             if is_verifier:
                 senders = ", ".join(sorted({m.sender for m in unread if m.sender != member.name})) or "peers"
                 actions.append(f"verified deliverables from {senders} ({seq_refs})")
             else:
                 snippet_src = unread[-1].text if unread else (member.brief or "task")
-                clean_snippet = re.sub(r"@[a-zA-Z0-9_#-]+", "", snippet_src).strip()
+                clean_snippet = re.sub(r"@[a-zA-Z0-9_#-]+", "", snippet_src)
+                clean_snippet = _TASK_TAG_RE.sub("", clean_snippet).strip()
                 clean_snippet = " ".join(clean_snippet.split())
                 if len(clean_snippet) > 80:
                     clean_snippet = clean_snippet[:77] + "..."
                 actions.append(f"completed {seq_refs}" + (f" ({clean_snippet})" if clean_snippet else ""))
-            reply_text = f"@{target} [done] {member.name}: {'; '.join(actions)}"
+            reply_text = f"@{target} [done] {task_prefix}{member.name}: {'; '.join(actions)}"
 
         if screenshot_lines:
             reply_text = reply_text + "\n" + "\n".join(screenshot_lines)

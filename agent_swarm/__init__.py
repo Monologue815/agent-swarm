@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -18,6 +18,8 @@ __all__ = [
     "SwarmToolHandler",
     "SwarmWebServer",
     "TOOL_SCHEMAS",
+    "TaskRecord",
+    "VALID_TASK_STATUSES",
     "WorkspaceManager",
     "build_gui_safe_path",
     "dump_swarm_config_toml",
@@ -35,6 +37,7 @@ __all__ = [
     "run_environment_diagnostics",
     "send_desktop_notification",
     "validate_member_name",
+    "validate_task_id",
 ]
 
 
@@ -43,6 +46,8 @@ def __getattr__(name: str) -> Any:
         "ChannelRecord",
         "MemberRecord",
         "MessageRecord",
+        "TaskRecord",
+        "VALID_TASK_STATUSES",
         "dump_swarm_config_toml",
         "load_swarm_config",
         "parse_mentions",
@@ -52,6 +57,7 @@ def __getattr__(name: str) -> Any:
         "render_swarm_config_template",
         "resolve_db_path",
         "validate_member_name",
+        "validate_task_id",
     ):
         from agent_swarm import protocol
 

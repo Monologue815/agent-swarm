@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -13,7 +14,7 @@ import time
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from agent_swarm.adapters import (
     PACKAGE_ROOT,
@@ -30,6 +31,13 @@ from agent_swarm.protocol import (
     resolve_db_path,
 )
 from agent_swarm.store import SwarmStore
+
+if TYPE_CHECKING:
+    from agent_swarm.protocol import TaskRecord
+
+_TASK_TAG_RE = re.compile(r"\[task:([a-z0-9][a-z0-9_-]{0,31})\]", re.IGNORECASE)
+_DONE_TAG_RE = re.compile(r"\[done\]", re.IGNORECASE)
+_INLINE_CODE_RE = re.compile(r"`[^`]*`")
 
 
 def _infer_repo_root(db_path: Path) -> Path:
@@ -556,6 +564,7 @@ class SwarmRunner:
         self.stall_timeout: float = _resolve_stall_timeout(stall_timeout)
 
         self._lock = threading.Lock()
+        self._task_lock = threading.Lock()
         self._executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="swarm-worker",
@@ -843,8 +852,107 @@ class SwarmRunner:
             channel="main",
         )
 
+    def sync_tasks_from_board(self) -> List[TaskRecord]:
+        """Synchronizes structured DAG task completion/review states from [done] [task:<id>] board posts."""
+        if not hasattr(self.store, "get_task") or not hasattr(self.store, "update_task"):
+            return []
+
+        with self._task_lock:
+            raw_cursor = self.store.get_meta("task_sync_cursor") or "0"
+            cursor = int(raw_cursor) if raw_cursor.isdigit() else 0
+            msgs = self.store.read_messages(since=cursor, channel="*", limit=500)
+            if not msgs:
+                return []
+
+            max_seen = cursor
+            progressed: List[TaskRecord] = []
+            seen_ids: set[str] = set()
+
+            for msg in msgs:
+                if msg.seq > max_seen:
+                    max_seen = msg.seq
+                unquoted_text = _INLINE_CODE_RE.sub("", msg.text)
+                if not _DONE_TAG_RE.search(unquoted_text):
+                    continue
+                tids = list(
+                    dict.fromkeys(m.group(1).lower() for m in _TASK_TAG_RE.finditer(unquoted_text))
+                )
+                if not tids:
+                    continue
+
+                summary = " ".join(msg.text.strip().split())[:240]
+                for tid in tids:
+                    task = self.store.get_task(tid)
+                    if task is None or task.status in ("done", "cancelled"):
+                        continue
+
+                    if task.verifier and msg.sender == task.assignee and task.verifier != task.assignee:
+                        if task.status != "review" or task.result_seq != msg.seq:
+                            self.store.update_task(
+                                tid,
+                                status="review",
+                                result_seq=msg.seq,
+                                result_summary=summary,
+                            )
+                        continue
+
+                    if (not task.verifier and msg.sender in (task.assignee, "coordinator")) or (
+                        task.verifier and msg.sender in (task.verifier, "coordinator")
+                    ):
+                        updated, unblocked = self.store.update_task(
+                            tid,
+                            status="done",
+                            result_seq=msg.seq,
+                            result_summary=summary,
+                        )
+                        for item in [updated, *unblocked]:
+                            if item.id not in seen_ids:
+                                seen_ids.add(item.id)
+                                progressed.append(item)
+
+            self.store.set_meta("task_sync_cursor", str(max_seen))
+            return progressed
+
+    def dispatch_ready_tasks(self) -> List[MessageRecord]:
+        """Atomically claims pending assigned DAG tasks and posts their @assignee wakeup briefs."""
+        if not hasattr(self.store, "claim_ready_tasks"):
+            return []
+
+        with self._task_lock:
+            claimed = self.store.claim_ready_tasks()
+            posted: List[MessageRecord] = []
+            for task in claimed:
+                dep_parts: List[str] = []
+                for dep_id in (task.depends_on or []):
+                    dep_task = self.store.get_task(dep_id)
+                    if dep_task is not None and dep_task.result_seq is not None:
+                        dep_parts.append(f"{dep_id} (#{dep_task.result_seq})")
+                    else:
+                        dep_parts.append(dep_id)
+                upstream_line = f"Upstream ready: {', '.join(dep_parts)}" if dep_parts else ""
+                handoff_peer = task.verifier if task.verifier else "coordinator"
+
+                lines = [f"@{task.assignee} [task:{task.id}] {task.title}"]
+                if task.description:
+                    lines.append(task.description)
+                if upstream_line:
+                    lines.append(upstream_line)
+                lines.append(
+                    f"When complete, tag `{handoff_peer}` (prefix with `@`) and start with `[done] [task:{task.id}] <summary>`."
+                )
+                dispatch_text = "\n".join(lines)
+                target_channel = task.channel or "main"
+                try:
+                    msg = self.store.post_message("coordinator", dispatch_text, channel=target_channel)
+                except ValueError:
+                    msg = self.store.post_message("coordinator", dispatch_text, channel="main")
+                posted.append(msg)
+            return posted
+
     def tick_once(self, wait: bool = True) -> int:
         self._prune_completed_futures()
+        self.sync_tasks_from_board()
+        self.dispatch_ready_tasks()
         executor = self._ensure_executor()
         dispatched = 0
 
@@ -882,6 +990,8 @@ class SwarmRunner:
             if pending:
                 concurrent.futures.wait(pending)
             self._prune_completed_futures()
+            self.sync_tasks_from_board()
+            self.dispatch_ready_tasks()
 
         return dispatched
 

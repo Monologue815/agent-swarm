@@ -367,6 +367,66 @@ class TestSwarmWebServer(unittest.TestCase):
         self.assertTrue(ok_resp.get("ok", True))
         self.assertIsNotNone(self.store.get_member("web-cfg-worker"))
 
+    def test_v050_tasks_dag_api_and_cycle_validation(self) -> None:
+        # 1. Create upstream & dependent downstream task via POST /api/tasks
+        s1, r1 = self._post_json(
+            "/api/tasks",
+            {"op": "create", "task_id": "web-t1", "title": "Upstream spec", "auto_dispatch": False},
+        )
+        self.assertIn(s1, (200, 201), f"Create web-t1 failed: {r1}")
+
+        s2, r2 = self._post_json(
+            "/api/tasks",
+            {
+                "op": "create",
+                "task_id": "web-t2",
+                "title": "Downstream UI",
+                "depends_on": ["web-t1"],
+                "auto_dispatch": False,
+            },
+        )
+        self.assertIn(s2, (200, 201), f"Create web-t2 failed: {r2}")
+        self.assertEqual(r2["task"]["status"], "blocked")
+
+        # 2. Missing dependency & cycle attempts return 400
+        s_missing, _ = self._post_json(
+            "/api/tasks",
+            {"op": "create", "task_id": "web-bad", "title": "Bad dep", "depends_on": ["no-such-task"]},
+        )
+        self.assertEqual(s_missing, 400)
+
+        s_cycle, _ = self._post_json(
+            "/api/tasks",
+            {"op": "update", "task_id": "web-t1", "depends_on": ["web-t2"]},
+        )
+        self.assertEqual(s_cycle, 400)
+
+        # 3. GET /api/tasks & GET /api/state task_counts
+        g_status, _, raw_tasks = self._get("/api/tasks")
+        self.assertEqual(g_status, 200)
+        graph = json.loads(raw_tasks.decode("utf-8"))
+        self.assertTrue(graph["ok"])
+        self.assertEqual(len(graph["tasks"]), 2)
+        self.assertEqual(graph["counts"].get("blocked"), 1)
+
+        # 4. Mark web-t1 done -> confirms web-t2 unblocks in /api/tasks & /api/state
+        sd, rd = self._post_json(
+            "/api/tasks",
+            {"op": "done", "task_id": "web-t1", "summary": "Spec approved", "auto_dispatch": False},
+        )
+        self.assertEqual(sd, 200, f"Mark done failed: {rd}")
+
+        _, _, raw_after = self._get("/api/tasks")
+        after_graph = json.loads(raw_after.decode("utf-8"))
+        by_id = {t["id"]: t for t in after_graph["tasks"]}
+        self.assertEqual(by_id["web-t1"]["status"], "done")
+        self.assertEqual(by_id["web-t2"]["status"], "pending")
+
+        _, _, raw_state = self._get("/api/state")
+        state = json.loads(raw_state.decode("utf-8"))
+        self.assertIn("task_counts", state)
+        self.assertEqual(state["task_counts"].get("done"), 1)
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         try:
