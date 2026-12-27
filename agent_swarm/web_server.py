@@ -64,6 +64,27 @@ def _to_dict(obj: Any) -> Dict[str, Any]:
     return dict(vars(obj))
 
 
+def _get_version() -> str:
+    try:
+        import agent_swarm
+
+        ver = getattr(agent_swarm, "__version__", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except Exception:
+        pass
+    return "1.0.0"
+
+
+def _close_store_quietly(store: Any) -> None:
+    close_fn = getattr(store, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
 def _resolve_repo_root(store: SwarmStore, member: Optional[Any] = None) -> Path:
     """Resolve git workspace root for worktree inspection, merges, and tool handlers."""
     ws_meta = store.get_meta("workspace_root") or store.get_meta("repo_root")
@@ -157,6 +178,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
     policies = _safe_list_policies(store)
     scope_collisions = _safe_scope_collisions(store)
     return {
+        "version": _get_version(),
         "title": store.get_title(),
         "db_path": str(store.db_path),
         "head_seq": store.head_seq(),
@@ -203,6 +225,11 @@ class _SwarmThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, server_address: Any, RequestHandlerClass: Any) -> None:
+        self._active_handler_threads: Set[threading.Thread] = set()
+        self._threads_lock = threading.Lock()
+        super().__init__(server_address, RequestHandlerClass)
+
     def server_bind(self) -> None:
         # Bypass HTTPServer.server_bind()'s socket.getfqdn() reverse-DNS lookup,
         # which can stall 30s on macOS mDNS / CI runners when binding 127.0.0.1.
@@ -210,6 +237,25 @@ class _SwarmThreadingHTTPServer(ThreadingHTTPServer):
         host, port = self.server_address[:2]
         self.server_name = str(host)
         self.server_port = int(port)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        current = threading.current_thread()
+        with self._threads_lock:
+            self._active_handler_threads.add(current)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._threads_lock:
+                self._active_handler_threads.discard(current)
+
+    def join_handler_threads(self, timeout: float = 0.6) -> None:
+        deadline = time.monotonic() + timeout
+        with self._threads_lock:
+            active = list(self._active_handler_threads)
+        for t in active:
+            if t is not threading.current_thread() and t.is_alive():
+                remaining = max(0.01, deadline - time.monotonic())
+                t.join(timeout=remaining)
 
 
 class SwarmWebServer:
@@ -366,6 +412,11 @@ class SwarmWebServer:
                 self._httpd.server_close()
             except Exception:
                 pass
+
+        try:
+            self._httpd.join_handler_threads(timeout=0.6)
+        except Exception:
+            pass
 
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
@@ -668,6 +719,7 @@ class SwarmWebServer:
                     200,
                     {
                         "ok": True,
+                        "version": _get_version(),
                         "pid": os.getpid(),
                         "title": store.get_title(),
                         "head_seq": store.head_seq(),
@@ -681,6 +733,7 @@ class SwarmWebServer:
                     200,
                     {
                         "ok": True,
+                        "version": _get_version(),
                         "transport": "streamable-http",
                         "protocol": "mcp",
                         "server": "agent-swarm",
@@ -2055,76 +2108,92 @@ def ensure_web_daemon(
     """Ensure a background SwarmWebServer daemon is running for `db_path` and return its URL."""
     resolved_db = resolve_db_path(db_path)
     store = SwarmStore(resolved_db)
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        if require_auth or str(host).strip().lower() not in LOOPBACK_HOSTS:
+            set_auth_fn = getattr(store, "set_auth_enabled", None)
+            if callable(set_auth_fn):
+                set_auth_fn(True)
+            ensure_tok_fn = getattr(store, "ensure_auth_token", None)
+            if callable(ensure_tok_fn):
+                ensure_tok_fn()
 
-    if require_auth or str(host).strip().lower() not in LOOPBACK_HOSTS:
-        set_auth_fn = getattr(store, "set_auth_enabled", None)
-        if callable(set_auth_fn):
-            set_auth_fn(True)
-        ensure_tok_fn = getattr(store, "ensure_auth_token", None)
-        if callable(ensure_tok_fn):
-            ensure_tok_fn()
+        existing_url = store.get_meta("web_url")
+        if existing_url:
+            port_matches = int(port) == 0 or existing_url.rstrip("/").endswith(f":{int(port)}")
+            if port_matches and _is_web_healthy(existing_url, timeout=0.5):
+                return existing_url
 
-    existing_url = store.get_meta("web_url")
-    if existing_url:
-        port_matches = int(port) == 0 or existing_url.rstrip("/").endswith(f":{int(port)}")
-        if port_matches and _is_web_healthy(existing_url, timeout=0.5):
-            return existing_url
+        store.set_meta("web_url", "")
 
-    store.set_meta("web_url", "")
-
-    python_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
-    repo_root = Path(__file__).resolve().parent.parent
-    env = os.environ.copy()
-    existing_py_path = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        f"{repo_root}{os.pathsep}{existing_py_path}" if existing_py_path else str(repo_root)
-    )
-
-    log_dir = resolved_db.parent
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "web.log"
-
-    cmd = [
-        python_bin,
-        "-m",
-        "agent_swarm.web_server",
-        "--db",
-        str(resolved_db),
-        "--host",
-        str(host),
-        "--port",
-        str(int(port)),
-    ]
-    if require_auth:
-        cmd.append("--require-auth")
-
-    with open(log_path, "ab") as log_fh:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            cwd=str(repo_root),
-            env=env,
-            start_new_session=True,
+        python_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+        repo_root = Path(__file__).resolve().parent.parent
+        env = os.environ.copy()
+        existing_py_path = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{repo_root}{os.pathsep}{existing_py_path}" if existing_py_path else str(repo_root)
         )
 
-    deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline:
+        log_dir = resolved_db.parent
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "web.log"
+
+        cmd = [
+            python_bin,
+            "-m",
+            "agent_swarm.web_server",
+            "--db",
+            str(resolved_db),
+            "--host",
+            str(host),
+            "--port",
+            str(int(port)),
+        ]
+        if require_auth:
+            cmd.append("--require-auth")
+
+        with open(log_path, "ab") as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                cwd=str(repo_root),
+                env=env,
+                start_new_session=True,
+            )
+
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            candidate_url = store.get_meta("web_url")
+            if candidate_url and _is_web_healthy(candidate_url, timeout=0.4):
+                if proc.returncode is None:
+                    proc.returncode = 0
+                return candidate_url
+            if proc.poll() is not None:
+                break
+            time.sleep(0.08)
+
         candidate_url = store.get_meta("web_url")
-        if candidate_url and _is_web_healthy(candidate_url, timeout=0.4):
+        if candidate_url and _is_web_healthy(candidate_url, timeout=0.5):
+            if proc.returncode is None:
+                proc.returncode = 0
             return candidate_url
-        if proc.poll() is not None:
-            break
-        time.sleep(0.08)
 
-    candidate_url = store.get_meta("web_url")
-    if candidate_url and _is_web_healthy(candidate_url, timeout=0.5):
-        return candidate_url
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
 
-    raise RuntimeError(
-        f"Timed out waiting for agent_swarm web daemon to start (log: {log_path})"
-    )
+        raise RuntimeError(
+            f"Timed out waiting for agent_swarm web daemon to start (log: {log_path})"
+        )
+    finally:
+        if proc is not None and proc.returncode is None:
+            proc.returncode = 0
+        _close_store_quietly(store)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2172,7 +2241,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sys.stderr.write(f"[swarm-web] Serving {resolved_db} at {server.url} (pid={os.getpid()})\n")
     sys.stderr.flush()
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.stop()
+        _close_store_quietly(store)
     return 0
 
 

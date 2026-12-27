@@ -784,14 +784,17 @@ class SwarmRunner:
 
         self._lock = threading.Lock()
         self._task_lock = threading.Lock()
-        self._executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
-            max_workers=self.max_workers,
-            thread_name_prefix="swarm-worker",
-        )
+        self._executor: Optional[ThreadPoolExecutor] = None
         self._active_futures: Dict[str, Future[None]] = {}
         self._active_procs: Dict[str, subprocess.Popen[Any]] = {}
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def __enter__(self) -> SwarmRunner:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop(wait=True)
 
     def _ensure_executor(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -1199,7 +1202,6 @@ class SwarmRunner:
         self._prune_completed_futures()
         self.sync_tasks_from_board()
         self.dispatch_ready_tasks()
-        executor = self._ensure_executor()
         tick_head_seq = self.store.head_seq()
 
         # Pass 1: Snapshot all runnable members and their unread batches up to tick_head_seq
@@ -1234,11 +1236,13 @@ class SwarmRunner:
 
         # Pass 2: Submit all snapshotted worker turns concurrently
         dispatched = 0
-        for updated_member, unread in to_dispatch:
-            with self._lock:
-                fut = executor.submit(self._execute_worker_turn, updated_member, unread)
-                self._active_futures[updated_member.name] = fut
-                dispatched += 1
+        if to_dispatch:
+            executor = self._ensure_executor()
+            for updated_member, unread in to_dispatch:
+                with self._lock:
+                    fut = executor.submit(self._execute_worker_turn, updated_member, unread)
+                    self._active_futures[updated_member.name] = fut
+                    dispatched += 1
 
         if dispatched == 0 and self.stall_timeout > 0:
             self.check_stall_once()
@@ -1979,53 +1983,59 @@ def ensure_runner_daemon(
 ) -> int:
     resolved_db = resolve_db_path(db_path, workspace=repo_root)
     store = SwarmStore(resolved_db)
+    try:
+        raw_pid = store.get_meta("runner_pid")
+        if raw_pid and raw_pid.isdigit():
+            existing_pid = int(raw_pid)
+            if _is_pid_alive(existing_pid):
+                return existing_pid
 
-    raw_pid = store.get_meta("runner_pid")
-    if raw_pid and raw_pid.isdigit():
-        existing_pid = int(raw_pid)
-        if _is_pid_alive(existing_pid):
-            return existing_pid
-
-    resolved_repo = (
-        Path(repo_root).expanduser().resolve()
-        if repo_root is not None
-        else _infer_repo_root(resolved_db)
-    )
-    resolved_repo.mkdir(parents=True, exist_ok=True)
-    log_dir = resolved_db.parent
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "runner.log"
-
-    py_bin = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
-    env = dict(os.environ)
-    pkg_str = str(PACKAGE_ROOT)
-    existing_py = env.get("PYTHONPATH", "")
-    if not existing_py:
-        env["PYTHONPATH"] = pkg_str
-    elif pkg_str not in existing_py.split(os.pathsep):
-        env["PYTHONPATH"] = f"{pkg_str}{os.pathsep}{existing_py}"
-
-    with open(log_path, "a", encoding="utf-8") as log_fh:
-        proc = subprocess.Popen(
-            [
-                py_bin,
-                "-m",
-                "agent_swarm.runner",
-                "--db",
-                str(resolved_db),
-                "--repo",
-                str(resolved_repo),
-            ],
-            cwd=str(resolved_repo),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+        resolved_repo = (
+            Path(repo_root).expanduser().resolve()
+            if repo_root is not None
+            else _infer_repo_root(resolved_db)
         )
+        resolved_repo.mkdir(parents=True, exist_ok=True)
+        log_dir = resolved_db.parent
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "runner.log"
 
-    store.set_meta("runner_pid", str(proc.pid))
-    return proc.pid
+        py_bin = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+        env = dict(os.environ)
+        pkg_str = str(PACKAGE_ROOT)
+        existing_py = env.get("PYTHONPATH", "")
+        if not existing_py:
+            env["PYTHONPATH"] = pkg_str
+        elif pkg_str not in existing_py.split(os.pathsep):
+            env["PYTHONPATH"] = f"{pkg_str}{os.pathsep}{existing_py}"
+
+        with open(log_path, "a", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(
+                [
+                    py_bin,
+                    "-m",
+                    "agent_swarm.runner",
+                    "--db",
+                    str(resolved_db),
+                    "--repo",
+                    str(resolved_repo),
+                ],
+                cwd=str(resolved_repo),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            daemon_pid = proc.pid
+            # Transfer ownership of detached daemon PID so Popen.__del__ does not emit ResourceWarning
+            proc.returncode = 0
+
+        store.set_meta("runner_pid", str(daemon_pid))
+        return daemon_pid
+    finally:
+        if hasattr(store, "close"):
+            store.close()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2048,27 +2058,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         stall_timeout=args.stall_timeout,
     )
 
-    if args.once:
-        runner.tick_once(wait=True)
-        return 0
-
-    my_pid = str(os.getpid())
-    store.set_meta("runner_pid", my_pid)
-
-    def _handle_signal(signum: int, _frame: object) -> None:
-        del signum
-        runner.stop(wait=False)
-
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
     try:
-        runner.serve_forever()
+        if args.once:
+            runner.tick_once(wait=True)
+            return 0
+
+        my_pid = str(os.getpid())
+        store.set_meta("runner_pid", my_pid)
+
+        def _handle_signal(signum: int, _frame: object) -> None:
+            del signum
+            runner.stop(wait=False)
+
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+
+        try:
+            runner.serve_forever()
+        finally:
+            if store.get_meta("runner_pid") == my_pid:
+                store.set_meta("runner_pid", "")
+        return 0
     finally:
         runner.stop(wait=True)
-        if store.get_meta("runner_pid") == my_pid:
-            store.set_meta("runner_pid", "")
-    return 0
+        if hasattr(store, "close"):
+            store.close()
 
 
 if __name__ == "__main__":

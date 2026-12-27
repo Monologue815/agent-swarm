@@ -6,12 +6,13 @@ import hmac
 import json
 import os
 from pathlib import Path
+import random
 import re
 import secrets
 import sqlite3
 import threading
 import time
-from typing import Any, Iterator, Optional, Sequence, Union
+from typing import Any, Callable, Iterator, Optional, Sequence, TypeVar, Union
 
 from agent_swarm.protocol import (
     ChannelRecord,
@@ -56,6 +57,44 @@ def _normalize_channels(channels: Optional[list[str]]) -> list[str]:
     return result
 
 
+_T = TypeVar("_T")
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_WRITE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_db_write_lock(db_key: str) -> threading.RLock:
+    with _DB_LOCKS_GUARD:
+        lock = _DB_WRITE_LOCKS.get(db_key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_WRITE_LOCKS[db_key] = lock
+        return lock
+
+
+def _is_transient_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg or "protocol" in msg
+
+
+def _retry_sqlite_transient(
+    op: Callable[[], _T],
+    *,
+    max_retries: int = 5,
+    min_backoff: float = 0.02,
+    max_backoff: float = 0.10,
+) -> _T:
+    attempt = 0
+    while True:
+        try:
+            return op()
+        except sqlite3.OperationalError as exc:
+            if attempt >= max_retries or not _is_transient_sqlite_lock_error(exc):
+                raise
+            attempt += 1
+            delay = min(max_backoff, min_backoff * attempt) * (0.75 + 0.5 * random.random())
+            time.sleep(delay)
+
+
 class SwarmStore:
     """SQLite WAL-backed shared message board, roster, and channel store."""
 
@@ -81,6 +120,7 @@ class SwarmStore:
         workspace: Optional[Union[str, Path]] = None,
     ) -> None:
         self.db_path: Path = resolve_db_path(db_path, workspace=workspace)
+        self._db_write_lock: threading.RLock = _get_db_write_lock(str(self.db_path))
         self._local = threading.local()
         self._conns_lock = threading.Lock()
         self._conns: list[sqlite3.Connection] = []
@@ -94,15 +134,22 @@ class SwarmStore:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(
                 str(self.db_path),
-                timeout=5.0,
+                timeout=10.0,
                 isolation_level=None,
                 check_same_thread=False,
             )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA busy_timeout=5000;")
-            conn.execute("PRAGMA foreign_keys=ON;")
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=10000;")
+                _retry_sqlite_transient(lambda: conn.execute("PRAGMA journal_mode=WAL;"))
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+            except BaseException:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                raise
             self._local.conn = conn
             with self._conns_lock:
                 self._conns.append(conn)
@@ -110,26 +157,42 @@ class SwarmStore:
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
-        conn = self._get_conn()
-        conn.execute("BEGIN IMMEDIATE;")
-        try:
-            yield conn
-            conn.execute("COMMIT;")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK;")
-            raise
+        with self._db_write_lock:
+            conn = self._get_conn()
+            _retry_sqlite_transient(lambda: conn.execute("BEGIN IMMEDIATE;"))
+            try:
+                yield conn
+                _retry_sqlite_transient(lambda: conn.execute("COMMIT;"))
+            except BaseException:
+                if conn.in_transaction:
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except sqlite3.Error:
+                        pass
+                raise
 
     def close(self) -> None:
+        """Deterministically close all thread-local SQLite handles tracked by this store."""
         with self._conns_lock:
             conns = list(self._conns)
             self._conns.clear()
         self._local = threading.local()
         for conn in conns:
             try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            try:
                 conn.close()
             except sqlite3.Error:
                 pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> SwarmStore:
         return self

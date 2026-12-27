@@ -2120,9 +2120,12 @@ class SwarmToolHandler:
         from agent_swarm.runner import SwarmRunner
 
         runner = SwarmRunner(self.store, repo_root=self.repo_root)
-        if not hasattr(runner, "dispatch_ready_tasks"):
-            return []
-        dispatched_msgs = runner.dispatch_ready_tasks()
+        try:
+            if not hasattr(runner, "dispatch_ready_tasks"):
+                return []
+            dispatched_msgs = runner.dispatch_ready_tasks()
+        finally:
+            runner.stop()
         if dispatched_msgs and self.auto_daemon and self._has_spawn_members():
             self._ensure_runner_only()
         return [m.to_dict() for m in dispatched_msgs]

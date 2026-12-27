@@ -54,7 +54,7 @@ def _write_demo_svg(svg_path: Path) -> Path:
         '  <rect width="440" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v0.9.0</text>\n"
+        "agent-swarm v1.0.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
         "HTTP /mcp • Multi-Swarm Hub • Bearer Auth • Guardrails</text>\n"
         "</svg>\n"
@@ -150,7 +150,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         store = SwarmStore(db_path)
 
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v0.9.0 Live Demo — HTTP MCP, Hub & Guardrails")
+        store.set_title("Agent Swarm v1.0.0 Live Demo — HTTP MCP, Hub & Guardrails")
         plan = {
             "goal": {
                 "title": "Secure Multi-Transport Swarm & Guardrailed DAG Release",
@@ -191,7 +191,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
         mcp_url = f"{web_url}/mcp" if web_server is not None else "(embedded MCP dispatcher)"
         print("=" * 76)
-        print("AGENT SWARM v0.9.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v1.0.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -264,7 +264,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         t2 = store.create_task(
             task_id="t-docs",
             title="Generate verified release notes after t-api completes",
-            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.9.0\\n",
+            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v1.0.0\\n",
             assignee="docs",
             verifier="verifier",
             channel="main",
@@ -537,6 +537,8 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             runner.stop()
         if web_server is not None:
             web_server.stop()
+        if store is not None and hasattr(store, "close"):
+            store.close()
         if prev_registry is None:
             os.environ.pop("SWARM_REGISTRY", None)
         else:

@@ -1,0 +1,89 @@
+# Heterogeneous Codex + Claude Code Full-Stack Cookbook (`swarm.toml`)
+# Validate: ./bin/agent-swarm config validate --file examples/cookbook_codex_claude.toml
+# Launch  : ./bin/agent-swarm up --from-config examples/cookbook_codex_claude.toml
+
+title = "Codex + Claude Heterogeneous Full-Stack Release"
+quota_fallback = "claude,gemini"
+stall_timeout = 180.0
+verify_cmd = "/usr/bin/python3 -m unittest discover -s tests"
+
+[plan.goal]
+title = "Parallel Worktree Feature Build with Cross-Model Verification"
+line = "OpenAI Codex authors in isolated git worktrees + Claude Code independent QA verifier"
+
+[[plan.threads]]
+name = "Parallel Implementation (#dev)"
+summary = "Disjoint backend & frontend slices with enforced owned_paths guardrails"
+workers = ["backend", "frontend"]
+
+[[plan.threads]]
+name = "Cross-Model Integration & QA (#qa)"
+summary = "Independent Claude Code verifier gating stage transitions and final sign-off"
+workers = ["verifier"]
+
+[[channels]]
+name = "dev"
+topic = "Backend & frontend API contract coordination"
+
+[[channels]]
+name = "qa"
+topic = "Verification reports, pre-merge checks, and test failures"
+
+[[workers]]
+name = "backend"
+driver = "codex"
+workspace = "worktree"
+channels = ["dev", "qa"]
+owned_paths = ["src/backend/**", "api/**", "!tests/**"]
+verify_cmd = "/usr/bin/python3 -m unittest discover -s tests"
+brief = """
+Own src/backend/ and api/ inside your isolated git worktree.
+Implement assigned [task:<id>] slices, commit cleanly in your worktree, and echo [task:<id>] in your @verifier [done] handoff.
+"""
+
+[[workers]]
+name = "frontend"
+driver = "codex"
+workspace = "worktree"
+channels = ["dev", "qa"]
+owned_paths = ["src/frontend/**", "ui/**", "!tests/**"]
+verify_cmd = "/usr/bin/python3 -m unittest discover -s tests"
+brief = """
+Own src/frontend/ and ui/ inside your isolated git worktree.
+Emit a `Screenshot: /abs/path.png | Short caption` line for visual deliverables, commit in worktree, and hand off to @verifier [done].
+"""
+
+[[workers]]
+name = "verifier"
+driver = "claude"
+workspace = "inherit"
+channels = ["dev", "qa"]
+owned_paths = ["tests/**"]
+brief = """
+Own tests/. Cross-verify @backend and @frontend worktree deliverables using `agent-swarm verify` and `agent-swarm check-merge`.
+Report defects directly to the owning author or sign off `@coordinator [done] [task:<id>] <summary>`.
+"""
+
+[[tasks]]
+id = "t-backend"
+title = "Implement REST API endpoints and request validation"
+assignee = "backend"
+verifier = "verifier"
+channel = "dev"
+description = "Build core API handlers in src/backend/, commit inside worktree, and pass unit tests."
+
+[[tasks]]
+id = "t-frontend"
+title = "Implement interactive UI views and client state"
+assignee = "frontend"
+verifier = "verifier"
+channel = "dev"
+description = "Build UI components in src/frontend/, capture Screenshot: preview, and commit inside worktree."
+
+[[tasks]]
+id = "t-integration"
+title = "Run cross-slice E2E integration suite after backend and frontend pass QA"
+assignee = "verifier"
+channel = "qa"
+depends_on = ["t-backend", "t-frontend"]
+description = "Execute full integration & pre-merge conflict checks across both worktrees and report final [done] to @coordinator."

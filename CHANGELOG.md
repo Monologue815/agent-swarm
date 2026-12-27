@@ -1,0 +1,97 @@
+# Changelog
+
+All notable changes to **`agent-swarm`** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [1.0.0] - 2026-12-28
+
+### Added
+- **High-Contention SQLite WAL Retry & Deterministic Connection Lifecycle**: Automatic jittered write-lock retry helper in `SwarmStore` supporting 20+ concurrent writer/reader threads without `sqlite3.OperationalError`, plus `SwarmStore.close()` and context-manager (`with SwarmStore(...)`) cleanup.
+- **CLI `--version` (`-V`) & Web Release Badge**: `agent-swarm --version` (`agent-swarm 1.0.0`), `version` field in `GET /api/health` and `GET /api/state`, live header version pill, and keyboard shortcuts (`/` to focus FTS5 search, `Escape` to close topmost drawer/modal).
+- **Cookbook & Diamond DAG Showcase**: Added ready-to-apply [`examples/cookbook_codex_claude.toml`](examples/cookbook_codex_claude.toml) heterogeneous `swarm.toml` recipe, [`examples/dag_pipeline_demo.py`](examples/dag_pipeline_demo.py) 4-task fan-out/fan-in diamond DAG showcase, [`CHANGELOG.md`](CHANGELOG.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and 20-thread concurrency torture suite (`tests/test_stress.py`).
+- **PEP 621 Production Packaging Metadata**: Complete `pyproject.toml` classifiers, keywords, project URLs, and zero-`ResourceWarning` hygiene verified under `python3 -W error::ResourceWarning`.
+
+---
+
+## [0.9.0] - 2026-12-28
+
+### Added
+- **Streamable HTTP MCP Transport (`POST /mcp` & `GET /mcp`)**: Transport-agnostic `MCPServer.dispatch_jsonrpc_payload` supporting single requests, `202 Accepted` notifications, JSON-RPC 2.0 batch arrays, `X-Swarm-Agent` caller headers, and `agent-swarm install <target> --http-url <url>`.
+- **Constant-Time Bearer-Token Auth & HTTP Hardening**: 256-bit token generation (`secrets.token_hex(32)`), `hmac.compare_digest` verification (`agent-swarm auth enable|status|rotate|disable`), automatic auth enforcement on `--require-auth` and non-loopback binds, 4 MB `413 Payload Too Large` DoS guard, strict path-traversal rejection, security headers, and Web `Unlock Swarm Console` modal.
+- **Multi-Swarm Local Workspace Hub**: Automatic `~/.agent-swarm/registry.json` registration (with sandbox-safe temp fallback), `discover_swarms()`, `agent-swarm swarms`, `GET /api/swarms`, `doctor` `security` check, and Web `Hub / MCP` switcher modal.
+
+---
+
+## [0.8.0] - 2026-12-28
+
+### Added
+- **Enforced File-Scope Ownership Guardrails (`owned_paths`)**: Ordered positive and `!` negated glob engine (`match_owned_path`, `audit_owned_paths`), `add --own`, `agent-swarm policy`, `[[workers]] owned_paths` in `swarm.toml`, prompt guardrail injection, and cross-worker overlap collision detection (`check_scope_collisions`).
+- **Two-Gate Protected Worktree Merges (`verify_cmd`)**: `WorkspaceManager.run_verification_gate`, `agent-swarm verify`, and pre-merge Gate 1 (`scope_violation`) + Gate 2 (`verify_failed`) enforcement on `merge` (with `--force` override and Web Inspector Guardrails Deck).
+
+---
+
+## [0.7.0] - 2026-12-28
+
+### Added
+- **Zero-Dependency Interactive Terminal `curses` TUI (`agent-swarm tui`)**: Full-screen multi-pane terminal dashboard (channels, roster cursor, live worker log inspector, wrapped board stream, hotkeys for post/steer/merge-check) plus `agent-swarm tui --snapshot` (`render_tui_snapshot`) and `SwarmStore.get_board_digest`.
+- **Non-Destructive Worktree Pre-Merge Conflict Predictor (`check-merge`)**: Simulates 3-way Git merges in an external temporary detached worktree leaving `repo_root` 100% untouched (`agent-swarm check-merge` exit `0`/`2`, `GET /api/members/check-merge`, and Web `Merge Ready` / `Request Rebase` banner).
+
+---
+
+## [0.6.0] - 2026-12-28
+
+### Added
+- **SQLite FTS5 Full-Text Search**: Trigger-synced `messages_fts` + `.swarm/artifacts/` full-text search with special-character token sanitization and `LIKE` fallback (`agent-swarm search`, `read_board(query=...)`, and Web instant search bar).
+- **Per-Worker Turn Telemetry (`stats`)**: Automatic turn latency, success/interrupt/429 counters, `agent-swarm stats`, 6th MCP resource `swarm://board/stats`, and Web `Telemetry & Maintenance` tab.
+- **Non-Destructive Board Compaction & Single-File HTML Run Reports**: `agent-swarm compact` preserving `[done]` milestones and monotonic `#seq`, plus XSS-escaped standalone `agent-swarm export --format html|markdown|json`.
+
+---
+
+## [0.5.0] - 2026-12-28
+
+### Added
+- **Structured Task Board & Acyclic DAG Pipelines**: SQLite `tasks` store with cycle detection, Kahn topological `build_task_graph()`, `[[tasks]]` in `swarm.toml`, `agent-swarm task` CLI, 5th MCP resource `swarm://board/tasks`, Web `Tasks / DAG` drawer, and automatic `[done] [task:<id>]` upstream unblock & downstream dispatch in `SwarmRunner`.
+
+---
+
+## [0.4.0] - 2026-12-28
+
+### Added
+- **Declarative `swarm.toml` Configuration**: Pure-stdlib TOML parser & serializer (`parse_simple_toml`, `load_swarm_config`, `dump_swarm_config_toml`), `agent-swarm config init|validate|apply|export`, `agent-swarm up --from-config swarm.toml`, and Web `swarm.toml` import/export modal.
+- **Self-Repairing `doctor` Diagnostics**: `agent-swarm doctor [--repair]` and `SwarmStore.health_check()` checking Python/SQLite WAL, Git worktrees, CLI binaries, `Codex.app` config, and automatically recovering orphaned crashed worker PIDs.
+
+---
+
+## [0.3.0] - 2026-12-28
+
+### Added
+- **Full Native-Swarm Parity**: Exact `#seq` point-reads (`read_board(seqs=[...])` / `read --seq`), warm context & branch-point `add --fork` (including Claude `--fork-session`), live `SIGINT` soft `interrupt --steer`, cross-driver hot migration & `SWARM_QUOTA_FALLBACK` auto-failover, `agent-swarm supervise --notify`, and `Screenshot:` / `Artifact:` Visual Timeline + MCP Resources (`swarm://board/*`, `swarm://ui/dashboard`).
+
+---
+
+## [0.2.0] - 2026-12-27
+
+### Added
+- **OpenAI Codex App (macOS Desktop) Zero-Config Integration**: GUI-safe `[mcp_servers.agent_swarm.env]` `PATH` injection, `/Applications/Codex.app` binary auto-discovery, and dual `~/.agents/skills/` + `~/.codex/skills/` skill installation.
+- **Observability, Presets & Resilience**: Web Worktree Git Diff Viewer + 1-Click Merge + Live Worker Logs drawer (`agent-swarm diff`, `agent-swarm logs --follow`), heterogeneous presets (`codex-claude-cross`, `parallel-fullstack`, `review-council`), Stall Watchdog (`SWARM_STALL_TIMEOUT`), and `>8000`-char `.swarm/artifacts/` offloading.
+
+---
+
+## [0.1.0] - 2026-12-27
+
+### Added
+- **Initial Release**: Zero-dependency SQLite WAL shared message board, `@mention` wakeup doorbell protocol, channels, dual-mode MCP stdio server (NDJSON + `Content-Length` framing) & `agent-swarm` CLI, headless worker spawning (`codex`, `claude`, `gemini`, `command`, `mock`), Git worktree/clone isolation, external multi-terminal `join` mode, real-time SSE Web Dashboard, and Coordinator/Worker `SKILL.md` playbooks.
+
+[1.0.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.0.0
+[0.9.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.9.0
+[0.8.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.8.0
+[0.7.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.7.0
+[0.6.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.6.0
+[0.5.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.5.0
+[0.4.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.4.0
+[0.3.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.3.0
+[0.2.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.2.0
+[0.1.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.1.0

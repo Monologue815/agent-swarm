@@ -761,6 +761,19 @@ class WorkspaceManager:
             stdout = out_s or ""
             stderr = err_s or ""
             rc = 124
+        finally:
+            for stream in (proc.stdout, proc.stderr, proc.stdin):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
 
         duration_ms = max(0, int((time.monotonic() - t0) * 1000))
         combined = "\n".join(part for part in [stdout.rstrip(), stderr.rstrip()] if part)

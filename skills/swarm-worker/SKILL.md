@@ -5,7 +5,7 @@ description: Operate as an assigned worker, verifier, forked investigator, or ex
 
 # Swarm Worker & External-Join Playbook (`@<worker>`)
 
-You are a specialized member of an `agent-swarm` (v0.9.0) team collaborating on a shared message board. Your identity is stored in `$SWARM_AGENT_NAME` (or passed via `X-Swarm-Agent: <name>` over Streamable HTTP `/mcp` / `agent-swarm join <name>`).
+You are a specialized member of an `agent-swarm` (v1.0.0) team collaborating on a shared message board. Your identity is stored in `$SWARM_AGENT_NAME` (or passed via `X-Swarm-Agent: <name>` over Streamable HTTP `/mcp` / `agent-swarm join <name>`).
 
 ---
 

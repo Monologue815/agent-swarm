@@ -543,7 +543,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="agent-swarm",
         description="Universal multi-agent Swarm CLI & MCP server.",
     )
-    parser.add_argument("--version", action="version", version=f"agent-swarm {__version__}")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"agent-swarm {__version__}",
+    )
     parser.add_argument("--db", default=None, help="Path to swarm SQLite database.")
     parser.add_argument("--repo", default=None, help="Repository root directory.")
     parser.add_argument(
@@ -1426,6 +1431,9 @@ def _build_context(
     )
     db_path = resolve_db_path(args.db, repo_root if args.repo else None)
     store = SwarmStore(db_path)
+    opened_list = getattr(args, "_opened_stores", None)
+    if isinstance(opened_list, list):
+        opened_list.append(store)
     if not args.repo and Path(db_path).resolve().parent.name == ".swarm":
         repo_root = Path(db_path).resolve().parent.parent
 
@@ -1556,6 +1564,9 @@ def _cmd_down(args: argparse.Namespace) -> int:
         return 0
 
     store = SwarmStore(db_path)
+    opened_list = getattr(args, "_opened_stores", None)
+    if isinstance(opened_list, list):
+        opened_list.append(store)
     stopped: dict[str, Any] = {}
     for key, label in (("runner_pid", "runner"), ("web_pid", "web")):
         raw = store.get_meta(key)
@@ -3091,6 +3102,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     setattr(args, "_passthrough_cmd", passthrough_cmd)
+    opened_stores: list[Any] = []
+    setattr(args, "_opened_stores", opened_stores)
 
     if not args.subcommand:
         parser.print_help()
@@ -3160,6 +3173,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        for st in opened_stores:
+            if hasattr(st, "close"):
+                try:
+                    st.close()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

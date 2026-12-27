@@ -546,6 +546,22 @@ class BaseAdapter:
                         log_fh.write("=== Turn end (rc=124) ===\n")
                     log_fh.flush()
                 raise
+            finally:
+                if proc.poll() is None:
+                    try:
+                        if os.name != "nt":
+                            os.killpg(proc.pid, 9)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        proc.kill()
+                    proc.wait()
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
             out_thread.join(timeout=5.0)
             err_thread.join(timeout=5.0)

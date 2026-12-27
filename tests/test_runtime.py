@@ -180,6 +180,8 @@ class TestAdaptersAndRunner(unittest.TestCase):
         self.store = SwarmStore(self.db_path)
 
     def tearDown(self) -> None:
+        if hasattr(self.store, "close"):
+            self.store.close()
         self.tmpdir.cleanup()
 
     def _make_fake_cli(self, name: str, body: str) -> Path:

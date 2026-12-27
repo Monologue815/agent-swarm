@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "0.9.0"
+SERVER_VERSION = "1.0.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
@@ -635,6 +635,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         prog="agent-swarm-mcp",
         description="Run the agent-swarm MCP JSON-RPC 2.0 stdio server.",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"agent-swarm-mcp {__version__}",
+    )
     parser.add_argument("--db", default=None, help="Path to swarm SQLite database.")
     parser.add_argument("--repo", default=None, help="Repository root directory.")
     parser.add_argument(
@@ -660,19 +666,26 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     db_path = resolve_db_path(args.db, args.repo)
     store = SwarmStore(db_path)
-    handler = SwarmToolHandler(
-        store=store,
-        repo_root=args.repo,
-        caller=args.caller or os.environ.get("SWARM_AGENT_NAME") or "coordinator",
-        auto_daemon=not args.no_daemon,
-        auto_web=not args.no_web,
-    )
-    server = MCPServer(handler)
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
+        handler = SwarmToolHandler(
+            store=store,
+            repo_root=args.repo,
+            caller=args.caller or os.environ.get("SWARM_AGENT_NAME") or "coordinator",
+            auto_daemon=not args.no_daemon,
+            auto_web=not args.no_web,
+        )
+        server = MCPServer(handler)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            return 0
         return 0
-    return 0
+    finally:
+        if hasattr(store, "close"):
+            try:
+                store.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

@@ -133,6 +133,8 @@ class TestEndToEndSwarmPipeline(unittest.TestCase):
         )
 
     def tearDown(self) -> None:
+        if hasattr(self.store, "close"):
+            self.store.close()
         self.tmpdir.cleanup()
 
     def test_multi_agent_worktree_channels_external_join_merge_and_kill(self) -> None:
@@ -180,7 +182,10 @@ class TestEndToEndSwarmPipeline(unittest.TestCase):
             "subprocess.run(['git', 'add', 'feature_mod.py'], cwd=str(ws), check=True, capture_output=True)\n"
             "subprocess.run(['git', 'commit', '-m', 'Implement feature_mod.py'], cwd=str(ws), check=True, capture_output=True)\n"
             "store = SwarmStore(os.environ['SWARM_DB'])\n"
-            "store.post_message(os.environ['SWARM_AGENT_NAME'], '@ext-reviewer [done] committed feature_mod.py in worktree', channel='feature')\n"
+            "try:\n"
+            "    store.post_message(os.environ['SWARM_AGENT_NAME'], '@ext-reviewer [done] committed feature_mod.py in worktree', channel='feature')\n"
+            "finally:\n"
+            "    if hasattr(store, 'close'): store.close()\n"
         )
         old_cmd = os.environ.get("SWARM_CUSTOM_CMD")
         runner = SwarmRunner(self.store, repo_root=self.repo_dir, poll_interval=0.05)
@@ -193,28 +198,32 @@ class TestEndToEndSwarmPipeline(unittest.TestCase):
 
             def external_reviewer_loop() -> None:
                 ext_store = SwarmStore(self.db_path)
-                cursor = reviewer_start_seq
-                loop_deadline = time.monotonic() + 15.0
-                while time.monotonic() < loop_deadline:
-                    remaining = max(0.2, loop_deadline - time.monotonic())
-                    woken = ext_store.wait_for_messages(
-                        since=cursor,
-                        viewer="ext-reviewer",
-                        mentions_only=True,
-                        timeout=min(3.0, remaining),
-                        poll_interval=0.05,
-                    )
-                    if not woken:
-                        continue
-                    cursor = max(cursor, woken[-1].seq)
-                    if any(m.sender == "wt-author" and "feature_mod.py" in m.text for m in woken):
-                        ext_store.post_message(
-                            "ext-reviewer",
-                            "@coordinator [done] Verified wt-author worktree commit on #feature!",
-                            channel="main",
+                try:
+                    cursor = reviewer_start_seq
+                    loop_deadline = time.monotonic() + 15.0
+                    while time.monotonic() < loop_deadline:
+                        remaining = max(0.2, loop_deadline - time.monotonic())
+                        woken = ext_store.wait_for_messages(
+                            since=cursor,
+                            viewer="ext-reviewer",
+                            mentions_only=True,
+                            timeout=min(3.0, remaining),
+                            poll_interval=0.05,
                         )
-                        ext_verified.set()
-                        return
+                        if not woken:
+                            continue
+                        cursor = max(cursor, woken[-1].seq)
+                        if any(m.sender == "wt-author" and "feature_mod.py" in m.text for m in woken):
+                            ext_store.post_message(
+                                "ext-reviewer",
+                                "@coordinator [done] Verified wt-author worktree commit on #feature!",
+                                channel="main",
+                            )
+                            ext_verified.set()
+                            return
+                finally:
+                    if hasattr(ext_store, "close"):
+                        ext_store.close()
 
             ext_thread = threading.Thread(target=external_reviewer_loop, daemon=True)
             ext_thread.start()

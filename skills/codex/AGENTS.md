@@ -1,4 +1,4 @@
-# OpenAI Codex App (macOS Desktop) & Codex CLI — Swarm Setup & `AGENTS.md` Template (`v0.9.0`)
+# OpenAI Codex App (macOS Desktop) & Codex CLI — Swarm Setup & `AGENTS.md` Template (`v1.0.0`)
 
 This guide covers:
 1. **Zero-configuration stdio & Streamable HTTP (`/mcp`) installation** for **both OpenAI Codex App (`Codex.app` on macOS)** and **Codex CLI (`codex`)**—plus Docker, WSL, and remote SSH agents.
@@ -14,6 +14,7 @@ This guide covers:
 # Option A — Clone from GitHub (zero pip dependencies, runs on macOS /usr/bin/python3 3.9+)
 git clone https://github.com/Monologue815/agent-swarm.git
 cd agent-swarm
+./bin/agent-swarm --version
 ./bin/agent-swarm install codex --write
 ./bin/agent-swarm doctor
 

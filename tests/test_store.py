@@ -113,6 +113,8 @@ class TestSwarmStore(unittest.TestCase):
         self.store = SwarmStore(self.db_path)
 
     def tearDown(self) -> None:
+        if hasattr(self.store, "close"):
+            self.store.close()
         self.tmpdir.cleanup()
 
     def test_meta_title_and_plan_persistence(self) -> None:
@@ -131,8 +133,12 @@ class TestSwarmStore(unittest.TestCase):
         }
         self.store.set_plan(plan_obj)
         reopened = SwarmStore(self.db_path)
-        self.assertEqual(reopened.get_plan(), plan_obj)
-        self.assertEqual(reopened.get_title(), "Swarm Engine Build")
+        try:
+            self.assertEqual(reopened.get_plan(), plan_obj)
+            self.assertEqual(reopened.get_title(), "Swarm Engine Build")
+        finally:
+            if hasattr(reopened, "close"):
+                reopened.close()
 
     def test_add_member_brief_wakeup_cursor_and_killed_name_rejection(self) -> None:
         # Post an earlier message before adding worker
@@ -293,8 +299,12 @@ class TestSwarmStore(unittest.TestCase):
         def delayed_poster() -> None:
             time.sleep(0.18)
             poster_store = SwarmStore(self.db_path)
-            poster_store.post_message("coordinator", "unaddressed note")
-            poster_store.post_message("coordinator", "@listener wake up now!")
+            try:
+                poster_store.post_message("coordinator", "unaddressed note")
+                poster_store.post_message("coordinator", "@listener wake up now!")
+            finally:
+                if hasattr(poster_store, "close"):
+                    poster_store.close()
 
         poster = threading.Thread(target=delayed_poster, daemon=True)
         poster.start()
@@ -855,8 +865,16 @@ Keep 100% Python 3.9 compatibility."""
 
         db_one = Path(self.tmpdir.name) / "proj1" / ".swarm" / "swarm.db"
         db_two = Path(self.tmpdir.name) / "proj2" / ".swarm" / "swarm.db"
-        SwarmStore(db_one).set_title("Swarm One")
-        SwarmStore(db_two).set_title("Swarm Two")
+        st_one = SwarmStore(db_one)
+        st_two = SwarmStore(db_two)
+        try:
+            st_one.set_title("Swarm One")
+            st_two.set_title("Swarm Two")
+        finally:
+            if hasattr(st_one, "close"):
+                st_one.close()
+            if hasattr(st_two, "close"):
+                st_two.close()
 
         register_swarm_instance(db_one, title="Swarm One", workspace_root=str(db_one.parent.parent), registry_path=reg_file)
         time.sleep(0.02)

@@ -55,6 +55,8 @@ class TestSwarmWebServer(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.server.stop()
+        if hasattr(self.store, "close"):
+            self.store.close()
         self.tmpdir.cleanup()
 
     def _open_conn(self, timeout: float = 6.0) -> http.client.HTTPConnection:
@@ -97,7 +99,9 @@ class TestSwarmWebServer(unittest.TestCase):
             conn.request(method, path, body=body, headers=headers or {})
             resp = conn.getresponse()
             resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-            return resp.status, resp_headers, resp.read()
+            raw_bytes = resp.read()
+            resp.close()
+            return resp.status, resp_headers, raw_bytes
         finally:
             conn.close()
 
@@ -729,7 +733,9 @@ class TestSwarmWebServer(unittest.TestCase):
                 conn.putheader("Content-Length", "10000000")
                 conn.endheaders()
                 resp_413 = conn.getresponse()
+                _ = resp_413.read()
                 self.assertEqual(resp_413.status, 413)
+                resp_413.close()
             finally:
                 conn.close()
         finally:
@@ -737,6 +743,7 @@ class TestSwarmWebServer(unittest.TestCase):
 
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
+        resp = None
         try:
             start_seq = self.store.head_seq()
             conn.request("GET", f"/api/events?since={start_seq}")
@@ -747,7 +754,11 @@ class TestSwarmWebServer(unittest.TestCase):
             def post_soon() -> None:
                 time.sleep(0.25)
                 bg_store = SwarmStore(self.db_path)
-                bg_store.post_message("human", "SSE live event payload 98765", channel="main")
+                try:
+                    bg_store.post_message("human", "SSE live event payload 98765", channel="main")
+                finally:
+                    if hasattr(bg_store, "close"):
+                        bg_store.close()
 
             poster = threading.Thread(target=post_soon, daemon=True)
             poster.start()
@@ -770,6 +781,11 @@ class TestSwarmWebServer(unittest.TestCase):
             self.assertTrue(saw_message_event, "Did not receive 'event: message' over /api/events SSE stream")
             self.assertTrue(saw_payload, "Did not receive newly posted message payload over /api/events SSE stream")
         finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             conn.close()
 
 

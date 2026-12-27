@@ -26,6 +26,7 @@
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
   const state = {
+    version: "1.0.0",
     title: "Untitled Swarm",
     dbPath: "",
     headSeq: 0,
@@ -82,6 +83,7 @@
   const el = {
     html: document.documentElement,
     workspaceGrid: document.getElementById("workspaceGrid"),
+    versionPill: document.getElementById("versionPill"),
     swarmTitleText: document.getElementById("swarmTitleText"),
     titleDisplayBtn: document.getElementById("titleDisplayBtn"),
     titleEditForm: document.getElementById("titleEditForm"),
@@ -618,6 +620,10 @@
   /* ---------- Rendering: Header, Channels, Roster, Plan & Visual Timeline ---------- */
 
   function renderHeader() {
+    if (el.versionPill && state.version) {
+      const cleanVer = String(state.version).replace(/^v/i, "");
+      el.versionPill.textContent = `v${cleanVer}`;
+    }
     el.swarmTitleText.textContent = state.title || "Untitled Swarm";
     document.title = `${state.title || "Agent Swarm"} · Swarm Board`;
     el.headSeqPill.textContent = `head #${state.headSeq}`;
@@ -2580,6 +2586,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
 
   function applyStateSnapshot(snap) {
     if (!snap || typeof snap !== "object") return;
+    if (typeof snap.version === "string" && snap.version) state.version = snap.version;
     if (typeof snap.title === "string") state.title = snap.title;
     if (typeof snap.db_path === "string") state.dbPath = snap.db_path;
     if (typeof snap.head_seq === "number" && snap.head_seq > state.headSeq) {
@@ -2919,11 +2926,13 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       }
     });
 
-    // Global Escape handler for modals & slide-over inspector
+    // Global keyboard shortcuts: Escape closes topmost overlay; "/" focuses FTS5 search
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         if (!el.mediaLightboxModal.classList.contains("hidden")) {
           closeMediaModal();
+        } else if (!el.authUnlockModal.classList.contains("hidden")) {
+          el.authUnlockModal.classList.add("hidden");
         } else if (!el.hubModal.classList.contains("hidden")) {
           closeHubModal();
         } else if (!el.doctorModal.classList.contains("hidden")) {
@@ -2932,10 +2941,33 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
           closeConfigModal();
         } else if (!el.presetsModal.classList.contains("hidden")) {
           closePresetsModal();
-        } else if (!el.authUnlockModal.classList.contains("hidden")) {
-          el.authUnlockModal.classList.add("hidden");
         } else if (state.inspectorOpen) {
           closeInspector();
+        } else if (!el.searchResultsPanel.classList.contains("hidden")) {
+          el.ftsSearchInput.value = "";
+          runFtsSearch("");
+        }
+        return;
+      }
+
+      if (
+        e.key === "/" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.isComposing
+      ) {
+        const active = document.activeElement;
+        const tag = active && active.tagName ? active.tagName.toUpperCase() : "";
+        const isEditable =
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          Boolean(active && active.isContentEditable);
+        if (!isEditable && el.ftsSearchInput) {
+          e.preventDefault();
+          el.ftsSearchInput.focus();
+          el.ftsSearchInput.select();
         }
       }
     });
@@ -3478,6 +3510,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       const health = await healthResp.json().catch(() => ({}));
       state.authRequired = Boolean(health.auth_required);
       state.mcpUrl = health.mcp_url || `${window.location.origin}/mcp`;
+      if (typeof health.version === "string" && health.version) state.version = health.version;
       if (typeof health.title === "string") state.title = health.title;
       if (typeof health.head_seq === "number") state.headSeq = health.head_seq;
       renderHeader();

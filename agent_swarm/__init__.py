@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.9.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "__version__",
+    "AdapterResult",
+    "BaseAdapter",
     "ChannelRecord",
     "CoordinatorSupervisor",
+    "MCP_RESOURCES",
     "MCPServer",
     "MemberRecord",
     "MessageRecord",
@@ -19,7 +22,14 @@ __all__ = [
     "SwarmWebServer",
     "TOOL_SCHEMAS",
     "TaskRecord",
+    "VALID_ACTIONS",
+    "VALID_AUTH_OPS",
+    "VALID_CHANNEL_OPS",
+    "VALID_CONFIG_OPS",
+    "VALID_DRIVERS",
+    "VALID_TASK_OPS",
     "VALID_TASK_STATUSES",
+    "VALID_WORKSPACES",
     "WorkspaceManager",
     "audit_owned_paths",
     "build_gui_safe_path",
@@ -28,7 +38,9 @@ __all__ = [
     "ensure_runner_daemon",
     "ensure_web_daemon",
     "export_swarm_report",
+    "get_adapter",
     "interrupt_member_process",
+    "list_available_drivers",
     "list_registered_swarms",
     "load_swarm_config",
     "match_owned_path",
@@ -45,6 +57,7 @@ __all__ = [
     "run_curses_tui",
     "run_environment_diagnostics",
     "send_desktop_notification",
+    "validate_channel_name",
     "validate_member_name",
     "validate_task_id",
 ]
@@ -70,6 +83,7 @@ def __getattr__(name: str) -> Any:
         "render_swarm_config_template",
         "resolve_db_path",
         "resolve_registry_path",
+        "validate_channel_name",
         "validate_member_name",
         "validate_task_id",
     ):
@@ -80,14 +94,26 @@ def __getattr__(name: str) -> Any:
         from agent_swarm.store import SwarmStore
 
         return SwarmStore
-    if name in ("PRESETS", "SwarmPermissionError", "SwarmToolHandler", "TOOL_SCHEMAS"):
+    if name in (
+        "PRESETS",
+        "SwarmPermissionError",
+        "SwarmToolHandler",
+        "TOOL_SCHEMAS",
+        "VALID_ACTIONS",
+        "VALID_AUTH_OPS",
+        "VALID_CHANNEL_OPS",
+        "VALID_CONFIG_OPS",
+        "VALID_DRIVERS",
+        "VALID_TASK_OPS",
+        "VALID_WORKSPACES",
+    ):
         from agent_swarm import tools
 
         return getattr(tools, name)
-    if name == "MCPServer":
-        from agent_swarm.mcp_server import MCPServer
+    if name in ("MCP_RESOURCES", "MCPServer"):
+        from agent_swarm import mcp_server
 
-        return MCPServer
+        return getattr(mcp_server, name)
     if name in ("render_tui_snapshot", "run_curses_tui"):
         from agent_swarm import tui
 
@@ -96,10 +122,16 @@ def __getattr__(name: str) -> Any:
         from agent_swarm.workspaces import WorkspaceManager
 
         return WorkspaceManager
-    if name == "build_gui_safe_path":
-        from agent_swarm.adapters import build_gui_safe_path
+    if name in (
+        "AdapterResult",
+        "BaseAdapter",
+        "build_gui_safe_path",
+        "get_adapter",
+        "list_available_drivers",
+    ):
+        from agent_swarm import adapters
 
-        return build_gui_safe_path
+        return getattr(adapters, name)
     if name in (
         "CoordinatorSupervisor",
         "SwarmRunner",

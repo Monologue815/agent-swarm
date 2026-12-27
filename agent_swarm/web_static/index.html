@@ -12,9 +12,10 @@
     <!-- Top Header -->
     <header class="topbar">
       <div class="topbar-left">
-        <div class="brand-mark" title="Agent Swarm Observability & Control v0.3">
+        <div class="brand-mark" title="Agent Swarm Observability & Control">
           <span class="brand-glyph"></span>
           <span class="brand-label">SWARM</span>
+          <span class="version-pill" id="versionPill">v1.0.0</span>
         </div>
 
         <div class="title-group" id="titleGroup">
@@ -210,7 +211,8 @@
               <input
                 type="search"
                 id="ftsSearchInput"
-                placeholder="Search messages &amp; artifacts..."
+                placeholder="Search messages &amp; artifacts ( / )..."
+                aria-keyshortcuts="/"
                 autocomplete="off"
               />
             </form>

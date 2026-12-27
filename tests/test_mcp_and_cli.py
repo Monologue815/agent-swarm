@@ -35,8 +35,23 @@ class TestMCPStdioServer(unittest.TestCase):
             capture_output=True,
         )
         self.db_path = self.root / ".swarm" / "swarm.db"
+        self._opened_stores: list[Any] = []
+
+    def _open_store(self, path: Optional[Path] = None) -> Any:
+        from agent_swarm.store import SwarmStore
+
+        st = SwarmStore(path or self.db_path)
+        self._opened_stores.append(st)
+        return st
 
     def tearDown(self) -> None:
+        for st in reversed(self._opened_stores):
+            if hasattr(st, "close"):
+                try:
+                    st.close()
+                except Exception:
+                    pass
+        self._opened_stores.clear()
         _stop_daemons_for_db(self.db_path, self.root)
         self.tmpdir.cleanup()
 
@@ -307,8 +322,23 @@ class TestCLISubcommands(unittest.TestCase):
             capture_output=True,
         )
         self.db_path = self.root / ".swarm" / "swarm.db"
+        self._opened_stores: list[Any] = []
+
+    def _open_store(self, path: Optional[Path] = None) -> Any:
+        from agent_swarm.store import SwarmStore
+
+        st = SwarmStore(path or self.db_path)
+        self._opened_stores.append(st)
+        return st
 
     def tearDown(self) -> None:
+        for st in reversed(self._opened_stores):
+            if hasattr(st, "close"):
+                try:
+                    st.close()
+                except Exception:
+                    pass
+        self._opened_stores.clear()
         _stop_daemons_for_db(self.db_path, self.root)
         self.tmpdir.cleanup()
 
@@ -416,7 +446,7 @@ class TestCLISubcommands(unittest.TestCase):
         from agent_swarm.store import SwarmStore
         from agent_swarm.tools import SwarmToolHandler
 
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         coord = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
         coord.handle_tool(
             "swarm",
@@ -481,7 +511,7 @@ class TestCLISubcommands(unittest.TestCase):
         # Stop any background daemon so we can run a deterministic tick_once and inspect diff & logs
         self._run_cli("down")
 
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         self.assertIsNotNone(store.get_plan())
         members = store.list_members(include_killed=False)
         self.assertGreaterEqual(len(members), 2)
@@ -524,7 +554,7 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertEqual(r_fork.returncode, 0, f"add --fork failed: {r_fork.stderr}\n{r_fork.stdout}")
         self._run_cli("down")
 
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         self.assertIsNotNone(store.get_fork_info("fork-w"))
 
         # Post messages including a Screenshot: line and test read --seq & timeline
@@ -615,7 +645,7 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertEqual(r_apply.returncode, 0, f"config apply failed: {r_apply.stderr}\n{r_apply.stdout}")
         self._run_cli("down")
 
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         self.assertEqual(store.get_title(), "Declarative CLI Swarm")
         self.assertEqual(store.get_meta("quota_fallback"), "claude,mock")
         self.assertIsNotNone(store.get_member("toml-worker"))
@@ -653,7 +683,7 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertEqual(r_t2.returncode, 0, f"task add t-svc failed: {r_t2.stderr}\n{r_t2.stdout}")
         self._run_cli("down")
 
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         self.assertEqual(store.get_task("t-schema").status, "pending")
         self.assertEqual(store.get_task("t-svc").status, "blocked")
 
@@ -684,7 +714,7 @@ class TestCLISubcommands(unittest.TestCase):
 
         # Apply [[tasks]] into a fresh DB via config apply
         fresh_db = self.root / ".swarm" / "fresh_tasks.db"
-        fresh_store = SwarmStore(fresh_db)
+        fresh_store = self._open_store(fresh_db)
         fresh_handler = SwarmToolHandler(
             fresh_store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False
         )
@@ -704,7 +734,7 @@ class TestCLISubcommands(unittest.TestCase):
         self._run_cli("add", "obs-worker", "--driver", "mock", "--brief", "Index FTS5 observability_token_42")
         self._run_cli("down")
 
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         runner = SwarmRunner(store, repo_root=self.root, poll_interval=0.05)
         runner.tick_once()
         store.post_message("coordinator", "Extra chatter message before compaction")
@@ -764,7 +794,7 @@ class TestCLISubcommands(unittest.TestCase):
         self._run_cli("add", "conf-cli", "--driver", "mock", "--workspace", "worktree", "--brief", "Conflict branch")
         self._run_cli("down")
 
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         clean_m = store.get_member("clean-cli")
         conf_m = store.get_member("conf-cli")
         assert clean_m is not None and clean_m.workspace_path is not None
@@ -840,7 +870,7 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertEqual(r_add.returncode, 0, f"add --own --verify-cmd failed: {r_add.stderr}\n{r_add.stdout}")
         self._run_cli("down")
 
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         member = store.get_member("guarded-w")
         assert member is not None and member.workspace_path is not None
         wt = Path(member.workspace_path)
@@ -897,7 +927,7 @@ class TestCLISubcommands(unittest.TestCase):
         env_reg = {"SWARM_REGISTRY": str(reg_file)}
 
         self._run_cli("init", "--title", "v0.9.0 Hub & Auth Swarm", env_overrides=env_reg)
-        store = SwarmStore(self.db_path)
+        store = self._open_store(self.db_path)
         register_swarm_instance(self.db_path, title=store.get_title(), workspace_root=str(self.root), registry_path=reg_file)
 
         # 1. MCPServer.dispatch_jsonrpc_payload (single, notification -> None, batch -> list, invalid -> -32600)
