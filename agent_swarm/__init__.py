@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "__version__",
@@ -10,6 +10,7 @@ __all__ = [
     "BaseAdapter",
     "ChannelRecord",
     "CoordinatorSupervisor",
+    "HookRecord",
     "MCP_RESOURCES",
     "MCPServer",
     "MemberRecord",
@@ -32,6 +33,9 @@ __all__ = [
     "VALID_CHECKPOINT_OPS",
     "VALID_CONFIG_OPS",
     "VALID_DRIVERS",
+    "VALID_HOOK_EVENTS",
+    "VALID_HOOK_KINDS",
+    "VALID_HOOK_OPS",
     "VALID_TASK_OPS",
     "VALID_TASK_STATUSES",
     "VALID_WORKSPACES",
@@ -44,6 +48,7 @@ __all__ = [
     "ensure_runner_daemon",
     "ensure_web_daemon",
     "export_swarm_report",
+    "fire_lifecycle_hooks",
     "get_adapter",
     "get_python_worker",
     "interrupt_member_process",
@@ -68,6 +73,7 @@ __all__ = [
     "unregister_python_worker",
     "validate_channel_name",
     "validate_checkpoint_id",
+    "validate_hook_id",
     "validate_member_name",
     "validate_task_id",
 ]
@@ -76,9 +82,12 @@ __all__ = [
 def __getattr__(name: str) -> Any:
     if name in (
         "ChannelRecord",
+        "HookRecord",
         "MemberRecord",
         "MessageRecord",
         "TaskRecord",
+        "VALID_HOOK_EVENTS",
+        "VALID_HOOK_KINDS",
         "VALID_TASK_STATUSES",
         "audit_owned_paths",
         "dump_swarm_config_toml",
@@ -95,6 +104,7 @@ def __getattr__(name: str) -> Any:
         "resolve_registry_path",
         "validate_channel_name",
         "validate_checkpoint_id",
+        "validate_hook_id",
         "validate_member_name",
         "validate_task_id",
     ):
@@ -116,6 +126,7 @@ def __getattr__(name: str) -> Any:
         "VALID_CHECKPOINT_OPS",
         "VALID_CONFIG_OPS",
         "VALID_DRIVERS",
+        "VALID_HOOK_OPS",
         "VALID_TASK_OPS",
         "VALID_WORKSPACES",
     ):
@@ -160,6 +171,7 @@ def __getattr__(name: str) -> Any:
         "discover_swarms",
         "ensure_runner_daemon",
         "export_swarm_report",
+        "fire_lifecycle_hooks",
         "interrupt_member_process",
         "read_worker_log",
         "run_environment_diagnostics",

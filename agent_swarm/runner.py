@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
+import hmac
 import html
 import json
 import os
@@ -13,16 +15,18 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 from agent_swarm.adapters import (
     PACKAGE_ROOT,
     AdapterResult,
+    CommandAdapter,
     build_gui_safe_path,
     get_adapter,
     is_quota_error,
@@ -224,6 +228,218 @@ def send_desktop_notification(
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+HttpHookSender = Callable[[str, bytes, Dict[str, str], float], Tuple[int, str]]
+
+
+def fire_lifecycle_hooks(
+    store: SwarmStore,
+    event: str,
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    repo_root: Optional[Union[str, Path]] = None,
+    hook_id: Optional[str] = None,
+    http_sender: Optional[HttpHookSender] = None,
+) -> List[Dict[str, Any]]:
+    """Dispatches subscribed HTTP (HMAC-SHA256 signed) and shell command lifecycle hooks and records deliveries."""
+    if not hasattr(store, "list_hooks") or not hasattr(store, "record_hook_delivery"):
+        return []
+
+    if hook_id is not None and str(hook_id).strip():
+        clean_id = str(hook_id).strip()
+        single = store.get_hook(clean_id)
+        if single is None:
+            raise ValueError(f"Hook {clean_id!r} does not exist")
+        hooks = [single]
+    else:
+        hooks = store.list_hooks(event=event, enabled_only=True)
+
+    # Track coordinator [done] message seq so tools.py and SwarmRunner never double-fire on_done
+    if (
+        event == "on_done"
+        and hook_id is None
+        and isinstance(payload, dict)
+        and isinstance(payload.get("message"), dict)
+        and payload["message"].get("seq") is not None
+    ):
+        store.set_meta("last_on_done_hook_seq", str(payload["message"]["seq"]))
+
+    if not hooks:
+        return []
+
+    utc_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    envelope: Dict[str, Any] = {
+        "event": event,
+        "swarm_title": store.get_title(),
+        "db_path": str(store.db_path),
+        "head_seq": store.head_seq(),
+        "timestamp": utc_iso,
+        "data": payload if payload is not None else {},
+    }
+    body_str = json.dumps(envelope, ensure_ascii=False)
+    body_bytes = body_str.encode("utf-8")
+    payload_preview = body_str[:500]
+
+    target_cwd = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else _infer_repo_root(store.db_path)
+    )
+    if not target_cwd.exists():
+        target_cwd = Path.cwd().resolve()
+
+    pkg_bin = PACKAGE_ROOT / "bin"
+    extra_dirs = [str(pkg_bin)] if pkg_bin.exists() else []
+    gui_path = build_gui_safe_path(existing_path=os.environ.get("PATH", ""), extra_dirs=extra_dirs)
+
+    deliveries: List[Dict[str, Any]] = []
+    for hook in hooks:
+        eff_timeout = max(0.1, float(getattr(hook, "timeout_sec", 10.0) or 10.0))
+        t0 = time.monotonic()
+        ok = False
+        status_code: Optional[int] = None
+        err_msg: Optional[str] = None
+        resp_preview = ""
+
+        if hook.kind == "http":
+            headers: Dict[str, str] = {
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "agent-swarm-hook/1.3",
+                "X-Swarm-Event": event,
+                "X-Swarm-Hook-Id": hook.id,
+            }
+            if hook.secret:
+                sig = hmac.new(
+                    hook.secret.encode("utf-8"),
+                    body_bytes,
+                    hashlib.sha256,
+                ).hexdigest()
+                headers["X-Swarm-Signature-256"] = f"sha256={sig}"
+
+            try:
+                if http_sender is not None:
+                    sc, resp_body = http_sender(hook.target, body_bytes, dict(headers), eff_timeout)
+                    status_code = int(sc)
+                    resp_preview = str(resp_body or "")[:500]
+                    ok = 200 <= status_code < 300
+                    if not ok:
+                        err_msg = f"HTTP {status_code}: {resp_preview[:160]}"
+                else:
+                    req = urllib.request.Request(
+                        hook.target,
+                        data=body_bytes,
+                        headers=headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                        status_code = int(getattr(resp, "status", None) or resp.getcode() or 200)
+                        resp_preview = resp.read(512).decode("utf-8", errors="replace")[:500]
+                        ok = 200 <= status_code < 300
+                        if not ok:
+                            err_msg = f"HTTP {status_code}"
+            except urllib.error.HTTPError as http_exc:
+                status_code = int(http_exc.code)
+                try:
+                    err_body = http_exc.read(512).decode("utf-8", errors="replace")
+                except Exception:
+                    err_body = ""
+                finally:
+                    try:
+                        http_exc.close()
+                    except Exception:
+                        pass
+                resp_preview = err_body[:500]
+                ok = False
+                err_msg = f"HTTP {status_code}: {resp_preview[:160] or http_exc.reason}"
+            except Exception as exc:
+                ok = False
+                err_msg = f"{type(exc).__name__}: {exc}"[:240]
+
+        elif hook.kind == "command":
+            cmd_env = dict(os.environ)
+            cmd_env["PATH"] = gui_path
+            cmd_env["SWARM_DB"] = str(store.db_path)
+            cmd_env["SWARM_HOOK_ID"] = hook.id
+            cmd_env["SWARM_HOOK_EVENT"] = event
+            cmd_env["SWARM_HOOK_PAYLOAD"] = body_str
+            pkg_str = str(PACKAGE_ROOT)
+            existing_py = cmd_env.get("PYTHONPATH", "")
+            if not existing_py:
+                cmd_env["PYTHONPATH"] = pkg_str
+            elif pkg_str not in existing_py.split(os.pathsep):
+                cmd_env["PYTHONPATH"] = f"{pkg_str}{os.pathsep}{existing_py}"
+
+            proc: Optional[subprocess.Popen[str]] = None
+            try:
+                proc = subprocess.Popen(
+                    CommandAdapter.build_exec_argv(hook.target),
+                    shell=False,
+                    cwd=str(target_cwd),
+                    env=cmd_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=(os.name != "nt"),
+                )
+                out_s, err_s = proc.communicate(input=body_str, timeout=eff_timeout)
+                rc = proc.returncode if proc.returncode is not None else 0
+                status_code = rc
+                combined = "\n".join(
+                    part for part in [(out_s or "").strip(), (err_s or "").strip()] if part
+                )
+                resp_preview = combined[:500]
+                ok = rc == 0
+                if not ok:
+                    err_msg = ((err_s or out_s or f"exit status {rc}").strip())[:240]
+            except subprocess.TimeoutExpired:
+                status_code = 124
+                ok = False
+                err_msg = f"Command hook timed out after {eff_timeout}s"
+                if proc is not None:
+                    try:
+                        if os.name != "nt":
+                            os.killpg(proc.pid, 9)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        proc.kill()
+                    proc.communicate()
+            except Exception as exc:
+                ok = False
+                err_msg = f"{type(exc).__name__}: {exc}"[:240]
+            finally:
+                if proc is not None:
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        proc.wait()
+
+        duration_ms = max(0, int((time.monotonic() - t0) * 1000))
+        rec = store.record_hook_delivery(
+            hook.id,
+            event,
+            hook.kind,
+            hook.target,
+            ok=ok,
+            status_code=status_code,
+            duration_ms=duration_ms,
+            error=err_msg,
+            payload_preview=payload_preview,
+            response_preview=resp_preview,
+        )
+        deliveries.append(rec)
+
+    return deliveries
 
 
 def _is_non_loopback_url(web_url: str) -> bool:
@@ -1008,8 +1224,19 @@ class SwarmRunner:
             )
             return
 
-        # 3. Automatic Quota Failover across drivers
+        # 3. Automatic Quota Failover across drivers (+ on_quota lifecycle hook)
         if result.quota_exhausted and not was_killed:
+            fire_lifecycle_hooks(
+                self.store,
+                "on_quota",
+                {
+                    "worker": member.name,
+                    "driver": active_driver,
+                    "model": active_model,
+                    "error": result.error,
+                },
+                repo_root=self.repo_root,
+            )
             next_driver = self._pick_quota_fallback_driver(member.driver)
             if next_driver is not None:
                 if hasattr(self.store, "record_handoff"):
@@ -1038,7 +1265,7 @@ class SwarmRunner:
                 )
                 return
 
-        # 4. Standard failure reporting
+        # 4. Standard failure reporting (+ on_error lifecycle hook)
         raw_err = result.error or result.output or f"exit status {result.returncode}"
         short_err = " ".join(raw_err.strip().split())
         if len(short_err) > 240:
@@ -1058,7 +1285,21 @@ class SwarmRunner:
             err_notice = (
                 f"@coordinator [error]{quota_tag} Worker {member.name} ({member.driver}) failed: {short_err}"
             )
-            self.store.post_message(member.name, err_notice, channel="main")
+            err_msg_rec = self.store.post_message(member.name, err_notice, channel="main")
+            fire_lifecycle_hooks(
+                self.store,
+                "on_error",
+                {
+                    "worker": member.name,
+                    "driver": active_driver,
+                    "model": active_model,
+                    "error": short_err,
+                    "returncode": result.returncode,
+                    "quota_exhausted": bool(result.quota_exhausted),
+                    "message": err_msg_rec.to_dict(),
+                },
+                repo_root=self.repo_root,
+            )
 
     def _record_stall_seq(self, seq: int) -> bool:
         if hasattr(self.store, "record_stall_alert"):
@@ -1095,16 +1336,26 @@ class SwarmRunner:
         idle_s = float(info.get("idle_seconds") or self.stall_timeout)
         waiting = info.get("waiting_members") or []
         waiting_str = ", ".join(str(n) for n in waiting) if waiting else "none"
-        return self.store.post_message(
+        stall_msg = self.store.post_message(
             "monitor",
             f"@coordinator [stall] Board idle for {idle_s:.1f}s at #{head_seq} with unfinished work (waiting: {waiting_str}).",
             channel="main",
         )
+        fire_lifecycle_hooks(
+            self.store,
+            "on_stall",
+            {"message": stall_msg.to_dict(), "stall": info},
+            repo_root=self.repo_root,
+        )
+        return stall_msg
 
     def sync_tasks_from_board(self) -> List[TaskRecord]:
-        """Synchronizes structured DAG task completion/review states from [done] [task:<id>] board posts."""
+        """Synchronizes structured DAG task completion/review states and coordinator [done] events from board posts."""
         if not hasattr(self.store, "get_task") or not hasattr(self.store, "update_task"):
             return []
+
+        completed_task_events: List[Dict[str, Any]] = []
+        coord_done_msgs: List[MessageRecord] = []
 
         with self._task_lock:
             raw_cursor = self.store.get_meta("task_sync_cursor") or "0"
@@ -1123,6 +1374,10 @@ class SwarmRunner:
                 unquoted_text = _INLINE_CODE_RE.sub("", msg.text)
                 if not _DONE_TAG_RE.search(unquoted_text):
                     continue
+
+                if msg.sender == "coordinator":
+                    coord_done_msgs.append(msg)
+
                 tids = list(
                     dict.fromkeys(m.group(1).lower() for m in _TASK_TAG_RE.finditer(unquoted_text))
                 )
@@ -1154,13 +1409,39 @@ class SwarmRunner:
                             result_seq=msg.seq,
                             result_summary=summary,
                         )
+                        completed_task_events.append(
+                            {
+                                "task": updated.to_dict(),
+                                "newly_unblocked": [u.id for u in unblocked],
+                                "result_seq": msg.seq,
+                            }
+                        )
                         for item in [updated, *unblocked]:
                             if item.id not in seen_ids:
                                 seen_ids.add(item.id)
                                 progressed.append(item)
 
             self.store.set_meta("task_sync_cursor", str(max_seen))
-            return progressed
+
+        for ev_payload in completed_task_events:
+            fire_lifecycle_hooks(
+                self.store,
+                "on_task_done",
+                ev_payload,
+                repo_root=self.repo_root,
+            )
+
+        for c_msg in coord_done_msgs:
+            if self.store.get_meta("last_on_done_hook_seq") != str(c_msg.seq):
+                self.store.set_meta("last_on_done_hook_seq", str(c_msg.seq))
+                fire_lifecycle_hooks(
+                    self.store,
+                    "on_done",
+                    {"message": c_msg.to_dict()},
+                    repo_root=self.repo_root,
+                )
+
+        return progressed
 
     def dispatch_ready_tasks(self) -> List[MessageRecord]:
         """Atomically claims pending assigned DAG tasks and posts their @assignee wakeup briefs."""

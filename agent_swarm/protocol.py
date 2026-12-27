@@ -24,12 +24,24 @@ VALID_TASK_STATUSES = (
     "failed",
     "cancelled",
 )
+VALID_HOOK_EVENTS = (
+    "on_done",
+    "on_task_done",
+    "on_stall",
+    "on_error",
+    "on_quota",
+    "on_merge",
+    "on_checkpoint",
+    "*",
+)
+VALID_HOOK_KINDS = ("http", "command")
 PRIVILEGED_VIEWERS = ("coordinator", "monitor", "narrator", "human")
 WAKE_ALL_CHANNEL_VIEWERS = ("coordinator", "monitor", "narrator")
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 _TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _CHECKPOINT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_HOOK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _CHANNEL_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@#([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEMBER_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEDIA_LINE_RE = re.compile(r"(?:^|[\s>*(\[-])(screenshot|artifact):\s*(.+)$", re.IGNORECASE)
@@ -96,6 +108,15 @@ def validate_checkpoint_id(checkpoint_id: str) -> str:
             f"Invalid checkpoint_id {checkpoint_id!r}: must match lowercase [a-z0-9][a-z0-9_-]{{0,47}}"
         )
     return checkpoint_id
+
+
+def validate_hook_id(hook_id: str) -> str:
+    """Validate a lifecycle hook identifier (lowercase [a-z0-9][a-z0-9_-]{0,47})."""
+    if not isinstance(hook_id, str) or not _HOOK_ID_RE.match(hook_id):
+        raise ValueError(
+            f"Invalid hook_id {hook_id!r}: must match lowercase [a-z0-9][a-z0-9_-]{{0,47}}"
+        )
+    return hook_id
 
 
 def parse_mentions(text: str) -> tuple[list[str], list[str], bool]:
@@ -441,6 +462,38 @@ class TaskRecord:
             "dispatched": bool(self.dispatched),
             "result_seq": self.result_seq,
             "result_summary": self.result_summary,
+            "created_at": _epoch_to_iso(self.created_at),
+            "updated_at": _epoch_to_iso(self.updated_at),
+        }
+
+
+@dataclass
+class HookRecord:
+    id: str
+    events: list[str] = field(default_factory=list)
+    kind: str = "http"
+    target: str = ""
+    secret: str = ""
+    enabled: bool = True
+    timeout_sec: float = 10.0
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+    def to_dict(self, *, redact_secret: bool = True) -> dict[str, Any]:
+        has_secret = bool(self.secret)
+        if redact_secret:
+            exposed_secret = "***" if has_secret else ""
+        else:
+            exposed_secret = self.secret
+        return {
+            "id": self.id,
+            "events": list(self.events),
+            "kind": self.kind,
+            "target": self.target,
+            "has_secret": has_secret,
+            "secret": exposed_secret,
+            "enabled": bool(self.enabled),
+            "timeout_sec": float(self.timeout_sec),
             "created_at": _epoch_to_iso(self.created_at),
             "updated_at": _epoch_to_iso(self.updated_at),
         }
@@ -1061,6 +1114,88 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
                 visited.add(curr)
                 stack.extend(cfg_adj[curr])
 
+    raw_hooks = raw.get("hooks", sec.get("hooks", []))
+    if raw_hooks is None:
+        raw_hooks = []
+    if not isinstance(raw_hooks, list):
+        raise ValueError("'hooks' must be an array of tables")
+    hooks: list[dict[str, Any]] = []
+    seen_hook_ids: set[str] = set()
+    auto_hook_idx = 1
+    for idx, h_item in enumerate(raw_hooks):
+        h_obj = h_item.to_dict(redact_secret=True) if isinstance(h_item, HookRecord) else h_item
+        if not isinstance(h_obj, dict):
+            raise ValueError(f"hooks[{idx}] must be a table")
+
+        raw_hid = h_obj.get("id")
+        if raw_hid is None or (isinstance(raw_hid, str) and not raw_hid.strip()):
+            while f"hook-{auto_hook_idx}" in seen_hook_ids:
+                auto_hook_idx += 1
+            hid = f"hook-{auto_hook_idx}"
+            auto_hook_idx += 1
+        else:
+            hid = validate_hook_id(raw_hid.strip() if isinstance(raw_hid, str) else raw_hid)
+        if hid in seen_hook_ids:
+            raise ValueError(f"Duplicate hook id {hid!r} in config")
+        seen_hook_ids.add(hid)
+
+        raw_events = h_obj.get("events", [])
+        if isinstance(raw_events, str):
+            ev_candidates = [e.strip() for e in raw_events.split(",") if e.strip()]
+        elif isinstance(raw_events, list):
+            ev_candidates = [str(e).strip() for e in raw_events if str(e).strip()]
+        else:
+            raise ValueError(f"hooks[{idx}].events must be a list of hook event names")
+        if not ev_candidates:
+            raise ValueError(f"hooks[{idx}].events must be non-empty")
+        h_events: list[str] = []
+        for ev in ev_candidates:
+            if ev not in VALID_HOOK_EVENTS:
+                raise ValueError(
+                    f"hooks[{idx}].events contains invalid event {ev!r}; "
+                    f"expected one of {VALID_HOOK_EVENTS}"
+                )
+            if ev not in h_events:
+                h_events.append(ev)
+
+        h_kind = str(h_obj.get("kind") or "").strip()
+        if h_kind not in VALID_HOOK_KINDS:
+            raise ValueError(
+                f"hooks[{idx}].kind {h_kind!r} invalid; expected one of {VALID_HOOK_KINDS}"
+            )
+
+        h_target_raw = h_obj.get("target")
+        if not isinstance(h_target_raw, str) or not h_target_raw.strip():
+            raise ValueError(f"hooks[{idx}].target must be a non-empty string")
+        h_target = h_target_raw.strip()
+        if h_kind == "http" and not h_target.startswith(("http://", "https://")):
+            raise ValueError(
+                f"hooks[{idx}].target {h_target!r} must start with http:// or https://"
+            )
+
+        h_enabled_raw = h_obj.get("enabled", True)
+        if not isinstance(h_enabled_raw, bool):
+            raise ValueError(f"hooks[{idx}].enabled must be a boolean")
+
+        h_timeout_raw = h_obj.get("timeout_sec", h_obj.get("timeout", 10.0))
+        if isinstance(h_timeout_raw, bool) or not isinstance(h_timeout_raw, (int, float)):
+            raise ValueError(f"hooks[{idx}].timeout_sec must be a positive number")
+        h_timeout = float(h_timeout_raw)
+        if h_timeout <= 0:
+            raise ValueError(f"hooks[{idx}].timeout_sec must be > 0")
+
+        # Note: secret is intentionally omitted from normalized config so secrets never leak to TOML
+        hooks.append(
+            {
+                "id": hid,
+                "events": h_events,
+                "kind": h_kind,
+                "target": h_target,
+                "enabled": h_enabled_raw,
+                "timeout_sec": h_timeout,
+            }
+        )
+
     return {
         "title": title,
         "quota_fallback": quota_fallback,
@@ -1070,6 +1205,7 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
         "channels": channels,
         "workers": workers,
         "tasks": tasks,
+        "hooks": hooks,
     }
 
 
@@ -1262,6 +1398,16 @@ def dump_swarm_config_toml(config: dict[str, Any]) -> str:
             lines.append(
                 f"description = {_format_toml_multiline_or_basic(t.get('description', ''))}"
             )
+        lines.append("")
+
+    for h in norm.get("hooks", []):
+        lines.append("[[hooks]]")
+        lines.append(f"id = {_format_toml_basic_string(h['id'])}")
+        lines.append(f"kind = {_format_toml_basic_string(h['kind'])}")
+        lines.append(f"events = {_format_toml_value(h['events'])}")
+        lines.append(f"target = {_format_toml_basic_string(h['target'])}")
+        lines.append(f"enabled = {_format_toml_value(bool(h.get('enabled', True)))}")
+        lines.append(f"timeout_sec = {_format_toml_value(float(h.get('timeout_sec', 10.0)))}")
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

@@ -712,7 +712,7 @@ class WorkspaceManager:
         timeout: float = 180.0,
     ) -> Dict[str, Any]:
         """Executes a pre-merge verification shell command inside workspace_path with GUI-safe PATH."""
-        from agent_swarm.adapters import PACKAGE_ROOT, build_gui_safe_path
+        from agent_swarm.adapters import PACKAGE_ROOT, CommandAdapter, build_gui_safe_path
 
         target_cwd = Path(workspace_path).expanduser().resolve() if workspace_path else self.repo_root
         env = dict(os.environ)
@@ -734,8 +734,8 @@ class WorkspaceManager:
         rc = 1
 
         proc = subprocess.Popen(
-            verify_cmd,
-            shell=True,
+            CommandAdapter.build_exec_argv(verify_cmd),
+            shell=False,
             cwd=str(target_cwd),
             env=env,
             stdin=subprocess.DEVNULL,

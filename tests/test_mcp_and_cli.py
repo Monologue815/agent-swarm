@@ -113,6 +113,7 @@ class TestMCPStdioServer(unittest.TestCase):
                 "swarm://board/tasks",
                 "swarm://board/stats",
                 "swarm://board/checkpoints",
+                "swarm://board/hooks",
                 "swarm://ui/dashboard",
             }
             self.assertTrue(expected_uris.issubset(uris), f"Missing MCP resources: {uris}")
@@ -997,9 +998,11 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertIn("SWARM_AUTH_TOKEN", codex_toml)
 
     def test_v120_checkpoint_cli_lifecycle(self) -> None:
+        from agent_swarm import __version__
+
         r_ver = self._run_cli("--version")
         self.assertEqual(r_ver.returncode, 0)
-        self.assertIn("1.2.0", r_ver.stdout + r_ver.stderr)
+        self.assertIn(__version__, r_ver.stdout + r_ver.stderr)
 
         self._run_cli("init", "--title", "v1.2.0 CLI Checkpoint Swarm")
         self._run_cli("post", "Milestone before CLI checkpoint")
@@ -1022,6 +1025,41 @@ class TestCLISubcommands(unittest.TestCase):
 
         r_del = self._run_cli("checkpoint", "delete", "cli-cp1")
         self.assertEqual(r_del.returncode, 0, f"checkpoint delete failed: {r_del.stderr}\n{r_del.stdout}")
+
+    def test_v130_hook_cli_lifecycle(self) -> None:
+        self._run_cli("init", "--title", "v1.3.0 CLI Hook Swarm")
+        cmd_target = f'"{sys.executable}" -c "print(\'cli_hook_ok\')"'
+
+        r_add = self._run_cli(
+            "hook",
+            "add",
+            "--id",
+            "cli-hook1",
+            "--kind",
+            "command",
+            "--target",
+            cmd_target,
+            "--events",
+            "on_done,on_stall",
+        )
+        self.assertEqual(r_add.returncode, 0, f"hook add failed: {r_add.stderr}\n{r_add.stdout}")
+
+        r_ls = self._run_cli("hook", "list")
+        self.assertEqual(r_ls.returncode, 0)
+        self.assertIn("cli-hook1", r_ls.stdout)
+
+        r_test = self._run_cli("hook", "test", "cli-hook1", "--event", "on_done")
+        self.assertEqual(r_test.returncode, 0, f"hook test failed: {r_test.stderr}\n{r_test.stdout}")
+
+        r_deliv = self._run_cli("hook", "deliveries")
+        self.assertEqual(r_deliv.returncode, 0, f"hook deliveries failed: {r_deliv.stderr}\n{r_deliv.stdout}")
+        self.assertIn("cli-hook1", r_deliv.stdout)
+
+        r_dis = self._run_cli("hook", "disable", "cli-hook1")
+        self.assertEqual(r_dis.returncode, 0, f"hook disable failed: {r_dis.stderr}\n{r_dis.stdout}")
+
+        r_rm = self._run_cli("hook", "delete", "cli-hook1")
+        self.assertEqual(r_rm.returncode, 0, f"hook delete failed: {r_rm.stderr}\n{r_rm.stdout}")
 
 
 if __name__ == "__main__":

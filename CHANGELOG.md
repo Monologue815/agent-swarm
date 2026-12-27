@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.0] - 2026-12-28
+
+### Added
+- **HMAC-SHA256 Event Webhooks & Shell Lifecycle Hooks (`HookRecord` & `fire_lifecycle_hooks`)**: Subscribe `http` webhooks (signed with `X-Swarm-Signature-256: sha256=<hex>` HMAC-SHA256, `X-Swarm-Event`, `X-Swarm-Hook-Id`) or `command` shell hooks (`SWARM_HOOK_EVENT` + JSON envelope on `stdin`) to `on_done`, `on_task_done`, `on_stall`, `on_error`, `on_quota`, `on_merge`, `on_checkpoint`, or `*`, backed by SQLite `hooks` and `hook_deliveries` audit tables.
+- **Automatic Lifecycle Event Firing**: Wired into `SwarmRunner` (`on_task_done`, `on_done`, `on_stall`, `on_error`, `on_quota`) and `SwarmToolHandler` (`on_merge`, `on_checkpoint`, `on_done`).
+- **Declarative `[[hooks]]`, CLI, SDK, 8th MCP Resource & Web UI**: `[[hooks]]` in `swarm.toml` (redacting secrets on export), `agent-swarm hook <add|list|show|enable|disable|delete|test|deliveries>`, `SwarmClient` hook methods, `swarm://board/hooks` MCP resource, and Web Dashboard **Lifecycle Webhooks & Shell Hooks Deck** (`GET/POST /api/hooks`).
+
+---
+
 ## [1.2.0] - 2026-12-28
 
 ### Added
@@ -103,6 +112,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Initial Release**: Zero-dependency SQLite WAL shared message board, `@mention` wakeup doorbell protocol, channels, dual-mode MCP stdio server (NDJSON + `Content-Length` framing) & `agent-swarm` CLI, headless worker spawning (`codex`, `claude`, `gemini`, `command`, `mock`), Git worktree/clone isolation, external multi-terminal `join` mode, real-time SSE Web Dashboard, and Coordinator/Worker `SKILL.md` playbooks.
 
+[1.3.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.0.0

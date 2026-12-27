@@ -1370,6 +1370,93 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not post a '[checkpoint]' audit message on the board after restore.",
     )
 
+    # hook
+    p_hook = sub.add_parser(
+        "hook",
+        parents=[common],
+        help="Manage HMAC-SHA256 HTTP webhooks and shell lifecycle hooks plus delivery audit logs.",
+    )
+    p_hook.add_argument(
+        "op",
+        nargs="?",
+        choices=[
+            "add",
+            "create",
+            "list",
+            "show",
+            "get",
+            "update",
+            "enable",
+            "disable",
+            "delete",
+            "test",
+            "deliveries",
+        ],
+        default="list",
+        help="Hook operation: add, list, show, update, enable, disable, delete, test, or deliveries.",
+    )
+    p_hook.add_argument(
+        "hook_id",
+        nargs="?",
+        default=None,
+        help="Hook ID (optional on 'add'/'test'/'deliveries'; required on 'show'/'update'/'enable'/'disable'/'delete').",
+    )
+    p_hook.add_argument(
+        "--id",
+        dest="hook_id_flag",
+        default=None,
+        help="Explicit hook ID (e.g. hook-1 or slack-alerts).",
+    )
+    p_hook.add_argument(
+        "--kind",
+        "-k",
+        choices=["http", "command"],
+        default=None,
+        help="Hook transport kind ('http' webhook or 'command' shell command).",
+    )
+    p_hook.add_argument(
+        "--target",
+        "-t",
+        default=None,
+        help="HTTP(S) webhook URL or shell command string.",
+    )
+    p_hook.add_argument(
+        "--events",
+        "-e",
+        action="append",
+        default=None,
+        help="Comma-separated or repeatable lifecycle events (e.g. on_done,on_stall).",
+    )
+    p_hook.add_argument(
+        "--secret",
+        "-s",
+        default=None,
+        help="Optional HMAC-SHA256 signing secret for HTTP webhooks (X-Swarm-Signature-256).",
+    )
+    p_hook.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Hook execution timeout in seconds (default: 10).",
+    )
+    p_hook.add_argument(
+        "--disabled",
+        action="store_true",
+        help="Create hook in disabled state.",
+    )
+    p_hook.add_argument(
+        "--event",
+        default=None,
+        help="Event filter for 'list' or simulated event name for 'test' (default: on_done).",
+    )
+    p_hook.add_argument(
+        "--limit",
+        "-n",
+        type=int,
+        default=50,
+        help="Max delivery log entries to return for 'deliveries' (default: 50).",
+    )
+
     # export
     p_export = sub.add_parser(
         "export",
@@ -3102,6 +3189,126 @@ def _cmd_checkpoint(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hook(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    op_map = {"create": "add", "show": "get"}
+    op = op_map.get(args.op, args.op)
+    hook_id = args.hook_id_flag or args.hook_id
+
+    tool_args: dict[str, Any] = {
+        "action": "hook",
+        "op": op,
+    }
+    if hook_id:
+        tool_args["hook_id"] = hook_id
+
+    if op == "add":
+        if args.kind is not None:
+            tool_args["kind"] = args.kind
+        if args.target is not None:
+            tool_args["target"] = args.target
+        if args.events is not None:
+            tool_args["events"] = args.events
+        elif args.event is not None:
+            tool_args["events"] = [args.event]
+        if args.secret is not None:
+            tool_args["secret"] = args.secret
+        if args.timeout is not None:
+            tool_args["timeout"] = args.timeout
+        if args.disabled:
+            tool_args["enabled"] = False
+    elif op == "list":
+        if args.event:
+            tool_args["event"] = args.event
+    elif op == "update":
+        if args.kind is not None:
+            tool_args["kind"] = args.kind
+        if args.target is not None:
+            tool_args["target"] = args.target
+        if args.events is not None:
+            tool_args["events"] = args.events
+        if args.secret is not None:
+            tool_args["secret"] = args.secret
+        if args.timeout is not None:
+            tool_args["timeout"] = args.timeout
+        if args.disabled:
+            tool_args["enabled"] = False
+    elif op == "test":
+        tool_args["event"] = args.event or "on_done"
+    elif op == "deliveries":
+        tool_args["limit"] = args.limit
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    if op in ("add", "get", "update", "enable", "disable"):
+        h = res.get("hook") or {}
+        state = "enabled" if h.get("enabled") else "disabled"
+        ev_str = ",".join(str(e) for e in (h.get("events") or []))
+        hmac_tag = " [HMAC-SHA256]" if h.get("has_secret") else ""
+        print(
+            f"Hook {h.get('id')} ({h.get('kind')}, {state}{hmac_tag}): "
+            f"events=[{ev_str}] -> {h.get('target')}"
+        )
+        return 0
+
+    if op == "list":
+        hooks = res.get("hooks") or []
+        if not hooks:
+            print("(no lifecycle hooks registered)")
+            return 0
+        rows: list[list[str]] = []
+        for h in hooks:
+            rows.append(
+                [
+                    str(h.get("id") or ""),
+                    str(h.get("kind") or ""),
+                    "yes" if h.get("enabled") else "no",
+                    "hmac" if h.get("has_secret") else "-",
+                    ",".join(str(e) for e in (h.get("events") or [])),
+                    f"{float(h.get('timeout_sec') or 10.0):.1f}s",
+                    str(h.get("target") or ""),
+                ]
+            )
+        print(_format_table(["ID", "KIND", "ENABLED", "AUTH", "EVENTS", "TIMEOUT", "TARGET"], rows))
+        return 0
+
+    if op == "delete":
+        if res.get("deleted"):
+            print(f"Deleted hook {res.get('hook_id', hook_id)}")
+        else:
+            print(f"Hook not found: {res.get('hook_id', hook_id)}")
+        return 0
+
+    if op in ("test", "deliveries"):
+        deliveries = res.get("deliveries") or []
+        if not deliveries:
+            print("(no hook deliveries recorded)")
+            return 0
+        rows = []
+        for d in deliveries:
+            verdict = "OK" if d.get("ok") else "FAIL"
+            code = str(d.get("status_code")) if d.get("status_code") is not None else "-"
+            err = str(d.get("error") or "")
+            rows.append(
+                [
+                    str(d.get("hook_id") or ""),
+                    str(d.get("event") or ""),
+                    str(d.get("kind") or ""),
+                    verdict,
+                    code,
+                    f"{int(d.get('duration_ms') or 0)}ms",
+                    err[:60] if err else str(d.get("created_at") or ""),
+                ]
+            )
+        print(_format_table(["HOOK_ID", "EVENT", "KIND", "STATUS", "CODE", "DURATION", "DETAIL"], rows))
+        return 0
+
+    return 0
+
+
 def _cmd_export(args: argparse.Namespace) -> int:
     _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
     tool_args: dict[str, Any] = {
@@ -3316,6 +3523,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "stats": _cmd_stats,
         "compact": _cmd_compact,
         "checkpoint": _cmd_checkpoint,
+        "hook": _cmd_hook,
         "export": _cmd_export,
         "tui": _cmd_tui,
         "swarms": _cmd_swarms,

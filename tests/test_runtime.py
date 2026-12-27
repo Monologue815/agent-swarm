@@ -27,6 +27,7 @@ from agent_swarm.runner import (
     SwarmRunner,
     discover_swarms,
     export_swarm_report,
+    fire_lifecycle_hooks,
     interrupt_member_process,
     read_worker_log,
     run_environment_diagnostics,
@@ -1108,6 +1109,94 @@ class TestAdaptersAndRunner(unittest.TestCase):
             self.assertFalse((wt / "rogue_untracked.tmp").exists())
         finally:
             wm.cleanup("wt-travel", "worktree", wt_str, br)
+
+    def test_v130_hmac_webhook_command_hooks_and_runner_lifecycle_events(self) -> None:
+        import hashlib
+        import hmac
+
+        # 1. HTTP webhook with HMAC-SHA256 signature verification via http_sender
+        secret_key = "hmac-shared-secret-v130"
+        self.store.add_hook(
+            "http-sig",
+            events=["on_done"],
+            kind="http",
+            target="https://webhook.example.test/swarm",
+            secret=secret_key,
+        )
+        captured_http = []
+
+        def fake_http_sender(url: str, body: bytes, headers: dict, timeout: float) -> tuple:
+            captured_http.append((url, body, dict(headers), timeout))
+            return 200, '{"received":true}'
+
+        http_delivs = fire_lifecycle_hooks(
+            self.store,
+            "on_done",
+            {"summary": "All green"},
+            repo_root=self.root,
+            http_sender=fake_http_sender,
+        )
+        self.assertEqual(len(http_delivs), 1)
+        self.assertTrue(http_delivs[0]["ok"])
+        self.assertEqual(len(captured_http), 1)
+        sent_url, sent_body, sent_headers, _ = captured_http[0]
+        self.assertEqual(sent_url, "https://webhook.example.test/swarm")
+        expected_sig = "sha256=" + hmac.new(secret_key.encode("utf-8"), sent_body, hashlib.sha256).hexdigest()
+        self.assertEqual(sent_headers.get("X-Swarm-Signature-256"), expected_sig)
+        self.assertEqual(sent_headers.get("X-Swarm-Event"), "on_done")
+        envelope = json.loads(sent_body.decode("utf-8"))
+        self.assertEqual(envelope["event"], "on_done")
+        self.assertEqual(envelope["data"]["summary"], "All green")
+
+        # Disable HTTP hook before running automated SwarmRunner ticks
+        self.store.update_hook("http-sig", enabled=False)
+
+        # 2. Command hook + automatic SwarmRunner firing on on_task_done, on_error, and on_stall
+        audit_jsonl = self.root / "hook_events.jsonl"
+        hook_py = (
+            "import json, os, sys\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            f"with open({repr(str(audit_jsonl))}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'env_event': os.environ['SWARM_HOOK_EVENT'], 'body_event': payload['event']}) + '\\n')\n"
+        )
+        self.store.add_hook(
+            "cmd-audit",
+            events=["on_task_done", "on_error", "on_stall"],
+            kind="command",
+            target=f'"{sys.executable}" -c {repr(hook_py)}',
+        )
+
+        self.store.add_member("hook-ok", mode="spawn", driver="mock", post_brief=False, workspace_path=str(self.root))
+        self.store.create_task("t-hook", title="Trigger on_task_done", assignee="hook-ok")
+        self.store.add_member(
+            "hook-fail",
+            brief="fail:simulated_hook_error",
+            mode="spawn",
+            driver="mock",
+            workspace_path=str(self.root),
+        )
+
+        runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05, stall_timeout=0.02)
+        runner.tick_once()
+        runner.tick_once()
+
+        self.store.post_message("hook-ok", "Idle post before stall check")
+        time.sleep(0.05)
+        runner.check_stall_once()
+
+        self.assertTrue(audit_jsonl.is_file(), "Command hook did not write audit log")
+        recorded_events = {
+            json.loads(line)["env_event"]
+            for line in audit_jsonl.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        self.assertIn("on_task_done", recorded_events)
+        self.assertIn("on_error", recorded_events)
+        self.assertIn("on_stall", recorded_events)
+
+        db_delivs = self.store.list_hook_deliveries(hook_id="cmd-audit")
+        self.assertGreaterEqual(len(db_delivs), 3)
+        self.assertTrue(all(d["ok"] for d in db_delivs))
 
 
 if __name__ == "__main__":

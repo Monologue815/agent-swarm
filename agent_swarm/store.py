@@ -18,11 +18,14 @@ from typing import Any, Callable, Iterator, Optional, Sequence, TypeVar, Union
 
 from agent_swarm.protocol import (
     ChannelRecord,
+    HookRecord,
     MemberRecord,
     MessageRecord,
     PRIVILEGED_VIEWERS,
     TaskRecord,
     VALID_DRIVERS,
+    VALID_HOOK_EVENTS,
+    VALID_HOOK_KINDS,
     VALID_MODES,
     VALID_STATUSES,
     VALID_TASK_STATUSES,
@@ -36,6 +39,7 @@ from agent_swarm.protocol import (
     split_group_member_name,
     validate_channel_name,
     validate_checkpoint_id,
+    validate_hook_id,
     validate_member_name,
     validate_task_id,
 )
@@ -318,6 +322,42 @@ class SwarmStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_turn_telemetry_worker ON turn_telemetry(worker, id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hooks (
+                    id TEXT PRIMARY KEY,
+                    events_json TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    secret TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    timeout_sec REAL NOT NULL DEFAULT 10.0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hook_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    hook_id TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    status_code INTEGER,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    error TEXT,
+                    payload_preview TEXT NOT NULL DEFAULT '',
+                    response_preview TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_hook_deliveries_hook_id ON hook_deliveries(hook_id, id)"
             )
             try:
                 conn.execute(
@@ -3065,3 +3105,324 @@ class SwarmStore:
                 return False
             shutil.rmtree(str(cp_dir))
         return True
+
+    # ------------------------------------------------------------------
+    # Event Webhooks & Lifecycle Hooks + Delivery Audit (v1.3.0)
+    # ------------------------------------------------------------------
+
+    _UPDATABLE_HOOK_FIELDS = {
+        "events",
+        "kind",
+        "target",
+        "secret",
+        "enabled",
+        "timeout_sec",
+        "timeout",
+    }
+
+    @staticmethod
+    def _row_to_hook(row: sqlite3.Row) -> HookRecord:
+        return HookRecord(
+            id=str(row["id"]),
+            events=list(json.loads(row["events_json"])),
+            kind=str(row["kind"]),
+            target=str(row["target"]),
+            secret=str(row["secret"] or ""),
+            enabled=bool(row["enabled"]),
+            timeout_sec=float(row["timeout_sec"]),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_hook_delivery_dict(row: sqlite3.Row) -> dict[str, Any]:
+        created_iso = datetime.fromtimestamp(
+            float(row["created_at"]), tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        return {
+            "id": int(row["id"]),
+            "hook_id": str(row["hook_id"]),
+            "event": str(row["event"]),
+            "kind": str(row["kind"]),
+            "target": str(row["target"]),
+            "ok": bool(row["ok"]),
+            "status_code": int(row["status_code"]) if row["status_code"] is not None else None,
+            "duration_ms": int(row["duration_ms"]),
+            "error": row["error"],
+            "payload_preview": str(row["payload_preview"] or ""),
+            "response_preview": str(row["response_preview"] or ""),
+            "created_at": created_iso,
+        }
+
+    @staticmethod
+    def _validate_hook_spec(
+        *,
+        events: Union[Sequence[str], str],
+        kind: str,
+        target: str,
+        timeout_sec: float,
+    ) -> tuple[list[str], str, str, float]:
+        if not isinstance(kind, str) or kind.strip() not in VALID_HOOK_KINDS:
+            raise ValueError(f"Invalid hook kind {kind!r}; expected one of {VALID_HOOK_KINDS}")
+        norm_kind = kind.strip()
+
+        if isinstance(events, str):
+            ev_items = [e.strip() for e in events.split(",") if e.strip()]
+        elif isinstance(events, (list, tuple)):
+            ev_items = [str(e).strip() for e in events if e is not None and str(e).strip()]
+        else:
+            raise ValueError("events must be a non-empty sequence of hook event names")
+
+        if not ev_items:
+            raise ValueError("events must contain at least one hook event")
+
+        norm_events: list[str] = []
+        for ev in ev_items:
+            if ev not in VALID_HOOK_EVENTS:
+                raise ValueError(
+                    f"Invalid hook event {ev!r}; expected one of {VALID_HOOK_EVENTS}"
+                )
+            if ev not in norm_events:
+                norm_events.append(ev)
+
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("Hook target must be a non-empty string")
+        norm_target = target.strip()
+        if norm_kind == "http" and not norm_target.startswith(("http://", "https://")):
+            raise ValueError(
+                f"HTTP webhook target {norm_target!r} must start with 'http://' or 'https://'"
+            )
+
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+            raise ValueError("timeout_sec must be a positive number")
+        norm_timeout = float(timeout_sec)
+        if norm_timeout <= 0:
+            raise ValueError("timeout_sec must be > 0")
+
+        return (norm_events, norm_kind, norm_target, norm_timeout)
+
+    def add_hook(
+        self,
+        hook_id: Optional[str] = None,
+        *,
+        events: Sequence[str],
+        kind: str,
+        target: str,
+        secret: str = "",
+        enabled: bool = True,
+        timeout_sec: float = 10.0,
+    ) -> HookRecord:
+        """Register a new HTTP webhook or shell command lifecycle hook."""
+        if secret is not None and not isinstance(secret, str):
+            raise ValueError("secret must be a string")
+        norm_events, norm_kind, norm_target, norm_timeout = self._validate_hook_spec(
+            events=events,
+            kind=kind,
+            target=target,
+            timeout_sec=timeout_sec,
+        )
+
+        with self._write_tx() as conn:
+            if hook_id is None or (isinstance(hook_id, str) and not hook_id.strip()):
+                existing_ids = {
+                    str(r["id"]) for r in conn.execute("SELECT id FROM hooks").fetchall()
+                }
+                idx = 1
+                while f"hook-{idx}" in existing_ids:
+                    idx += 1
+                hid = f"hook-{idx}"
+            else:
+                hid = validate_hook_id(hook_id.strip() if isinstance(hook_id, str) else hook_id)
+                dup = conn.execute("SELECT id FROM hooks WHERE id = ?", (hid,)).fetchone()
+                if dup is not None:
+                    raise ValueError(f"Hook {hid!r} already exists")
+
+            now_epoch = time.time()
+            conn.execute(
+                """
+                INSERT INTO hooks (
+                    id, events_json, kind, target, secret, enabled, timeout_sec,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    hid,
+                    json.dumps(norm_events),
+                    norm_kind,
+                    norm_target,
+                    str(secret or ""),
+                    1 if bool(enabled) else 0,
+                    norm_timeout,
+                    now_epoch,
+                    now_epoch,
+                ),
+            )
+            row = conn.execute("SELECT * FROM hooks WHERE id = ?", (hid,)).fetchone()
+            return self._row_to_hook(row)
+
+    def get_hook(self, hook_id: str) -> Optional[HookRecord]:
+        conn = self._get_conn()
+        row = conn.execute("SELECT * FROM hooks WHERE id = ?", (hook_id,)).fetchone()
+        if row is None:
+            return None
+        return self._row_to_hook(row)
+
+    def list_hooks(
+        self,
+        *,
+        event: Optional[str] = None,
+        enabled_only: bool = False,
+    ) -> list[HookRecord]:
+        conn = self._get_conn()
+        if enabled_only:
+            rows = conn.execute(
+                "SELECT * FROM hooks WHERE enabled = 1 ORDER BY rowid ASC"
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM hooks ORDER BY rowid ASC").fetchall()
+
+        hooks = [self._row_to_hook(r) for r in rows]
+        if event is not None and event != "":
+            ev = event.strip()
+            if ev not in VALID_HOOK_EVENTS:
+                raise ValueError(f"Invalid hook event {ev!r}; expected one of {VALID_HOOK_EVENTS}")
+            if ev != "*":
+                hooks = [h for h in hooks if ev in h.events or "*" in h.events]
+        return hooks
+
+    def update_hook(self, hook_id: str, **fields: Any) -> HookRecord:
+        unknown = set(fields.keys()) - self._UPDATABLE_HOOK_FIELDS
+        if unknown:
+            raise ValueError(f"Unknown hook fields: {sorted(unknown)}")
+
+        with self._write_tx() as conn:
+            existing = conn.execute("SELECT * FROM hooks WHERE id = ?", (hook_id,)).fetchone()
+            if existing is None:
+                raise ValueError(f"Hook {hook_id!r} does not exist")
+            cur = self._row_to_hook(existing)
+
+            raw_events = fields.get("events", cur.events)
+            raw_kind = fields.get("kind", cur.kind)
+            raw_target = fields.get("target", cur.target)
+            raw_timeout = fields.get("timeout_sec", fields.get("timeout", cur.timeout_sec))
+
+            norm_events, norm_kind, norm_target, norm_timeout = self._validate_hook_spec(
+                events=raw_events,
+                kind=raw_kind,
+                target=raw_target,
+                timeout_sec=raw_timeout,
+            )
+
+            if "secret" in fields:
+                if fields["secret"] is not None and not isinstance(fields["secret"], str):
+                    raise ValueError("secret must be a string")
+                new_secret = str(fields["secret"] or "")
+            else:
+                new_secret = cur.secret
+
+            new_enabled = bool(fields["enabled"]) if "enabled" in fields else cur.enabled
+            now_epoch = time.time()
+
+            conn.execute(
+                """
+                UPDATE hooks
+                SET events_json = ?,
+                    kind = ?,
+                    target = ?,
+                    secret = ?,
+                    enabled = ?,
+                    timeout_sec = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(norm_events),
+                    norm_kind,
+                    norm_target,
+                    new_secret,
+                    1 if new_enabled else 0,
+                    norm_timeout,
+                    now_epoch,
+                    hook_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM hooks WHERE id = ?", (hook_id,)).fetchone()
+            return self._row_to_hook(row)
+
+    def delete_hook(self, hook_id: str) -> bool:
+        with self._write_tx() as conn:
+            existing = conn.execute("SELECT id FROM hooks WHERE id = ?", (hook_id,)).fetchone()
+            if existing is None:
+                return False
+            conn.execute("DELETE FROM hooks WHERE id = ?", (hook_id,))
+            return True
+
+    def record_hook_delivery(
+        self,
+        hook_id: str,
+        event: str,
+        kind: str,
+        target: str,
+        *,
+        ok: bool,
+        status_code: Optional[int] = None,
+        duration_ms: int = 0,
+        error: Optional[str] = None,
+        payload_preview: str = "",
+        response_preview: str = "",
+    ) -> dict[str, Any]:
+        """Record a lifecycle hook delivery attempt in the SQLite audit table."""
+        now_epoch = time.time()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO hook_deliveries (
+                    hook_id, event, kind, target, ok, status_code, duration_ms,
+                    error, payload_preview, response_preview, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(hook_id),
+                    str(event),
+                    str(kind),
+                    str(target),
+                    1 if bool(ok) else 0,
+                    int(status_code) if status_code is not None else None,
+                    max(0, int(duration_ms)),
+                    error,
+                    str(payload_preview or "")[:2000],
+                    str(response_preview or "")[:2000],
+                    now_epoch,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM hook_deliveries WHERE id = ?",
+                (int(cur.lastrowid),),
+            ).fetchone()
+            return self._row_to_hook_delivery_dict(row)
+
+    def list_hook_deliveries(
+        self,
+        *,
+        hook_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return recent hook delivery audit records newest-first."""
+        if limit <= 0:
+            return []
+        conn = self._get_conn()
+        cap = int(limit)
+        clean_hid = hook_id.strip() if isinstance(hook_id, str) and hook_id.strip() else None
+        if clean_hid is not None:
+            rows = conn.execute(
+                "SELECT * FROM hook_deliveries WHERE hook_id = ? ORDER BY id DESC LIMIT ?",
+                (clean_hid, cap),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM hook_deliveries ORDER BY id DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+        return [self._row_to_hook_delivery_dict(r) for r in rows]

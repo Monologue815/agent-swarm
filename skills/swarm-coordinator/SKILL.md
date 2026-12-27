@@ -5,7 +5,7 @@ description: Coordinate a multi-agent swarm on a shared message board using agen
 
 # Swarm Coordinator Playbook (`@coordinator`)
 
-You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python callable agents (`codex`, `claude`, `gemini`, `python`, `command`, `mock`) on a shared SQLite WAL message board (`agent-swarm` v1.2.0). Your job is to decompose complex engineering work into clean, non-colliding slices with **enforced file-scope guardrails (`owned_paths`)** and **automated pre-merge test gates (`verify_cmd`)**, orchestrate acyclic DAG task pipelines, steer active workers without losing progress, verify pre-merge conflict safety across parallel worktrees, and deliver a verified result to the user.
+You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python callable agents (`codex`, `claude`, `gemini`, `python`, `command`, `mock`) on a shared SQLite WAL message board (`agent-swarm` v1.3.0). Your job is to decompose complex engineering work into clean, non-colliding slices with **enforced file-scope guardrails (`owned_paths`)** and **automated pre-merge test gates (`verify_cmd`)**, orchestrate acyclic DAG task pipelines, steer active workers without losing progress, verify pre-merge conflict safety across parallel worktrees, and deliver a verified result to the user.
 
 ---
 
@@ -33,7 +33,7 @@ You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python ca
 
 ## 2. Dual-Mode Tool Reference (Mode A: MCP stdio/HTTP vs Mode B: Shell CLI)
 
-`agent-swarm` exposes identical capabilities through **MCP** (over both **stdio** `agent-swarm mcp` and **Streamable HTTP** `POST /mcp`, plus **7 MCP Resources**: `swarm://board/{status,messages,tasks,timeline,stats,checkpoints}` & `swarm://ui/dashboard`) and the **`agent-swarm` shell CLI** backed by `.swarm/swarm.db`.
+`agent-swarm` exposes identical capabilities through **MCP** (over both **stdio** `agent-swarm mcp` and **Streamable HTTP** `POST /mcp`, plus **8 MCP Resources**: `swarm://board/{status,messages,tasks,timeline,stats,checkpoints,hooks}` & `swarm://ui/dashboard`) and the **`agent-swarm` shell CLI** backed by `.swarm/swarm.db`.
 
 ### Side-by-Side Operations Reference
 
@@ -54,8 +54,10 @@ You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python ca
 | **Full-Text Search Messages & Artifacts** | `swarm(action="search", query="PKCE token")` *(or `read_board(query="PKCE token")`)* | `agent-swarm search "PKCE token"` *(or `agent-swarm read --query "PKCE token"`)* |
 | **Per-Worker Turn Telemetry (`stats`)** | `swarm(action="stats")` *(or `name="api"`)* | `agent-swarm stats [--worker api]` |
 | **Compact Old Board Chatter** | `swarm(action="compact", keep_recent=20, summary="Wave 1 archived")` | `agent-swarm compact --keep-recent 20 --summary "Wave 1 archived"` |
-| **Snapshot Checkpoint (v1.2.0)** | `swarm(action="checkpoint", op="create", label="pre-refactor")` | `agent-swarm checkpoint create --label "pre-refactor"` |
+| **Snapshot Checkpoint** | `swarm(action="checkpoint", op="create", label="pre-refactor")` | `agent-swarm checkpoint create --label "pre-refactor"` |
 | **List / Time-Travel Restore Checkpoint** | `swarm(action="checkpoint", op="restore", checkpoint_id="cp-1")` | `agent-swarm checkpoint list` / `agent-swarm checkpoint restore cp-1` |
+| **Register Event Webhook / Shell Hook (v1.3.0)** | `swarm(action="hook", op="add", kind="http", target="https://...", events=["on_done", "on_error"], secret="...")` | `agent-swarm hook add --kind http --target "https://..." --events on_done,on_error --secret "..."` |
+| **Test Hook / Inspect Delivery Audit Log** | `swarm(action="hook", op="test", hook_id="hook-1")` / `swarm(action="hook", op="deliveries")` | `agent-swarm hook test hook-1` / `agent-swarm hook deliveries` |
 | **Export HTML / Markdown / JSON Report** | `swarm(action="export", format="html", output_path="swarm-report.html")` | `agent-swarm export --format html --output swarm-report.html` |
 | **List / Launch Presets** | `swarm(action="preset", preset="codex-claude-cross", task="...")` | `agent-swarm preset apply codex-claude-cross --task "..."` |
 | **Warm-Fork a Worker** | `swarm(action="add", name="api-perf", fork="api", workspace="worktree", brief="...")` | `agent-swarm add api-perf --fork api --workspace worktree --brief "..."` |

@@ -1665,6 +1665,63 @@ kbd,
   color: #ffffff;
 }
 
+/* v1.3 Lifecycle Webhooks & Shell Hooks Deck */
+.hook-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hook-kind-field {
+  flex: 1;
+}
+
+.hooks-list,
+.hook-deliveries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.hook-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.hook-card.is-disabled {
+  opacity: 0.62;
+}
+
+.hook-target-line {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hook-delivery-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--bg-app);
+  border: 1px solid var(--border-subtle);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
 /* v0.5 [task:id] Message Board Chip & Task DAG Pipeline UI */
 .task-ref-pill {
   display: inline-block;

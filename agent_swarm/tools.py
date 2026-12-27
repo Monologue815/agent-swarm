@@ -37,6 +37,7 @@ VALID_ACTIONS = (
     "stats",
     "compact",
     "checkpoint",
+    "hook",
     "export",
     "swarms",
     "auth",
@@ -65,6 +66,17 @@ VALID_TASK_OPS = (
 )
 VALID_AUTH_OPS = ("status", "enable", "rotate", "disable")
 VALID_CHECKPOINT_OPS = ("create", "list", "get", "restore", "delete")
+VALID_HOOK_OPS = (
+    "add",
+    "list",
+    "get",
+    "update",
+    "enable",
+    "disable",
+    "delete",
+    "test",
+    "deliveries",
+)
 VALID_ALL_OPS = tuple(
     dict.fromkeys(
         list(VALID_CHANNEL_OPS)
@@ -72,6 +84,7 @@ VALID_ALL_OPS = tuple(
         + list(VALID_TASK_OPS)
         + list(VALID_AUTH_OPS)
         + list(VALID_CHECKPOINT_OPS)
+        + list(VALID_HOOK_OPS)
         + ["add", "show"]
     )
 )
@@ -285,6 +298,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'stats' summarizes per-worker and per-driver turn latency, success rates, interrupts, and quota failovers; "
             "'compact' archives older chatter messages to disk while preserving '[done]' milestones; "
             "'checkpoint' creates, lists, inspects, restores, or deletes online SQLite + Git worktree time-travel checkpoints; "
+            "'hook' manages HMAC-SHA256 HTTP webhooks and shell lifecycle hooks plus delivery audit logs; "
             "'export' generates a standalone shareable Markdown, JSON, or HTML run report; "
             "'swarms' discovers all active and registered local swarm workspaces across this machine; "
             "'auth' inspects, enables, rotates, or disables constant-time Bearer token authentication; "
@@ -302,7 +316,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, checkpoint, export, swarms, auth, model, kill, title, channel, or plan."
+                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, checkpoint, hook, export, swarms, auth, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -417,9 +431,43 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "Sub-operation for action='channel' (create, list, subscribe, unsubscribe, archive), "
                         "action='config' (init, validate, apply, export), "
                         "action='task' (create, list, get, update, done, fail, cancel, delete, graph, dispatch), "
-                        "action='checkpoint' (create, list, get, restore, delete), or "
+                        "action='checkpoint' (create, list, get, restore, delete), "
+                        "action='hook' (add, list, get, update, enable, disable, delete, test, deliveries), or "
                         "action='auth' (status, enable, rotate, disable)."
                     ),
+                },
+                "hook_id": {
+                    "type": "string",
+                    "description": "Lifecycle hook identifier (e.g. 'hook-1' or 'slack-done') for action='hook'.",
+                },
+                "events": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Lifecycle events triggering the hook (on_done, on_task_done, on_stall, on_error, "
+                        "on_quota, on_merge, on_checkpoint, or '*') for action='hook'."
+                    ),
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["http", "command"],
+                    "description": "Hook transport kind ('http' webhook or 'command' shell command) for action='hook'.",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "HTTP(S) webhook URL or shell command string for action='hook'.",
+                },
+                "secret": {
+                    "type": "string",
+                    "description": "Optional HMAC-SHA256 signing secret for HTTP webhooks (X-Swarm-Signature-256) on action='hook'.",
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Enable or disable a lifecycle hook on action='hook' (op='add' or 'update').",
+                },
+                "event": {
+                    "type": "string",
+                    "description": "Event filter (op='list') or simulated event name (op='test', default 'on_done') for action='hook'.",
                 },
                 "checkpoint_id": {
                     "type": "string",
@@ -960,6 +1008,8 @@ class SwarmToolHandler:
             return self._action_compact(args)
         if action == "checkpoint":
             return self._action_checkpoint(args)
+        if action == "hook":
+            return self._action_hook(args)
         if action == "export":
             return self._action_export(args)
         if action == "swarms":
@@ -1491,6 +1541,8 @@ class SwarmToolHandler:
         resp["forced"] = force
         resp.setdefault("summary", "")
         resp.setdefault("commit", None)
+        if resp["ok"]:
+            self._fire_hooks_best_effort("on_merge", {"worker": member.name, **resp})
         return resp
 
     def _action_check_merge(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1994,6 +2046,47 @@ class SwarmToolHandler:
                     added_tasks.append(created_task.id)
                 dispatched_tasks = self._dispatch_ready_tasks(auto_dispatch=True)
 
+            added_hooks: list[str] = []
+            skipped_hooks: list[str] = []
+            raw_cfg_hooks = cfg.get("hooks")
+            if isinstance(raw_cfg_hooks, list) and raw_cfg_hooks and hasattr(self.store, "add_hook"):
+                for h_spec in raw_cfg_hooks:
+                    if not isinstance(h_spec, dict):
+                        continue
+                    raw_hid = h_spec.get("id")
+                    hid = (
+                        str(raw_hid).strip()
+                        if raw_hid is not None and str(raw_hid).strip()
+                        else None
+                    )
+                    if hid and self.store.get_hook(hid) is not None:
+                        skipped_hooks.append(hid)
+                        continue
+                    h_events = self._normalize_hook_events(h_spec.get("events")) or ["on_done"]
+                    h_kind = str(h_spec.get("kind") or "command").strip().lower()
+                    h_target = str(h_spec.get("target") or "").strip()
+                    h_enabled = (
+                        True
+                        if h_spec.get("enabled") is None
+                        else bool(h_spec.get("enabled"))
+                    )
+                    raw_htimeout = (
+                        h_spec.get("timeout_sec")
+                        if h_spec.get("timeout_sec") is not None
+                        else h_spec.get("timeout")
+                    )
+                    h_timeout = float(10.0 if raw_htimeout is None else raw_htimeout)
+                    created_hook = self.store.add_hook(
+                        hid,
+                        events=h_events,
+                        kind=h_kind,
+                        target=h_target,
+                        secret=str(h_spec.get("secret") or ""),
+                        enabled=h_enabled,
+                        timeout_sec=h_timeout,
+                    )
+                    added_hooks.append(created_hook.id)
+
             svc = self._ensure_services()
             return {
                 "ok": True,
@@ -2008,6 +2101,8 @@ class SwarmToolHandler:
                 "skipped_workers": skipped_workers,
                 "added_tasks": added_tasks,
                 "skipped_tasks": skipped_tasks,
+                "added_hooks": added_hooks,
+                "skipped_hooks": skipped_hooks,
                 "dispatched_tasks": dispatched_tasks,
                 "added": added_records,
                 "head_seq": self.store.head_seq(),
@@ -2071,6 +2166,20 @@ class SwarmToolHandler:
                     t_dict["depends_on"] = list(t.depends_on)
                 export_tasks.append(t_dict)
 
+        export_hooks: list[dict[str, Any]] = []
+        if hasattr(self.store, "list_hooks"):
+            for h in self.store.list_hooks():
+                export_hooks.append(
+                    {
+                        "id": h.id,
+                        "events": list(h.events),
+                        "kind": h.kind,
+                        "target": h.target,
+                        "enabled": bool(h.enabled),
+                        "timeout_sec": float(h.timeout_sec),
+                    }
+                )
+
         export_cfg: dict[str, Any] = {
             "title": self.store.get_title(),
             "quota_fallback": self.store.get_meta("quota_fallback") or "",
@@ -2079,6 +2188,7 @@ class SwarmToolHandler:
             "channels": export_channels,
             "workers": export_workers,
             "tasks": export_tasks,
+            "hooks": export_hooks,
         }
         toml_str = dump_swarm_config_toml(export_cfg)
 
@@ -2522,6 +2632,7 @@ class SwarmToolHandler:
                     )
 
             cp = self.store.create_checkpoint(cp_id, label=label, git_state=git_state)
+            self._fire_hooks_best_effort("on_checkpoint", dict(cp))
             return {
                 "ok": True,
                 "action": "checkpoint",
@@ -2632,6 +2743,218 @@ class SwarmToolHandler:
             }
 
         raise ValueError(f"Unsupported checkpoint op: {op}")
+
+    @staticmethod
+    def _normalize_hook_events(raw_events: Any) -> Optional[list[str]]:
+        if raw_events is None:
+            return None
+        if isinstance(raw_events, str):
+            return [p.strip() for p in raw_events.split(",") if p.strip()]
+        if isinstance(raw_events, (list, tuple)):
+            out: list[str] = []
+            for item in raw_events:
+                if item is not None:
+                    for part in str(item).split(","):
+                        cleaned = part.strip()
+                        if cleaned:
+                            out.append(cleaned)
+            return out
+        raise ValueError("Parameter 'events' must be a list of event strings")
+
+    def _fire_hooks_best_effort(self, event: str, payload: dict[str, Any]) -> None:
+        if not hasattr(self.store, "list_hooks"):
+            return
+        try:
+            from agent_swarm.runner import fire_lifecycle_hooks
+
+            fire_lifecycle_hooks(
+                self.store,
+                event,
+                payload,
+                repo_root=self.repo_root,
+            )
+        except Exception as exc:
+            print(f"[agent-swarm] lifecycle hook {event!r} error: {exc}", file=sys.stderr)
+
+    def _action_hook(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_op = str(args.get("op") or "list").strip().lower()
+        op_aliases = {"create": "add", "show": "get"}
+        op = op_aliases.get(raw_op, raw_op)
+        if op not in VALID_HOOK_OPS:
+            raise ValueError(
+                f"Invalid hook op {raw_op!r}; expected one of {', '.join(VALID_HOOK_OPS)}"
+            )
+
+        raw_hid = (
+            args.get("hook_id")
+            if args.get("hook_id") is not None
+            else (args.get("id") if args.get("id") is not None else args.get("name"))
+        )
+        hook_id: Optional[str] = (
+            str(raw_hid).strip()
+            if raw_hid is not None and str(raw_hid).strip()
+            else None
+        )
+
+        if op in ("add", "update", "enable", "disable", "delete", "test"):
+            caller_member = self.store.get_member(self.caller)
+            if (
+                not self._is_privileged_caller()
+                and caller_member is not None
+                and caller_member.mode == "spawn"
+            ):
+                raise SwarmPermissionError(
+                    "Only coordinator or human operator can manage or trigger lifecycle hooks"
+                )
+
+        if op == "add":
+            events = self._normalize_hook_events(args.get("events"))
+            if not events and args.get("event") is not None:
+                events = self._normalize_hook_events(args.get("event"))
+            if not events:
+                raise ValueError("Parameter 'events' is required for hook op='add'")
+            kind = str(args.get("kind") or "").strip().lower()
+            if not kind:
+                raise ValueError("Parameter 'kind' ('http' or 'command') is required for hook op='add'")
+            target = str(args.get("target") or "").strip()
+            if not target:
+                raise ValueError("Parameter 'target' is required for hook op='add'")
+            secret = str(args.get("secret") or "")
+            enabled = True if args.get("enabled") is None else bool(args.get("enabled"))
+            raw_timeout = (
+                args.get("timeout_sec")
+                if args.get("timeout_sec") is not None
+                else args.get("timeout")
+            )
+            timeout_sec = float(10.0 if raw_timeout is None else raw_timeout)
+
+            rec = self.store.add_hook(
+                hook_id,
+                events=events,
+                kind=kind,
+                target=target,
+                secret=secret,
+                enabled=enabled,
+                timeout_sec=timeout_sec,
+            )
+            return {
+                "ok": True,
+                "action": "hook",
+                "op": "add",
+                "hook": rec.to_dict(),
+            }
+
+        if op == "list":
+            raw_ev = args.get("event")
+            ev_filter = (
+                str(raw_ev).strip()
+                if raw_ev is not None and str(raw_ev).strip()
+                else None
+            )
+            enabled_only = bool(args.get("enabled_only", False))
+            hooks = [
+                h.to_dict()
+                for h in self.store.list_hooks(event=ev_filter, enabled_only=enabled_only)
+            ]
+            return {
+                "ok": True,
+                "action": "hook",
+                "op": "list",
+                "hooks": hooks,
+                "count": len(hooks),
+            }
+
+        if op == "get":
+            if not hook_id:
+                raise ValueError("Parameter 'hook_id' is required for hook op='get'")
+            rec = self.store.get_hook(hook_id)
+            if rec is None:
+                raise ValueError(f"Unknown hook: {hook_id}")
+            return {
+                "ok": True,
+                "action": "hook",
+                "op": "get",
+                "hook": rec.to_dict(),
+            }
+
+        if op in ("update", "enable", "disable"):
+            if not hook_id:
+                raise ValueError(f"Parameter 'hook_id' is required for hook op={op!r}")
+            fields: dict[str, Any] = {}
+            if op == "enable":
+                fields["enabled"] = True
+            elif op == "disable":
+                fields["enabled"] = False
+            else:
+                if "events" in args and args.get("events") is not None:
+                    fields["events"] = self._normalize_hook_events(args["events"]) or []
+                if "kind" in args and args.get("kind") is not None:
+                    fields["kind"] = str(args["kind"]).strip().lower()
+                if "target" in args and args.get("target") is not None:
+                    fields["target"] = str(args["target"]).strip()
+                if "secret" in args and args.get("secret") is not None:
+                    fields["secret"] = str(args["secret"])
+                if "enabled" in args and args.get("enabled") is not None:
+                    fields["enabled"] = bool(args["enabled"])
+                if "timeout_sec" in args and args.get("timeout_sec") is not None:
+                    fields["timeout_sec"] = float(args["timeout_sec"])
+                elif "timeout" in args and args.get("timeout") is not None:
+                    fields["timeout_sec"] = float(args["timeout"])
+            rec = self.store.update_hook(hook_id, **fields)
+            return {
+                "ok": True,
+                "action": "hook",
+                "op": op,
+                "hook": rec.to_dict(),
+            }
+
+        if op == "delete":
+            if not hook_id:
+                raise ValueError("Parameter 'hook_id' is required for hook op='delete'")
+            deleted = bool(self.store.delete_hook(hook_id))
+            return {
+                "ok": True,
+                "action": "hook",
+                "op": "delete",
+                "hook_id": hook_id,
+                "deleted": deleted,
+            }
+
+        if op == "test":
+            test_event = str(args.get("event") or "on_done").strip() or "on_done"
+            from agent_swarm.runner import fire_lifecycle_hooks
+
+            deliveries = fire_lifecycle_hooks(
+                self.store,
+                test_event,
+                {"test": True, "hook_id": hook_id},
+                repo_root=self.repo_root,
+                hook_id=hook_id,
+            )
+            return {
+                "ok": True,
+                "action": "hook",
+                "op": "test",
+                "event": test_event,
+                "hook_id": hook_id,
+                "deliveries": deliveries,
+                "count": len(deliveries),
+            }
+
+        if op == "deliveries":
+            raw_limit = args.get("limit", 50)
+            limit = max(1, int(50 if raw_limit is None else raw_limit))
+            deliveries = self.store.list_hook_deliveries(hook_id=hook_id, limit=limit)
+            return {
+                "ok": True,
+                "action": "hook",
+                "op": "deliveries",
+                "hook_id": hook_id,
+                "deliveries": deliveries,
+                "count": len(deliveries),
+            }
+
+        raise ValueError(f"Unsupported hook op: {op}")
 
     def _action_export(self, args: dict[str, Any]) -> dict[str, Any]:
         from agent_swarm.runner import export_swarm_report
@@ -3152,6 +3475,14 @@ class SwarmToolHandler:
         sender = str(args.get("sender") or "").strip() or self.caller
 
         msg = self.store.post_message(sender=sender, text=text, channel=channel)
+
+        if sender == "coordinator" and "[done]" in re.sub(r"`[^`]*`", "", text).lower():
+            for cursor_key in ("last_on_done_hook_seq", "hook_done_cursor"):
+                raw_prev = self.store.get_meta(cursor_key)
+                prev_seq = int(raw_prev) if raw_prev and raw_prev.isdigit() else 0
+                if msg.seq > prev_seq:
+                    self.store.set_meta(cursor_key, str(msg.seq))
+            self._fire_hooks_best_effort("on_done", {"message": msg.to_dict()})
 
         if self.auto_daemon and self._has_spawn_members():
             self._ensure_runner_only()

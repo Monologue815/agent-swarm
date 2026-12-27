@@ -779,6 +779,49 @@ class TestSwarmWebServer(unittest.TestCase):
         self.assertEqual(d_code, 200, f"Web delete checkpoint failed: {d_resp}")
         self.assertTrue(d_resp.get("deleted"))
 
+    def test_v130_web_hooks_add_test_deliveries_delete_and_validation(self) -> None:
+        # 1. Invalid webhook URL returns 400
+        bad_code, _ = self._post_json(
+            "/api/hooks",
+            {"op": "add", "kind": "http", "target": "not-an-http-url", "events": ["on_done"]},
+        )
+        self.assertEqual(bad_code, 400)
+
+        # 2. Add command hook, check /api/state hook_count, trigger test ping, inspect /api/hooks deliveries, delete
+        cmd_target = f'"{sys.executable}" -c "print(\'web_hook_ok\')"'
+        add_code, add_resp = self._post_json(
+            "/api/hooks",
+            {
+                "op": "add",
+                "hook_id": "web-hook1",
+                "kind": "command",
+                "target": cmd_target,
+                "events": ["on_done", "on_merge"],
+            },
+        )
+        self.assertIn(add_code, (200, 201), f"Web add hook failed: {add_resp}")
+
+        _, _, raw_state = self._get("/api/state")
+        state = json.loads(raw_state.decode("utf-8"))
+        self.assertGreaterEqual(state.get("hook_count", 0), 1)
+
+        t_code, t_resp = self._post_json(
+            "/api/hooks",
+            {"op": "test", "hook_id": "web-hook1", "event": "on_done"},
+        )
+        self.assertEqual(t_code, 200, f"Web test hook failed: {t_resp}")
+
+        g_code, _, raw_hooks = self._get("/api/hooks?hook_id=web-hook1")
+        self.assertEqual(g_code, 200)
+        h_data = json.loads(raw_hooks.decode("utf-8"))
+        self.assertTrue(any(h["id"] == "web-hook1" for h in h_data["hooks"]))
+        self.assertGreaterEqual(len(h_data["deliveries"]), 1)
+        self.assertTrue(h_data["deliveries"][0]["ok"])
+
+        del_code, del_resp = self._post_json("/api/hooks", {"op": "delete", "hook_id": "web-hook1"})
+        self.assertEqual(del_code, 200, f"Web delete hook failed: {del_resp}")
+        self.assertTrue(del_resp.get("deleted"))
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         resp = None

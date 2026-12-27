@@ -988,3 +988,96 @@ class SwarmClient:
             "swarm",
             {"action": "checkpoint", "op": "delete", "checkpoint_id": checkpoint_id},
         )
+
+    # ------------------------------------------------------------------
+    # Event webhooks & shell lifecycle hooks
+    # ------------------------------------------------------------------
+
+    def add_hook(
+        self,
+        *,
+        events: Union[str, Sequence[str]],
+        kind: str,
+        target: str,
+        hook_id: Optional[str] = None,
+        secret: str = "",
+        enabled: bool = True,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        events_list = (
+            [p.strip() for p in events.split(",") if p.strip()]
+            if isinstance(events, str)
+            else [str(e).strip() for e in events if str(e).strip()]
+        )
+        args: Dict[str, Any] = {
+            "action": "hook",
+            "op": "add",
+            "events": events_list,
+            "kind": kind,
+            "target": target,
+            "secret": secret,
+            "enabled": bool(enabled),
+            "timeout": float(timeout),
+        }
+        if hook_id is not None:
+            args["hook_id"] = hook_id
+        return self.call_tool("swarm", args)
+
+    def list_hooks(self, *, event: Optional[str] = None) -> Dict[str, Any]:
+        args: Dict[str, Any] = {"action": "hook", "op": "list"}
+        if event is not None:
+            args["event"] = event
+        return self.call_tool("swarm", args)
+
+    def get_hook(self, hook_id: str) -> Dict[str, Any]:
+        return self.call_tool(
+            "swarm",
+            {"action": "hook", "op": "get", "hook_id": hook_id},
+        )
+
+    def update_hook(self, hook_id: str, **fields: Any) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "action": "hook",
+            "op": "update",
+            "hook_id": hook_id,
+        }
+        for k, v in fields.items():
+            if v is not None:
+                args[k] = v
+        return self.call_tool("swarm", args)
+
+    def delete_hook(self, hook_id: str) -> Dict[str, Any]:
+        return self.call_tool(
+            "swarm",
+            {"action": "hook", "op": "delete", "hook_id": hook_id},
+        )
+
+    def test_hook(
+        self,
+        hook_id: Optional[str] = None,
+        *,
+        event: str = "on_done",
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "action": "hook",
+            "op": "test",
+            "event": event,
+        }
+        if hook_id is not None:
+            args["hook_id"] = hook_id
+        return self.call_tool("swarm", args)
+
+    def hook_deliveries(
+        self,
+        hook_id: Optional[str] = None,
+        *,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "action": "hook",
+            "op": "deliveries",
+            "limit": int(limit),
+        }
+        if hook_id is not None:
+            args["hook_id"] = hook_id
+        return self.call_tool("swarm", args)

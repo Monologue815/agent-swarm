@@ -319,6 +319,42 @@ class TestSwarmPythonSDKAndCallableDriver(unittest.TestCase):
         if wt_path_str:
             WorkspaceManager(repo_dir).cleanup("wt-sdk", "worktree", wt_path_str, branch_name)
 
+    def test_v130_sdk_hooks_and_auto_checkpoint_trigger(self) -> None:
+        db_path = self.root / "sdk_hooks" / ".swarm" / "swarm.db"
+        ws_dir = self.root / "sdk_hooks_ws"
+        ws_dir.mkdir()
+        cmd_target = f'"{sys.executable}" -c "print(\'sdk_hook_ping\')"'
+
+        with SwarmClient(
+            db_path=db_path,
+            repo_root=ws_dir,
+            agent_name="coordinator",
+            auto_daemon=False,
+            auto_web=False,
+        ) as client:
+            client.set_title("SDK Lifecycle Hooks Swarm")
+            h_res = client.add_hook(
+                hook_id="sdk-hook",
+                events=["on_done", "on_checkpoint"],
+                kind="command",
+                target=cmd_target,
+            )
+            self.assertTrue(h_res.get("ok", True))
+
+            # Creating a checkpoint automatically triggers on_checkpoint hook
+            client.create_checkpoint("cp-hook-trig", label="Trigger hook")
+            # Explicit test_hook triggers on_done
+            t_res = client.test_hook("sdk-hook", event="on_done")
+            self.assertTrue(t_res.get("ok", True))
+
+            delivs_out = client.hook_deliveries("sdk-hook")
+            delivs = delivs_out.get("deliveries") if isinstance(delivs_out, dict) else delivs_out
+            self.assertGreaterEqual(len(delivs), 2)
+            self.assertTrue(all(d["ok"] for d in delivs))
+
+            rm_res = client.delete_hook("sdk-hook")
+            self.assertTrue(rm_res.get("deleted", True))
+
 
 if __name__ == "__main__":
     unittest.main()

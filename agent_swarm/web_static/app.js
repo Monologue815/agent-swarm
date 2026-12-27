@@ -26,7 +26,7 @@
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
   const state = {
-    version: "1.2.0",
+    version: "1.3.0",
     title: "Untitled Swarm",
     dbPath: "",
     headSeq: 0,
@@ -41,6 +41,9 @@
     checkpoints: [],
     confirmRestoreCp: null,
     confirmRestoreTimer: null,
+    hookCount: 0,
+    hooks: [],
+    hookDeliveries: [],
     policies: {},
     scopeCollisions: [],
     authRequired: false,
@@ -180,6 +183,16 @@
     checkpointRestoreGitToggle: document.getElementById("checkpointRestoreGitToggle"),
     checkpointSafetyToggle: document.getElementById("checkpointSafetyToggle"),
     checkpointsList: document.getElementById("checkpointsList"),
+    hooksCountLabel: document.getElementById("hooksCountLabel"),
+    createHookForm: document.getElementById("createHookForm"),
+    hookKindSelect: document.getElementById("hookKindSelect"),
+    hookIdInput: document.getElementById("hookIdInput"),
+    hookTargetInput: document.getElementById("hookTargetInput"),
+    hookEventsInput: document.getElementById("hookEventsInput"),
+    hookSecretInput: document.getElementById("hookSecretInput"),
+    createHookBtn: document.getElementById("createHookBtn"),
+    hooksList: document.getElementById("hooksList"),
+    hookDeliveriesList: document.getElementById("hookDeliveriesList"),
     compactBoardForm: document.getElementById("compactBoardForm"),
     compactKeepRecentInput: document.getElementById("compactKeepRecentInput"),
     compactPreserveMilestones: document.getElementById("compactPreserveMilestones"),
@@ -650,6 +663,9 @@
     if (el.checkpointsCountLabel) {
       el.checkpointsCountLabel.textContent = String(state.checkpointCount || 0);
     }
+    if (el.hooksCountLabel) {
+      el.hooksCountLabel.textContent = String(state.hookCount || 0);
+    }
     if (state.dbPath) {
       el.dbPathLabel.textContent = state.dbPath;
       el.dbPathLabel.title = state.dbPath;
@@ -906,6 +922,7 @@
     } else if (state.overviewTab === "stats") {
       loadTelemetryStats();
       loadCheckpoints();
+      loadHooks();
     }
   }
 
@@ -1169,6 +1186,103 @@
       showToast(`Restored checkpoint ${cpId}${safetyNote}`, "ok");
     } catch (err) {
       showToast(`Restore failed: ${err.message}`, "error");
+    }
+  }
+
+  /* ---------- v1.3 Lifecycle Webhooks & Shell Hooks ---------- */
+
+  async function loadHooks() {
+    try {
+      const data = await apiRequest("/api/hooks?limit=20");
+      state.hooks = Array.isArray(data.hooks) ? data.hooks : [];
+      state.hookDeliveries = Array.isArray(data.deliveries) ? data.deliveries : [];
+      state.hookCount = state.hooks.length;
+      renderHeader();
+      renderHooksDeck();
+    } catch (err) {
+      el.hooksList.innerHTML = `<div class="doctor-check-detail">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderHooksDeck() {
+    const hooks = state.hooks || [];
+    if (hooks.length === 0) {
+      el.hooksList.innerHTML = `<div class="doctor-check-detail">No lifecycle hooks registered yet. Add an HTTP webhook or shell command above.</div>`;
+    } else {
+      el.hooksList.innerHTML = hooks
+        .map((h) => {
+          const hid = h.id || "hook";
+          const enabled = h.enabled !== false;
+          const evs = Array.isArray(h.events) ? h.events : [];
+          const evChips = evs
+            .map((ev) => `<span class="meta-badge">${escapeHtml(ev)}</span>`)
+            .join("");
+
+          return `
+            <div class="hook-card ${enabled ? "" : "is-disabled"}">
+              <div class="checkpoint-card-top">
+                <div class="merge-banner-badges">
+                  <span class="checkpoint-id-pill">${escapeHtml(hid)}</span>
+                  <span class="meta-badge badge-driver">${escapeHtml(h.kind || "http")}</span>
+                  ${h.has_secret ? `<span class="meta-badge badge-worktree" title="Signed with X-Swarm-Signature-256 HMAC-SHA256">HMAC</span>` : ""}
+                  <span class="check-badge ${enabled ? "check-ok" : "check-warn"}">${enabled ? "on" : "off"}</span>
+                </div>
+                <div class="dag-task-actions">
+                  <button
+                    type="button"
+                    class="btn-mini"
+                    data-test-hook="${escapeHtml(hid)}"
+                    title="Send test event ping to ${escapeHtml(hid)}"
+                  >
+                    Test
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-mini"
+                    data-toggle-hook="${escapeHtml(hid)}"
+                    data-hook-enabled="${enabled ? "1" : "0"}"
+                    title="${enabled ? "Disable hook" : "Enable hook"}"
+                  >
+                    ${enabled ? "Pause" : "Enable"}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-mini"
+                    data-delete-hook="${escapeHtml(hid)}"
+                    title="Delete hook ${escapeHtml(hid)}"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              <div class="hook-target-line" title="${escapeHtml(h.target || "")}">${escapeHtml(h.target || "")}</div>
+              <div class="dag-task-meta">${evChips}</div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    const deliveries = state.hookDeliveries || [];
+    if (deliveries.length === 0) {
+      el.hookDeliveriesList.innerHTML = "";
+    } else {
+      el.hookDeliveriesList.innerHTML = deliveries
+        .slice(0, 12)
+        .map((d) => {
+          const ok = Boolean(d.ok);
+          const codePart = d.status_code != null ? ` (${d.status_code})` : "";
+          return `
+            <div class="hook-delivery-row" title="${escapeHtml(d.error || d.response_preview || "")}">
+              <span>
+                <span class="check-badge ${ok ? "check-ok" : "check-error"}">${ok ? "ok" : "fail"}</span>
+                <strong>${escapeHtml(d.hook_id || "")}</strong> · ${escapeHtml(d.event || "")}${escapeHtml(codePart)}
+              </span>
+              <span>${Number(d.duration_ms || 0)}ms · ${escapeHtml(formatTimestamp(d.created_at))}</span>
+            </div>
+          `;
+        })
+        .join("");
     }
   }
 
@@ -2762,6 +2876,10 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     if (typeof snap.checkpoint_count === "number") {
       state.checkpointCount = snap.checkpoint_count;
     }
+    const prevHookCount = state.hookCount;
+    if (typeof snap.hook_count === "number") {
+      state.hookCount = snap.hook_count;
+    }
     if (snap.policies && typeof snap.policies === "object") {
       state.policies = snap.policies;
     }
@@ -2790,6 +2908,9 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     }
     if (state.overviewTab === "stats" && state.checkpointCount !== prevCpCount) {
       loadCheckpoints();
+    }
+    if (state.overviewTab === "stats" && state.hookCount !== prevHookCount) {
+      loadHooks();
     }
   }
 
@@ -2977,6 +3098,91 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
           showToast(`Deleted checkpoint ${cpId}`, "ok");
         } catch (err) {
           showToast(`Delete failed: ${err.message}`, "error");
+        }
+      }
+    });
+
+    // v1.3 Lifecycle Webhooks & Shell Hooks events
+    el.createHookForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const kind = el.hookKindSelect.value || "http";
+      const target = el.hookTargetInput.value.trim();
+      const events = el.hookEventsInput.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const secret = el.hookSecretInput.value;
+      const customId = el.hookIdInput.value.trim().toLowerCase();
+      if (!target || events.length === 0) return;
+
+      const body = { op: "add", kind, target, events };
+      if (secret) body.secret = secret;
+      if (customId) body.hook_id = customId;
+
+      el.createHookBtn.disabled = true;
+      try {
+        const res = await apiRequest("/api/hooks", { method: "POST", body });
+        el.hookTargetInput.value = "";
+        el.hookSecretInput.value = "";
+        el.hookIdInput.value = "";
+        await loadHooks();
+        const hid = (res.hook && res.hook.id) || customId || "hook";
+        showToast(`Added lifecycle hook ${hid}`, "ok");
+      } catch (err) {
+        showToast(`Hook error: ${err.message}`, "error");
+      } finally {
+        el.createHookBtn.disabled = false;
+      }
+    });
+    el.hooksList.addEventListener("click", async (e) => {
+      const testBtn = e.target.closest("[data-test-hook]");
+      if (testBtn) {
+        const hid = testBtn.dataset.testHook;
+        try {
+          const res = await apiRequest("/api/hooks", {
+            method: "POST",
+            body: { op: "test", hook_id: hid, event: "on_done" },
+          });
+          await loadHooks();
+          const first = Array.isArray(res.deliveries) && res.deliveries[0];
+          if (first && first.ok === false) {
+            showToast(`Test ping to ${hid} failed: ${first.error || "non-2xx"}`, "error");
+          } else {
+            showToast(`Sent test ping to ${hid}`, "ok");
+          }
+        } catch (err) {
+          showToast(`Test ping failed: ${err.message}`, "error");
+        }
+        return;
+      }
+      const toggleBtn = e.target.closest("[data-toggle-hook]");
+      if (toggleBtn) {
+        const hid = toggleBtn.dataset.toggleHook;
+        const currentlyOn = toggleBtn.dataset.hookEnabled === "1";
+        try {
+          await apiRequest("/api/hooks", {
+            method: "POST",
+            body: { op: currentlyOn ? "disable" : "enable", hook_id: hid },
+          });
+          await loadHooks();
+          showToast(`${currentlyOn ? "Paused" : "Enabled"} hook ${hid}`, "ok");
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+        return;
+      }
+      const delBtn = e.target.closest("[data-delete-hook]");
+      if (delBtn) {
+        const hid = delBtn.dataset.deleteHook;
+        try {
+          await apiRequest("/api/hooks", {
+            method: "POST",
+            body: { op: "delete", hook_id: hid },
+          });
+          await loadHooks();
+          showToast(`Deleted hook ${hid}`, "ok");
+        } catch (err) {
+          showToast(err.message, "error");
         }
       }
     });

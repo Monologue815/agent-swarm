@@ -73,7 +73,7 @@ def _get_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "1.2.0"
+    return "1.3.0"
 
 
 def _close_store_quietly(store: Any) -> None:
@@ -152,6 +152,24 @@ def _safe_list_checkpoints(store: SwarmStore) -> List[Dict[str, Any]]:
     return []
 
 
+def _safe_list_hooks(store: SwarmStore) -> List[Dict[str, Any]]:
+    fn = getattr(store, "list_hooks", None)
+    if callable(fn):
+        return [_to_dict(h) for h in fn()]
+    return []
+
+
+def _safe_list_hook_deliveries(
+    store: SwarmStore,
+    hook_id: Optional[str] = None,
+    limit: int = 25,
+) -> List[Dict[str, Any]]:
+    fn = getattr(store, "list_hook_deliveries", None)
+    if callable(fn):
+        return list(fn(hook_id=hook_id, limit=limit))
+    return []
+
+
 def _safe_telemetry_summary(
     store: SwarmStore,
     worker: Optional[str] = None,
@@ -185,6 +203,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
     policies = _safe_list_policies(store)
     scope_collisions = _safe_scope_collisions(store)
     checkpoints = _safe_list_checkpoints(store)
+    hooks = _safe_list_hooks(store)
     return {
         "version": _get_version(),
         "title": store.get_title(),
@@ -198,6 +217,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
         "task_counts": task_graph.get("counts", {}),
         "total_turns": int(telemetry.get("total_turns", 0)),
         "checkpoint_count": len(checkpoints),
+        "hook_count": len(hooks),
         "policies": policies,
         "scope_collisions": scope_collisions,
         "auth_enabled": bool(getattr(store, "is_auth_enabled", lambda: store.get_meta("auth_enabled") == "1")()),
@@ -219,6 +239,7 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
         "task_counts": snapshot.get("task_counts"),
         "total_turns": snapshot.get("total_turns"),
         "checkpoint_count": snapshot.get("checkpoint_count"),
+        "hook_count": snapshot.get("hook_count"),
         "policies": snapshot.get("policies"),
         "scope_collisions": snapshot.get("scope_collisions"),
         "quota_fallback": snapshot.get("quota_fallback"),
@@ -645,6 +666,10 @@ class SwarmWebServer:
                     self._handle_get_checkpoints()
                     return
 
+                if route == "/api/hooks":
+                    self._handle_get_hooks(query)
+                    return
+
                 if route == "/api/events":
                     self._handle_events(query)
                     return
@@ -723,6 +748,10 @@ class SwarmWebServer:
 
                 if route == "/api/checkpoints":
                     self._handle_post_checkpoints()
+                    return
+
+                if route == "/api/hooks":
+                    self._handle_post_hooks()
                     return
 
                 if route == "/api/title":
@@ -1204,6 +1233,17 @@ class SwarmWebServer:
                     try:
                         audit_msg = store.post_message(sender, audit_text, "main")
                         res["audit_message"] = _to_dict(audit_msg)
+                    except Exception:
+                        pass
+                    try:
+                        from agent_swarm.runner import fire_lifecycle_hooks
+
+                        fire_lifecycle_hooks(
+                            store,
+                            "on_merge",
+                            {"worker": member.name, **res},
+                            repo_root=_resolve_repo_root(store, member),
+                        )
                     except Exception:
                         pass
                     self._send_json(200, res)
@@ -1800,6 +1840,139 @@ class SwarmWebServer:
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
 
+            def _handle_get_hooks(self, query: Dict[str, List[str]]) -> None:
+                raw_hid = ((query.get("hook_id") or query.get("id") or [""])[0] or "").strip()
+                hid_arg = raw_hid or None
+                try:
+                    limit = int((query.get("limit") or ["25"])[0] or "25")
+                    limit = max(1, min(500, limit))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "limit must be an integer"})
+                    return
+
+                try:
+                    store = server_owner.store
+                    hooks = _safe_list_hooks(store)
+                    deliveries = _safe_list_hook_deliveries(store, hook_id=hid_arg, limit=limit)
+                    self._send_json(200, {"ok": True, "hooks": hooks, "deliveries": deliveries})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_post_hooks(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                op = str(body.get("op") or "add").strip().lower()
+                tool_args: Dict[str, Any] = dict(body)
+                tool_args["action"] = "hook"
+                tool_args["op"] = op
+                if "id" in body and "hook_id" not in tool_args:
+                    tool_args["hook_id"] = body["id"]
+                if "timeout_sec" in body and "timeout" not in tool_args:
+                    tool_args["timeout"] = body["timeout_sec"]
+
+                raw_events = tool_args.get("events")
+                if isinstance(raw_events, str):
+                    tool_args["events"] = [e.strip() for e in raw_events.split(",") if e.strip()]
+
+                store = server_owner.store
+                repo_root = _resolve_repo_root(store)
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    try:
+                        res = dict(handler.handle_tool("swarm", tool_args))
+                    except ValueError as tool_exc:
+                        if "Invalid swarm action 'hook'" not in str(tool_exc):
+                            raise
+                        hid = tool_args.get("hook_id") or tool_args.get("name")
+                        if op in ("add", "create"):
+                            created = store.add_hook(
+                                hid,
+                                events=tool_args.get("events") or [],
+                                kind=str(tool_args.get("kind") or ""),
+                                target=str(tool_args.get("target") or ""),
+                                secret=str(tool_args.get("secret") or ""),
+                                enabled=True if tool_args.get("enabled") is None else bool(tool_args.get("enabled")),
+                                timeout_sec=float(tool_args.get("timeout", 10.0)),
+                            )
+                            res = {"ok": True, "hook": _to_dict(created)}
+                        elif op == "list":
+                            ev_filter = tool_args.get("event") if "event" in body else None
+                            res = {
+                                "ok": True,
+                                "hooks": [_to_dict(h) for h in store.list_hooks(event=ev_filter)],
+                            }
+                        elif op in ("get", "show"):
+                            if not hid:
+                                raise ValueError("hook_id is required")
+                            found = store.get_hook(str(hid))
+                            if found is None:
+                                raise ValueError(f"Hook not found: {hid}")
+                            res = {"ok": True, "hook": _to_dict(found)}
+                        elif op in ("update", "enable", "disable"):
+                            if not hid:
+                                raise ValueError("hook_id is required")
+                            upd_fields: Dict[str, Any] = {}
+                            if op == "enable":
+                                upd_fields["enabled"] = True
+                            elif op == "disable":
+                                upd_fields["enabled"] = False
+                            for k in ("events", "kind", "target", "secret", "enabled"):
+                                if k in tool_args and tool_args[k] is not None:
+                                    upd_fields[k] = tool_args[k]
+                            if "timeout" in body and body.get("timeout") is not None:
+                                upd_fields["timeout_sec"] = float(tool_args["timeout"])
+                            updated = store.update_hook(str(hid), **upd_fields)
+                            res = {"ok": True, "hook": _to_dict(updated)}
+                        elif op == "delete":
+                            if not hid:
+                                raise ValueError("hook_id is required")
+                            res = {
+                                "ok": True,
+                                "hook_id": str(hid),
+                                "deleted": bool(store.delete_hook(str(hid))),
+                            }
+                        elif op == "test":
+                            from agent_swarm.runner import fire_lifecycle_hooks
+
+                            ev_name = str(tool_args.get("event") or "on_done").strip() or "on_done"
+                            deliveries = fire_lifecycle_hooks(
+                                store,
+                                ev_name,
+                                {"test": True, "hook_id": hid},
+                                repo_root=repo_root,
+                                hook_id=str(hid) if hid else None,
+                            )
+                            res = {"ok": True, "deliveries": deliveries}
+                        elif op == "deliveries":
+                            lim = int(tool_args.get("limit", 50))
+                            res = {
+                                "ok": True,
+                                "deliveries": store.list_hook_deliveries(
+                                    hook_id=str(hid) if hid else None,
+                                    limit=lim,
+                                ),
+                            }
+                        else:
+                            raise ValueError(f"Unsupported hook op: {op}")
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
             def _handle_post_checkpoints(self) -> None:
                 body = self._read_json_body()
                 if body is None:
@@ -2117,6 +2290,18 @@ class SwarmWebServer:
                     return
                 try:
                     msg = server_owner.store.post_message(sender, text, channel=channel)
+                    if sender == "coordinator" and "[done]" in text.lower():
+                        try:
+                            from agent_swarm.runner import fire_lifecycle_hooks
+
+                            fire_lifecycle_hooks(
+                                server_owner.store,
+                                "on_done",
+                                {"message": _to_dict(msg)},
+                                repo_root=_resolve_repo_root(server_owner.store),
+                            )
+                        except Exception:
+                            pass
                     self._send_json(200, {"ok": True, "message": _to_dict(msg)})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})

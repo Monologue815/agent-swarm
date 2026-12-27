@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
@@ -61,6 +61,15 @@ MCP_RESOURCES: list[dict[str, Any]] = [
         "description": (
             "Online SQLite backup checkpoints and captured Git branch/worktree commit snapshots "
             "for non-destructive time-travel rollback."
+        ),
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "swarm://board/hooks",
+        "name": "Swarm Lifecycle Webhooks & Shell Hooks",
+        "description": (
+            "Registered HMAC-SHA256 HTTP webhooks and shell lifecycle hooks along with "
+            "recent delivery audit log entries."
         ),
         "mimeType": "application/json",
     },
@@ -534,6 +543,29 @@ class MCPServer:
                         "title": store.get_title(),
                         "count": len(checkpoints),
                         "checkpoints": checkpoints,
+                    }
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
+                    )
+
+                if uri == "swarm://board/hooks":
+                    hooks = [h.to_dict() for h in store.list_hooks()]
+                    deliveries = store.list_hook_deliveries(limit=25)
+                    payload = {
+                        "ok": True,
+                        "title": store.get_title(),
+                        "count": len(hooks),
+                        "hooks": hooks,
+                        "deliveries": deliveries,
                     }
                     return self._ok_response(
                         req_id,

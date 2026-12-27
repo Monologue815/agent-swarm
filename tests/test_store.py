@@ -8,8 +8,11 @@ import unittest
 from pathlib import Path
 
 from agent_swarm.protocol import (
+    VALID_HOOK_EVENTS,
+    VALID_HOOK_KINDS,
     VALID_TASK_STATUSES,
     ChannelRecord,
+    HookRecord,
     MemberRecord,
     MessageRecord,
     TaskRecord,
@@ -27,6 +30,7 @@ from agent_swarm.protocol import (
     resolve_db_path,
     resolve_registry_path,
     validate_checkpoint_id,
+    validate_hook_id,
     validate_member_name,
     validate_task_id,
 )
@@ -1002,6 +1006,84 @@ Keep 100% Python 3.9 compatibility."""
         self.assertIsNotNone(self.store.get_checkpoint("safe-point"))
         self.assertTrue(self.store.delete_checkpoint("cp-1"))
         self.assertFalse(self.store.delete_checkpoint("cp-1"))
+
+    def test_v130_hooks_store_redaction_wildcard_toml_and_deliveries(self) -> None:
+        self.assertIn("on_done", VALID_HOOK_EVENTS)
+        self.assertIn("*", VALID_HOOK_EVENTS)
+        self.assertEqual(set(VALID_HOOK_KINDS), {"http", "command"})
+        self.assertEqual(validate_hook_id("hook-1"), "hook-1")
+        for bad_hid in ("", "../bad", "Upper", "a/b"):
+            with self.assertRaises(ValueError):
+                validate_hook_id(bad_hid)
+
+        # 1. Auto & named hook creation + input validation
+        h_auto = self.store.add_hook(
+            events=["on_done", "on_stall"],
+            kind="http",
+            target="https://hooks.example.com/notify",
+            secret="top_secret_hmac_key_42",
+        )
+        self.assertIsInstance(h_auto, HookRecord)
+        self.assertEqual(h_auto.id, "hook-1")
+        d_redacted = h_auto.to_dict(redact_secret=True)
+        self.assertTrue(d_redacted["has_secret"])
+        self.assertEqual(d_redacted["secret"], "***")
+        self.assertNotIn("top_secret_hmac_key_42", str(d_redacted))
+
+        # Validation errors: non-HTTP target for http hook, invalid event, duplicate ID
+        with self.assertRaises(ValueError):
+            self.store.add_hook("bad-url", events=["on_done"], kind="http", target="ftp://example.com")
+        with self.assertRaises(ValueError):
+            self.store.add_hook("bad-ev", events=["on_nonexistent"], kind="command", target="echo 1")
+        with self.assertRaises(ValueError):
+            self.store.add_hook("hook-1", events=["on_done"], kind="command", target="echo dup")
+
+        # 2. Wildcard '*' matching & enabled_only filter
+        h_wild = self.store.add_hook("wild-cmd", events=["*"], kind="command", target="echo wild")
+        self.assertEqual(h_wild.id, "wild-cmd")
+        on_err_hooks = self.store.list_hooks(event="on_error", enabled_only=True)
+        self.assertEqual([h.id for h in on_err_hooks], ["wild-cmd"])
+
+        self.store.update_hook("wild-cmd", enabled=False)
+        self.assertEqual(self.store.list_hooks(event="on_error", enabled_only=True), [])
+        self.assertEqual(len(self.store.list_hooks(event="on_error", enabled_only=False)), 1)
+
+        # 3. [[hooks]] TOML round-trip without leaking secrets
+        toml_hooks = (
+            'title = "Hooked Swarm"\n\n'
+            "[[hooks]]\n"
+            'id = "ci-hook"\n'
+            'kind = "http"\n'
+            'target = "https://ci.example.com/webhook"\n'
+            'events = ["on_done", "on_merge"]\n'
+            "enabled = true\n"
+            "timeout_sec = 12.5\n"
+        )
+        cfg = parse_swarm_config_text(toml_hooks)
+        self.assertEqual(len(cfg["hooks"]), 1)
+        cfg["hooks"][0]["secret"] = "DO_NOT_LEAK_SECRET_999"
+        dumped = dump_swarm_config_toml(cfg)
+        self.assertNotIn("DO_NOT_LEAK_SECRET_999", dumped)
+        cfg2 = parse_swarm_config_text(dumped)
+        self.assertEqual(cfg2["hooks"][0]["id"], "ci-hook")
+        self.assertEqual(cfg2["hooks"][0]["events"], ["on_done", "on_merge"])
+
+        # 4. Delivery audit log & delete_hook
+        rec = self.store.record_hook_delivery(
+            "hook-1",
+            "on_done",
+            "http",
+            "https://hooks.example.com/notify",
+            ok=True,
+            status_code=200,
+            duration_ms=34,
+        )
+        self.assertTrue(rec["ok"])
+        delivs = self.store.list_hook_deliveries(hook_id="hook-1")
+        self.assertEqual(len(delivs), 1)
+        self.assertEqual(delivs[0]["status_code"], 200)
+        self.assertTrue(self.store.delete_hook("wild-cmd"))
+        self.assertFalse(self.store.delete_hook("wild-cmd"))
 
 
 if __name__ == "__main__":

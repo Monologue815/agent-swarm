@@ -54,7 +54,7 @@ def _write_demo_svg(svg_path: Path) -> Path:
         '  <rect width="440" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v1.2.0</text>\n"
+        "agent-swarm v1.3.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
         "HTTP /mcp • Multi-Swarm Hub • Bearer Auth • Guardrails</text>\n"
         "</svg>\n"
@@ -150,7 +150,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         store = SwarmStore(db_path)
 
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v1.2.0 Live Demo — Checkpoints, HTTP MCP & Guardrails")
+        store.set_title("Agent Swarm v1.3.0 Live Demo — Webhooks, Checkpoints & Guardrails")
         plan = {
             "goal": {
                 "title": "Secure Multi-Transport Swarm & Guardrailed DAG Release",
@@ -191,7 +191,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
         mcp_url = f"{web_url}/mcp" if web_server is not None else "(embedded MCP dispatcher)"
         print("=" * 76)
-        print("AGENT SWARM v1.2.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v1.3.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -252,7 +252,14 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         )
         reviewer_start_seq = store.head_seq()
 
-        # 5. Define 2-Stage Acyclic Task DAG (`t-api` -> `t-docs` with `depends_on=["t-api"]`)
+        # 5. Register v1.3.0 Lifecycle Hook (`on_task_done`) + 2-Stage Acyclic Task DAG (`t-api` -> `t-docs`)
+        dag_hook = store.add_hook(
+            hook_id="dag-audit",
+            events=["on_task_done"],
+            kind="command",
+            target="true",
+            timeout_sec=5.0,
+        )
         t1 = store.create_task(
             task_id="t-api",
             title="Implement core service health module",
@@ -264,7 +271,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         t2 = store.create_task(
             task_id="t-docs",
             title="Generate verified release notes after t-api completes",
-            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v1.2.0\\n",
+            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v1.3.0\\n",
             assignee="docs",
             verifier="verifier",
             channel="main",
@@ -402,6 +409,13 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         if len(checkpoints) != 1 or checkpoints[0].get("id") != cp_manifest.get("id"):
             raise RuntimeError(f"Expected 1 checkpoint matching {cp_manifest}, got: {checkpoints}")
 
+        # v1.3.0: Verify Lifecycle Hook Deliveries Fired on Both Completed DAG Tasks
+        hook_deliveries = store.list_hook_deliveries(hook_id=dag_hook.id)
+        if len(hook_deliveries) < 2 or not all(d.get("ok") for d in hook_deliveries):
+            raise RuntimeError(
+                f"Expected >=2 successful on_task_done hook deliveries, got: {hook_deliveries}"
+            )
+
         # 8. Render Terminal TUI Snapshot, Task DAG, Guardrails, v0.9.0 Hub/MCP/Auth, & Observability
         tui_frame = render_tui_snapshot(
             store,
@@ -430,7 +444,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             print(f"  Layer {layer_idx}: " + "; ".join(parts))
 
         print(
-            f"\nGUARDRAILS, HTTP MCP, HUB & CHECKPOINTS (v0.8.0–v1.2.0):\n"
+            f"\nGUARDRAILS, HTTP MCP, CHECKPOINTS & LIFECYCLE HOOKS (v0.8.0–v1.3.0):\n"
             f"  Scope & Verify Gate  : ok={clean_audit['ok']} & rc={verify_gate['returncode']} "
             f"(0 collisions across {len(store.list_members(include_killed=False))} members)\n"
             f"  MCP JSON-RPC Engine  : {mcp_tools_count} tools + {mcp_resources_count} resources "
@@ -438,7 +452,8 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             f"  HMAC Bearer Auth     : verified 256-bit token ({auth_token[:6]}...{auth_token[-4:]})\n"
             f"  Multi-Swarm Hub      : {len(discovered)} registered workspace swarm(s) discovered\n"
             f"  Online Checkpoint    : {cp_manifest['id']} (label={cp_manifest['label']!r}, "
-            f"head=#{cp_manifest['head_seq']}, total={len(checkpoints)})"
+            f"head=#{cp_manifest['head_seq']}, total={len(checkpoints)})\n"
+            f"  Lifecycle Hooks      : {len(hook_deliveries)} 'on_task_done' deliveries OK (hook={dag_hook.id})"
         )
 
         channels = store.list_channels(include_archived=False)
@@ -528,7 +543,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages, 2/2 DAG tasks done, "
-            f"checkpoint {cp_manifest['id']}, HTTP MCP, Hub, Bearer auth & TUI verified, 0 errors)."
+            f"{len(hook_deliveries)} hook deliveries, checkpoint {cp_manifest['id']}, HTTP MCP & TUI verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:
