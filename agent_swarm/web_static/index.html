@@ -15,7 +15,7 @@
         <div class="brand-mark" title="Agent Swarm Observability & Control">
           <span class="brand-glyph"></span>
           <span class="brand-label">SWARM</span>
-          <span class="version-pill" id="versionPill">v1.1.0</span>
+          <span class="version-pill" id="versionPill">v1.2.0</span>
         </div>
 
         <div class="title-group" id="titleGroup">
@@ -434,6 +434,47 @@
                   JSON
                 </a>
               </div>
+            </div>
+          </div>
+
+          <div class="diff-section-box">
+            <div class="diff-section-title">TIME-TRAVEL CHECKPOINTS (<span id="checkpointsCountLabel">0</span>)</div>
+            <div class="maintenance-box">
+              <p class="maintenance-note">Create online SQLite + Git worktree snapshots and roll back safely (with automatic <code>pre-restore-*</code> undo backups):</p>
+              <form class="checkpoint-create-form" id="createCheckpointForm">
+                <div class="checkpoint-inputs-row">
+                  <input
+                    type="text"
+                    id="checkpointLabelInput"
+                    class="topic-input"
+                    placeholder="Label (e.g. post-dag-verified)..."
+                    maxlength="120"
+                    autocomplete="off"
+                  />
+                  <input
+                    type="text"
+                    id="checkpointIdInput"
+                    class="topic-input mono checkpoint-id-field"
+                    placeholder="ID (auto)"
+                    maxlength="48"
+                    autocomplete="off"
+                  />
+                  <button type="submit" class="btn btn-xs btn-primary" id="createCheckpointBtn">
+                    + Snapshot
+                  </button>
+                </div>
+              </form>
+              <div class="compact-fields-row">
+                <label class="toggle-killed-label" title="Reset worker worktrees/branches to their captured commit SHAs on restore">
+                  <input type="checkbox" id="checkpointRestoreGitToggle" checked />
+                  <span>Restore worker Git branches</span>
+                </label>
+                <label class="toggle-killed-label" title="Save an automatic pre-restore-* checkpoint before rolling back">
+                  <input type="checkbox" id="checkpointSafetyToggle" checked />
+                  <span>Undo backup</span>
+                </label>
+              </div>
+              <div class="checkpoints-list" id="checkpointsList"></div>
             </div>
           </div>
 

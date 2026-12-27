@@ -73,7 +73,7 @@ def _get_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "1.1.0"
+    return "1.2.0"
 
 
 def _close_store_quietly(store: Any) -> None:
@@ -145,6 +145,13 @@ def _safe_scope_collisions(store: SwarmStore) -> List[Dict[str, Any]]:
     return []
 
 
+def _safe_list_checkpoints(store: SwarmStore) -> List[Dict[str, Any]]:
+    fn = getattr(store, "list_checkpoints", None)
+    if callable(fn):
+        return list(fn())
+    return []
+
+
 def _safe_telemetry_summary(
     store: SwarmStore,
     worker: Optional[str] = None,
@@ -177,6 +184,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
     telemetry = _safe_telemetry_summary(store, worker=None, recent_limit=0)
     policies = _safe_list_policies(store)
     scope_collisions = _safe_scope_collisions(store)
+    checkpoints = _safe_list_checkpoints(store)
     return {
         "version": _get_version(),
         "title": store.get_title(),
@@ -189,6 +197,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
         "timeline_count": len(timeline_items),
         "task_counts": task_graph.get("counts", {}),
         "total_turns": int(telemetry.get("total_turns", 0)),
+        "checkpoint_count": len(checkpoints),
         "policies": policies,
         "scope_collisions": scope_collisions,
         "auth_enabled": bool(getattr(store, "is_auth_enabled", lambda: store.get_meta("auth_enabled") == "1")()),
@@ -209,6 +218,7 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
         "timeline_count": snapshot.get("timeline_count"),
         "task_counts": snapshot.get("task_counts"),
         "total_turns": snapshot.get("total_turns"),
+        "checkpoint_count": snapshot.get("checkpoint_count"),
         "policies": snapshot.get("policies"),
         "scope_collisions": snapshot.get("scope_collisions"),
         "quota_fallback": snapshot.get("quota_fallback"),
@@ -631,6 +641,10 @@ class SwarmWebServer:
                     self._handle_export_report(query)
                     return
 
+                if route == "/api/checkpoints":
+                    self._handle_get_checkpoints()
+                    return
+
                 if route == "/api/events":
                     self._handle_events(query)
                     return
@@ -705,6 +719,10 @@ class SwarmWebServer:
 
                 if route == "/api/compact":
                     self._handle_compact_board()
+                    return
+
+                if route == "/api/checkpoints":
+                    self._handle_post_checkpoints()
                     return
 
                 if route == "/api/title":
@@ -1772,6 +1790,115 @@ class SwarmWebServer:
                     extra_headers["Content-Disposition"] = f'attachment; filename="swarm-report.{ext}"'
 
                 self._send_bytes(200, content.encode("utf-8"), mime_type, extra_headers=extra_headers)
+
+            def _handle_get_checkpoints(self) -> None:
+                try:
+                    items = _safe_list_checkpoints(server_owner.store)
+                    self._send_json(200, {"ok": True, "checkpoints": items})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_post_checkpoints(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                op = str(body.get("op") or "create").strip().lower()
+                tool_args: Dict[str, Any] = dict(body)
+                tool_args["action"] = "checkpoint"
+                tool_args["op"] = op
+                if "id" in body and "checkpoint_id" not in tool_args:
+                    tool_args["checkpoint_id"] = body["id"]
+
+                store = server_owner.store
+                repo_root = _resolve_repo_root(store)
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    try:
+                        res = dict(handler.handle_tool("swarm", tool_args))
+                    except ValueError as tool_exc:
+                        if "Invalid swarm action 'checkpoint'" not in str(tool_exc):
+                            raise
+                        cp_id = tool_args.get("checkpoint_id") or tool_args.get("name")
+                        if op == "create":
+                            git_state = None
+                            if bool(tool_args.get("include_git", True)):
+                                try:
+                                    from agent_swarm.workspaces import WorkspaceManager
+
+                                    wm = WorkspaceManager(repo_root)
+                                    snap_fn = getattr(wm, "snapshot_git_state", None)
+                                    if callable(snap_fn):
+                                        git_state = snap_fn(store.list_members(include_killed=False))
+                                except Exception:
+                                    git_state = None
+                            cp = store.create_checkpoint(
+                                cp_id,
+                                label=str(tool_args.get("label") or ""),
+                                git_state=git_state,
+                            )
+                            res = {"ok": True, "checkpoint": cp}
+                        elif op == "list":
+                            res = {"ok": True, "checkpoints": _safe_list_checkpoints(store)}
+                        elif op in ("get", "show"):
+                            if not cp_id:
+                                raise ValueError("checkpoint_id is required")
+                            found = store.get_checkpoint(str(cp_id))
+                            if found is None:
+                                raise ValueError(f"Checkpoint not found: {cp_id}")
+                            res = {"ok": True, "checkpoint": found}
+                        elif op == "restore":
+                            if not cp_id:
+                                raise ValueError("checkpoint_id is required")
+                            res = dict(
+                                store.restore_checkpoint(
+                                    str(cp_id),
+                                    create_safety_backup=bool(tool_args.get("safety_backup", True)),
+                                    post_notice=bool(tool_args.get("post_notice", True)),
+                                )
+                            )
+                            if bool(tool_args.get("restore_git", True)):
+                                restored_manifest = res.get("restored") or {}
+                                gs = restored_manifest.get("git_state")
+                                if gs:
+                                    try:
+                                        from agent_swarm.workspaces import WorkspaceManager
+
+                                        wm = WorkspaceManager(repo_root)
+                                        rest_fn = getattr(wm, "restore_git_state", None)
+                                        if callable(rest_fn):
+                                            res["git_restore"] = rest_fn(
+                                                gs,
+                                                restore_main=bool(tool_args.get("restore_main", False)),
+                                            )
+                                    except Exception:
+                                        pass
+                        elif op == "delete":
+                            if not cp_id:
+                                raise ValueError("checkpoint_id is required")
+                            res = {
+                                "ok": True,
+                                "checkpoint_id": str(cp_id),
+                                "deleted": bool(store.delete_checkpoint(str(cp_id))),
+                            }
+                        else:
+                            raise ValueError(f"Unsupported checkpoint op: {op}")
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
 
             def _handle_post_tasks(self) -> None:
                 body = self._read_json_body()

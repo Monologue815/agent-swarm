@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.0] - 2026-12-28
+
+### Added
+- **Online SQLite Checkpoints & Undoable Time-Travel Restore (`SwarmStore`)**: `create_checkpoint`, `list_checkpoints`, `get_checkpoint`, `restore_checkpoint` (using SQLite online `.backup()` with automatic `pre-restore-*` safety backup so every rollback can itself be rolled forward!), `delete_checkpoint`, and `validate_checkpoint_id`.
+- **Git Branch & Worktree Commit Ref Snapshots & Rollback (`WorkspaceManager`)**: `snapshot_git_state` and `restore_git_state` recording `HEAD` and `swarm/*` worker branch SHAs in checkpoint manifests and rolling back worktrees (`git reset --hard` + `git clean -fd`) safely without clobbering dirty main working trees.
+- **CLI, MCP, SDK & Web Time-Travel Controls**: `agent-swarm checkpoint <create|list|show|restore|delete>`, `swarm(action="checkpoint", ...)`, `SwarmClient.create_checkpoint` / `restore_checkpoint`, 7th MCP Resource `swarm://board/checkpoints`, and Web Dashboard **Time-Travel Checkpoints Deck** (`GET/POST /api/checkpoints`).
+
+---
+
 ## [1.1.0] - 2026-12-28
 
 ### Added
@@ -94,6 +103,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Initial Release**: Zero-dependency SQLite WAL shared message board, `@mention` wakeup doorbell protocol, channels, dual-mode MCP stdio server (NDJSON + `Content-Length` framing) & `agent-swarm` CLI, headless worker spawning (`codex`, `claude`, `gemini`, `command`, `mock`), Git worktree/clone isolation, external multi-terminal `join` mode, real-time SSE Web Dashboard, and Coordinator/Worker `SKILL.md` playbooks.
 
+[1.2.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.0.0
 [0.9.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v0.9.0

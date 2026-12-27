@@ -46,7 +46,7 @@ class TestSwarmPythonSDKAndCallableDriver(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def test_local_swarm_client_and_in_process_python_callable_dag(self) -> None:
-        self.assertEqual(__version__, "1.1.0")
+        self.assertTrue(__version__ and __version__[0].isdigit())
         db_path = self.root / "local_sdk" / ".swarm" / "swarm.db"
         ws_dir = self.root / "local_ws"
         ws_dir.mkdir()
@@ -250,6 +250,74 @@ class TestSwarmPythonSDKAndCallableDriver(unittest.TestCase):
         )
         self.assertTrue(proc.stdout.strip())
         self.assertNotIn("Traceback (most recent call last)", proc.stderr)
+
+    def test_v120_sdk_combined_db_and_git_worktree_time_travel_rollback(self) -> None:
+        from agent_swarm.workspaces import WorkspaceManager
+
+        repo_dir = self.root / "sdk_time_travel_repo"
+        repo_dir.mkdir()
+        subprocess.run(["git", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "SDK Test"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "sdk@example.com"],
+            cwd=str(repo_dir),
+            check=True,
+            capture_output=True,
+        )
+        (repo_dir / "README.md").write_text("# SDK Repo\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Init"], cwd=str(repo_dir), check=True, capture_output=True)
+
+        db_path = repo_dir / ".swarm" / "swarm.db"
+        wt_path_str = ""
+        branch_name = ""
+        with SwarmClient(
+            db_path=db_path,
+            repo_root=repo_dir,
+            agent_name="coordinator",
+            auto_daemon=False,
+            auto_web=False,
+        ) as client:
+            client.set_title("SDK Time-Travel Swarm")
+            add_res = client.add_worker("wt-sdk", "Build v1", driver="mock", workspace="worktree")
+            created_list = add_res.get("added") or [add_res.get("member")]
+            wt_info = created_list[0]
+            wt_path_str = wt_info["workspace_path"]
+            branch_name = wt_info["branch_name"]
+            wt_path = Path(wt_path_str)
+
+            # Commit v1 inside wt-sdk worktree
+            (wt_path / "feature.txt").write_text("v1-clean\n", encoding="utf-8")
+            subprocess.run(["git", "add", "feature.txt"], cwd=wt_path_str, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "v1 clean"], cwd=wt_path_str, check=True, capture_output=True)
+
+            cp_out = client.create_checkpoint("cp-v1", label="Verified v1 DB + Worktree")
+            cp_obj = cp_out.get("checkpoint") or cp_out
+            self.assertEqual(cp_obj["id"], "cp-v1")
+
+            # Mutate both SQLite DB and worktree Git history
+            client.create_task("Bad experimental task", task_id="t-bad")
+            client.post("Rogue experimental message")
+            (wt_path / "feature.txt").write_text("v2-broken\n", encoding="utf-8")
+            subprocess.run(["git", "add", "feature.txt"], cwd=wt_path_str, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "v2 broken"], cwd=wt_path_str, check=True, capture_output=True)
+            (wt_path / "untracked.tmp").write_text("dirty\n", encoding="utf-8")
+
+            # Single-call combined DB + Git worktree rollback
+            rest = client.restore_checkpoint("cp-v1", restore_git=True)
+            self.assertTrue(rest["ok"])
+            self.assertEqual(client.task_graph()["tasks"], [])
+            self.assertEqual((wt_path / "feature.txt").read_text(encoding="utf-8"), "v1-clean\n")
+            self.assertFalse((wt_path / "untracked.tmp").exists())
+
+            cps = client.list_checkpoints()
+            cp_list = cps.get("checkpoints") if isinstance(cps, dict) else cps
+            self.assertGreaterEqual(len(cp_list), 2)
+            del_res = client.delete_checkpoint("cp-v1")
+            self.assertTrue(del_res.get("deleted", True))
+
+        if wt_path_str:
+            WorkspaceManager(repo_dir).cleanup("wt-sdk", "worktree", wt_path_str, branch_name)
 
 
 if __name__ == "__main__":

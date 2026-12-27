@@ -54,7 +54,7 @@ def _write_demo_svg(svg_path: Path) -> Path:
         '  <rect width="440" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v1.0.0</text>\n"
+        "agent-swarm v1.2.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
         "HTTP /mcp • Multi-Swarm Hub • Bearer Auth • Guardrails</text>\n"
         "</svg>\n"
@@ -150,7 +150,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         store = SwarmStore(db_path)
 
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v1.0.0 Live Demo — HTTP MCP, Hub & Guardrails")
+        store.set_title("Agent Swarm v1.2.0 Live Demo — Checkpoints, HTTP MCP & Guardrails")
         plan = {
             "goal": {
                 "title": "Secure Multi-Transport Swarm & Guardrailed DAG Release",
@@ -191,7 +191,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
         mcp_url = f"{web_url}/mcp" if web_server is not None else "(embedded MCP dispatcher)"
         print("=" * 76)
-        print("AGENT SWARM v1.0.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v1.2.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -264,7 +264,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         t2 = store.create_task(
             task_id="t-docs",
             title="Generate verified release notes after t-api completes",
-            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v1.0.0\\n",
+            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v1.2.0\\n",
             assignee="docs",
             verifier="verifier",
             channel="main",
@@ -396,6 +396,12 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channel="main",
         )
 
+        # v1.2.0: Online SQLite Backup Checkpoint Snapshot
+        cp_manifest = store.create_checkpoint(label="post-dag-verified")
+        checkpoints = store.list_checkpoints()
+        if len(checkpoints) != 1 or checkpoints[0].get("id") != cp_manifest.get("id"):
+            raise RuntimeError(f"Expected 1 checkpoint matching {cp_manifest}, got: {checkpoints}")
+
         # 8. Render Terminal TUI Snapshot, Task DAG, Guardrails, v0.9.0 Hub/MCP/Auth, & Observability
         tui_frame = render_tui_snapshot(
             store,
@@ -424,13 +430,15 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             print(f"  Layer {layer_idx}: " + "; ".join(parts))
 
         print(
-            f"\nGUARDRAILS, HTTP MCP & MULTI-SWARM HUB (v0.8.0–v0.9.0):\n"
+            f"\nGUARDRAILS, HTTP MCP, HUB & CHECKPOINTS (v0.8.0–v1.2.0):\n"
             f"  Scope & Verify Gate  : ok={clean_audit['ok']} & rc={verify_gate['returncode']} "
             f"(0 collisions across {len(store.list_members(include_killed=False))} members)\n"
             f"  MCP JSON-RPC Engine  : {mcp_tools_count} tools + {mcp_resources_count} resources "
             f"(stdio & Streamable HTTP {mcp_url})\n"
             f"  HMAC Bearer Auth     : verified 256-bit token ({auth_token[:6]}...{auth_token[-4:]})\n"
-            f"  Multi-Swarm Hub      : {len(discovered)} registered workspace swarm(s) discovered"
+            f"  Multi-Swarm Hub      : {len(discovered)} registered workspace swarm(s) discovered\n"
+            f"  Online Checkpoint    : {cp_manifest['id']} (label={cp_manifest['label']!r}, "
+            f"head=#{cp_manifest['head_seq']}, total={len(checkpoints)})"
         )
 
         channels = store.list_channels(include_archived=False)
@@ -520,7 +528,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages, 2/2 DAG tasks done, "
-            f"HTTP MCP, Hub, Bearer auth, guardrails & TUI verified, 0 errors)."
+            f"checkpoint {cp_manifest['id']}, HTTP MCP, Hub, Bearer auth & TUI verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:

@@ -9,7 +9,9 @@ from pathlib import Path
 import random
 import re
 import secrets
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator, Optional, Sequence, TypeVar, Union
@@ -33,6 +35,7 @@ from agent_swarm.protocol import (
     resolve_db_path,
     split_group_member_name,
     validate_channel_name,
+    validate_checkpoint_id,
     validate_member_name,
     validate_task_id,
 )
@@ -2841,3 +2844,224 @@ class SwarmStore:
         if not cleaned:
             return False
         return hmac.compare_digest(expected.encode("utf-8"), cleaned.encode("utf-8"))
+
+    # ------------------------------------------------------------------
+    # Online SQLite Checkpoints & Undoable Time-Travel Restore (v1.2.0)
+    # ------------------------------------------------------------------
+
+    def _checkpoints_root(self) -> Path:
+        return (self.db_path.parent / "checkpoints").resolve()
+
+    def _resolve_checkpoint_dir(self, checkpoint_id: str) -> tuple[str, Path]:
+        raw = checkpoint_id.strip() if isinstance(checkpoint_id, str) else checkpoint_id
+        cp_id = validate_checkpoint_id(raw)
+        root = self._checkpoints_root()
+        target = (root / cp_id).resolve()
+        if target.parent != root:
+            raise ValueError(f"Checkpoint path {cp_id!r} escapes checkpoints root")
+        return cp_id, target
+
+    def create_checkpoint(
+        self,
+        checkpoint_id: Optional[str] = None,
+        *,
+        label: str = "",
+        git_state: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Create an atomic online SQLite backup checkpoint and manifest."""
+        if label is not None and not isinstance(label, str):
+            raise ValueError("label must be a string")
+        if git_state is not None and not isinstance(git_state, dict):
+            raise ValueError("git_state must be a dict or None")
+
+        with self._db_write_lock:
+            root = self._checkpoints_root()
+            root.mkdir(parents=True, exist_ok=True)
+
+            if checkpoint_id is None or (
+                isinstance(checkpoint_id, str) and not checkpoint_id.strip()
+            ):
+                idx = 1
+                while (root / f"cp-{idx}").exists():
+                    idx += 1
+                cp_id = f"cp-{idx}"
+                cp_dir = (root / cp_id).resolve()
+            else:
+                cp_id, cp_dir = self._resolve_checkpoint_dir(checkpoint_id)
+                if cp_dir.exists():
+                    raise ValueError(f"Checkpoint {cp_id!r} already exists")
+
+            max_prev_ts = max(
+                (float(item.get("created_ts", 0.0) or 0.0) for item in self.list_checkpoints()),
+                default=0.0,
+            )
+
+            cp_dir.mkdir(parents=True, exist_ok=False)
+            cp_db_path = cp_dir / "swarm.db"
+            manifest_path = cp_dir / "manifest.json"
+            try:
+                src_conn = self._get_conn()
+                try:
+                    src_conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                except sqlite3.Error:
+                    pass
+
+                dst_conn = sqlite3.connect(str(cp_db_path), timeout=10.0)
+                try:
+                    _retry_sqlite_transient(lambda: src_conn.backup(dst_conn))
+                finally:
+                    dst_conn.close()
+
+                now_ts = max(time.time(), max_prev_ts + 1e-6)
+                utc_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+                manifest: dict[str, Any] = {
+                    "id": cp_id,
+                    "label": str(label or ""),
+                    "title": self.get_title(),
+                    "head_seq": self.head_seq(),
+                    "member_count": len(self.list_members(include_killed=False)),
+                    "task_count": len(self.list_tasks()),
+                    "git_state": git_state,
+                    "created_at": utc_iso,
+                    "created_ts": now_ts,
+                }
+                payload = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+                tmp_fd, tmp_name = tempfile.mkstemp(
+                    dir=str(cp_dir),
+                    prefix=".manifest_",
+                    suffix=".tmp",
+                )
+                try:
+                    with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                        fh.flush()
+                    os.replace(tmp_name, str(manifest_path))
+                except BaseException:
+                    try:
+                        if os.path.exists(tmp_name):
+                            os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+                return manifest
+            except BaseException:
+                shutil.rmtree(str(cp_dir), ignore_errors=True)
+                raise
+
+    def list_checkpoints(self) -> list[dict[str, Any]]:
+        """Return all valid checkpoints sorted newest-first by created_ts."""
+        root = self._checkpoints_root()
+        if not root.is_dir():
+            return []
+
+        manifests: list[dict[str, Any]] = []
+        for entry in root.iterdir():
+            if not entry.is_dir():
+                continue
+            manifest_file = entry / "manifest.json"
+            db_file = entry / "swarm.db"
+            if not manifest_file.is_file() or not db_file.is_file():
+                continue
+            try:
+                parsed = json.loads(manifest_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict) and parsed.get("id"):
+                manifests.append(parsed)
+
+        manifests.sort(
+            key=lambda m: float(m.get("created_ts", 0.0) or 0.0),
+            reverse=True,
+        )
+        return manifests
+
+    def get_checkpoint(self, checkpoint_id: str) -> Optional[dict[str, Any]]:
+        """Validate checkpoint_id and load its manifest dict, or None if not found."""
+        _, cp_dir = self._resolve_checkpoint_dir(checkpoint_id)
+        manifest_file = cp_dir / "manifest.json"
+        db_file = cp_dir / "swarm.db"
+        if not manifest_file.is_file() or not db_file.is_file():
+            return None
+        try:
+            parsed = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def restore_checkpoint(
+        self,
+        checkpoint_id: str,
+        *,
+        create_safety_backup: bool = True,
+        post_notice: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically restore live SQLite state from a checkpoint with optional pre-restore backup."""
+        cp_id, cp_dir = self._resolve_checkpoint_dir(checkpoint_id)
+        cp_db_path = cp_dir / "swarm.db"
+        manifest = self.get_checkpoint(cp_id)
+        if manifest is None or not cp_db_path.is_file():
+            raise ValueError(f"Checkpoint {cp_id!r} does not exist")
+
+        safety_id: Optional[str] = None
+        with self._db_write_lock:
+            if create_safety_backup:
+                root = self._checkpoints_root()
+                root.mkdir(parents=True, exist_ok=True)
+                ts_ms = int(time.time() * 1000)
+                while (root / f"pre-restore-{ts_ms}").exists():
+                    ts_ms += 1
+                safety_cp = self.create_checkpoint(
+                    f"pre-restore-{ts_ms}",
+                    label=f"Auto backup before restoring {cp_id}",
+                )
+                safety_id = str(safety_cp["id"])
+
+            # Close any existing thread-local connections so no stale WAL reader blocks page restore
+            self.close()
+
+            dest_conn = self._get_conn()
+            src_conn = sqlite3.connect(str(cp_db_path), timeout=10.0)
+            try:
+                _retry_sqlite_transient(lambda: src_conn.backup(dest_conn))
+            finally:
+                src_conn.close()
+
+            try:
+                dest_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.Error:
+                pass
+
+            self.close()
+            self._init_db()
+
+            if post_notice:
+                label_suffix = f" ({manifest['label']})" if manifest.get("label") else ""
+                self.post_message(
+                    "system",
+                    f"[checkpoint] Restored checkpoint {cp_id}{label_suffix} "
+                    f"(snapshot head #{manifest.get('head_seq', 0)})",
+                    channel="main",
+                )
+
+            restored_head = self.head_seq()
+
+        self._notify_waiters()
+        return {
+            "ok": True,
+            "restored": manifest,
+            "safety_checkpoint_id": safety_id,
+            "head_seq": restored_head,
+        }
+
+    def delete_checkpoint(self, checkpoint_id: str) -> bool:
+        """Delete a checkpoint directory safely; returns False if missing."""
+        _, cp_dir = self._resolve_checkpoint_dir(checkpoint_id)
+        if not cp_dir.exists():
+            return False
+        with self._db_write_lock:
+            if not cp_dir.exists():
+                return False
+            shutil.rmtree(str(cp_dir))
+        return True

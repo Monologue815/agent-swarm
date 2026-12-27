@@ -26,6 +26,7 @@ from agent_swarm.protocol import (
     render_swarm_config_template,
     resolve_db_path,
     resolve_registry_path,
+    validate_checkpoint_id,
     validate_member_name,
     validate_task_id,
 )
@@ -936,6 +937,71 @@ Keep 100% Python 3.9 compatibility."""
             'title = "Python SDK Swarm"\n\n[[workers]]\nname = "py-w"\ndriver = "python"\nbrief = "Callable"\n'
         )
         self.assertEqual(py_cfg["workers"][0]["driver"], "python")
+
+    def test_v120_online_sqlite_checkpoints_and_undoable_time_travel_restore(self) -> None:
+        # 1. validate_checkpoint_id security & format validation
+        self.assertEqual(validate_checkpoint_id("cp-1"), "cp-1")
+        self.assertEqual(validate_checkpoint_id("pre_merge-2026"), "pre_merge-2026")
+        for bad_cp in ("", "../escape", "sub/cp", "sub\\cp", "UpperCase", "bad space", "-lead"):
+            with self.subTest(bad_cp=bad_cp):
+                with self.assertRaises(ValueError):
+                    validate_checkpoint_id(bad_cp)
+
+        # 2. Baseline state -> create auto & named checkpoints
+        self.store.set_title("Baseline Clean State")
+        self.store.add_member("good-worker", brief="Clean task", driver="mock")
+        self.store.create_task("t-good", title="Approved baseline task")
+        m_base = self.store.post_message("coordinator", "Approved baseline milestone")
+        baseline_head = self.store.head_seq()
+        self.assertEqual(m_base.seq, baseline_head)
+
+        cp_auto = self.store.create_checkpoint(label="Auto cp-1")
+        self.assertEqual(cp_auto["id"], "cp-1")
+        cp_named = self.store.create_checkpoint("safe-point", label="Before risky experiment")
+        self.assertEqual(cp_named["id"], "safe-point")
+        self.assertEqual(cp_named["head_seq"], baseline_head)
+        with self.assertRaises(ValueError):
+            self.store.create_checkpoint("safe-point", label="Duplicate ID")
+
+        # 3. Mutate messages, members, tasks, and title
+        self.store.set_title("Mutated Experimental State")
+        self.store.add_member("rogue-worker", brief="Unwanted worker", driver="mock")
+        self.store.create_task("t-rogue", title="Unwanted task")
+        self.store.post_message("rogue-worker", "Experimental noise 1")
+        self.store.post_message("rogue-worker", "Experimental noise 2")
+        mutated_head = self.store.head_seq()
+        self.assertGreater(mutated_head, baseline_head)
+
+        # 4. Restore 'safe-point' (creating automatic pre-restore-* safety backup!)
+        restore_res = self.store.restore_checkpoint("safe-point", create_safety_backup=True, post_notice=False)
+        self.assertTrue(restore_res["ok"])
+        safety_id = restore_res["safety_checkpoint_id"]
+        self.assertIsNotNone(safety_id)
+        assert safety_id is not None
+        self.assertTrue(safety_id.startswith("pre-restore-"))
+
+        self.assertEqual(self.store.get_title(), "Baseline Clean State")
+        self.assertEqual(self.store.head_seq(), baseline_head)
+        self.assertIsNone(self.store.get_member("rogue-worker"))
+        self.assertIsNone(self.store.get_task("t-rogue"))
+
+        # 5. Undo the restore (roll forward!) by restoring the automatic safety_checkpoint_id
+        forward_res = self.store.restore_checkpoint(safety_id, create_safety_backup=False, post_notice=False)
+        self.assertTrue(forward_res["ok"])
+        self.assertEqual(self.store.get_title(), "Mutated Experimental State")
+        self.assertEqual(self.store.head_seq(), mutated_head)
+        self.assertIsNotNone(self.store.get_member("rogue-worker"))
+        self.assertIsNotNone(self.store.get_task("t-rogue"))
+
+        # 6. list_checkpoints, get_checkpoint, delete_checkpoint
+        all_cps = self.store.list_checkpoints()
+        cp_ids = {c["id"] for c in all_cps}
+        self.assertIn("cp-1", cp_ids)
+        self.assertIn("safe-point", cp_ids)
+        self.assertIn(safety_id, cp_ids)
+        self.assertIsNotNone(self.store.get_checkpoint("safe-point"))
+        self.assertTrue(self.store.delete_checkpoint("cp-1"))
+        self.assertFalse(self.store.delete_checkpoint("cp-1"))
 
 
 if __name__ == "__main__":

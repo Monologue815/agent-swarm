@@ -930,3 +930,61 @@ class SwarmClient:
         if output_path is not None:
             args["output_path"] = str(output_path)
         return self.call_tool("swarm", args)
+
+    # ------------------------------------------------------------------
+    # Online SQLite + Git worktree time-travel checkpoints
+    # ------------------------------------------------------------------
+
+    def create_checkpoint(
+        self,
+        checkpoint_id: Optional[str] = None,
+        *,
+        label: str = "",
+        include_git: bool = True,
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "action": "checkpoint",
+            "op": "create",
+            "label": label,
+            "include_git": bool(include_git),
+        }
+        if checkpoint_id is not None:
+            args["checkpoint_id"] = checkpoint_id
+        return self.call_tool("swarm", args)
+
+    def list_checkpoints(self) -> Dict[str, Any]:
+        return self.call_tool("swarm", {"action": "checkpoint", "op": "list"})
+
+    def get_checkpoint(self, checkpoint_id: str) -> Dict[str, Any]:
+        return self.call_tool(
+            "swarm",
+            {"action": "checkpoint", "op": "get", "checkpoint_id": checkpoint_id},
+        )
+
+    def restore_checkpoint(
+        self,
+        checkpoint_id: str,
+        *,
+        restore_git: bool = True,
+        restore_main: bool = False,
+        safety_backup: bool = True,
+        post_notice: bool = True,
+    ) -> Dict[str, Any]:
+        return self.call_tool(
+            "swarm",
+            {
+                "action": "checkpoint",
+                "op": "restore",
+                "checkpoint_id": checkpoint_id,
+                "restore_git": bool(restore_git),
+                "restore_main": bool(restore_main),
+                "safety_backup": bool(safety_backup),
+                "post_notice": bool(post_notice),
+            },
+        )
+
+    def delete_checkpoint(self, checkpoint_id: str) -> Dict[str, Any]:
+        return self.call_tool(
+            "swarm",
+            {"action": "checkpoint", "op": "delete", "checkpoint_id": checkpoint_id},
+        )

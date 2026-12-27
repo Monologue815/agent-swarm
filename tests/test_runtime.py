@@ -1061,6 +1061,54 @@ class TestAdaptersAndRunner(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     read_worker_log(self.db_path, malicious)
 
+    def test_v120_git_worktree_snapshot_and_time_travel_rollback(self) -> None:
+        wm = WorkspaceManager(self.root)
+        wt_str, br = wm.prepare("wt-travel", mode="worktree")
+        wt = Path(wt_str)
+        self.store.add_member(
+            "wt-travel",
+            brief="Time-travel worktree",
+            driver="mock",
+            workspace_mode="worktree",
+            workspace_path=wt_str,
+            branch_name=br,
+        )
+
+        try:
+            # Commit clean v1 in worktree
+            (wt / "app_mod.py").write_text("VERSION = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app_mod.py"], cwd=wt_str, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "Commit v1"], cwd=wt_str, check=True, capture_output=True)
+            v1_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=wt_str, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            snap = wm.snapshot_git_state(self.store.list_members(include_killed=False))
+            self.assertTrue(snap["is_git_repo"])
+            self.assertIsNotNone(snap["head_commit"])
+            self.assertIn("wt-travel", snap["worker_branches"])
+            self.assertEqual(snap["worker_branches"]["wt-travel"]["commit"], v1_sha)
+
+            # Advance worktree to unwanted v2 commit + untracked file
+            (wt / "app_mod.py").write_text("VERSION = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app_mod.py"], cwd=wt_str, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "Rogue commit v2"], cwd=wt_str, check=True, capture_output=True)
+            (wt / "rogue_untracked.tmp").write_text("temporary junk\n", encoding="utf-8")
+
+            # Roll back worktree via restore_git_state
+            rest = wm.restore_git_state(snap, restore_main=False)
+            self.assertTrue(rest["ok"], f"restore_git_state failed: {rest}")
+            self.assertGreaterEqual(len(rest["restored_branches"]), 1)
+
+            rolled_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=wt_str, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            self.assertEqual(rolled_sha, v1_sha)
+            self.assertEqual((wt / "app_mod.py").read_text(encoding="utf-8"), "VERSION = 1\n")
+            self.assertFalse((wt / "rogue_untracked.tmp").exists())
+        finally:
+            wm.cleanup("wt-travel", "worktree", wt_str, br)
+
 
 if __name__ == "__main__":
     unittest.main()

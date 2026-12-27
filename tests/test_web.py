@@ -741,6 +741,44 @@ class TestSwarmWebServer(unittest.TestCase):
         finally:
             self.store.set_auth_enabled(False)
 
+    def test_v120_web_checkpoints_create_list_restore_and_delete(self) -> None:
+        self.store.post_message("human", "Baseline before web checkpoint")
+        c_code, c_resp = self._post_json(
+            "/api/checkpoints",
+            {"op": "create", "checkpoint_id": "web-cp1", "label": "Web Snapshot 1"},
+        )
+        self.assertIn(c_code, (200, 201), f"Web create checkpoint failed: {c_resp}")
+        self.assertTrue(c_resp["ok"])
+
+        _, _, raw_state = self._get("/api/state")
+        state = json.loads(raw_state.decode("utf-8"))
+        self.assertGreaterEqual(state.get("checkpoint_count", 0), 1)
+
+        l_code, _, raw_list = self._get("/api/checkpoints")
+        self.assertEqual(l_code, 200)
+        listed = json.loads(raw_list.decode("utf-8"))
+        self.assertTrue(any(cp["id"] == "web-cp1" for cp in listed["checkpoints"]))
+
+        # Mutate board, restore web-cp1, verify post-checkpoint message rolled back
+        self.store.post_message("human", "Ephemeral post after web-cp1")
+        r_code, r_resp = self._post_json(
+            "/api/checkpoints",
+            {"op": "restore", "checkpoint_id": "web-cp1", "safety_backup": True},
+        )
+        self.assertEqual(r_code, 200, f"Web restore checkpoint failed: {r_resp}")
+        self.assertTrue(r_resp["ok"])
+        texts = [m.text for m in self.store.read_messages(since=0, channel="*")]
+        self.assertFalse(any("Ephemeral post after web-cp1" in t for t in texts))
+
+        # Missing checkpoint restore returns 400
+        bad_code, _ = self._post_json("/api/checkpoints", {"op": "restore", "checkpoint_id": "missing-cp"})
+        self.assertEqual(bad_code, 400)
+
+        # Delete web-cp1
+        d_code, d_resp = self._post_json("/api/checkpoints", {"op": "delete", "checkpoint_id": "web-cp1"})
+        self.assertEqual(d_code, 200, f"Web delete checkpoint failed: {d_resp}")
+        self.assertTrue(d_resp.get("deleted"))
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         resp = None

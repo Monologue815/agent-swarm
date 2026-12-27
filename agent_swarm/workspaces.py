@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from agent_swarm.protocol import validate_member_name
 
 _SWARM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
 def _audit_owned_paths_safe(
@@ -1052,3 +1053,339 @@ class WorkspaceManager:
             cur_branch = self._current_branch(self.repo_root)
             if cur_branch != branch_name:
                 self._run_git(["branch", "-D", branch_name], cwd=self.repo_root, check=False)
+
+    def snapshot_git_state(
+        self,
+        members: Optional[Sequence[Any]] = None,
+    ) -> Dict[str, Any]:
+        """Captures main repository HEAD and all isolated worker branch/worktree commit SHAs for checkpointing."""
+        if not self.repo_root.exists():
+            return {
+                "is_git_repo": False,
+                "head_commit": None,
+                "head_branch": None,
+                "repo_dirty": False,
+                "worker_branches": {},
+            }
+
+        inside = self._run_git(["rev-parse", "--is-inside-work-tree"], cwd=self.repo_root, check=False)
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            return {
+                "is_git_repo": False,
+                "head_commit": None,
+                "head_branch": None,
+                "repo_dirty": False,
+                "worker_branches": {},
+            }
+
+        head_commit = self._head_commit(self.repo_root)
+        if head_commit is None:
+            return {
+                "is_git_repo": False,
+                "head_commit": None,
+                "head_branch": None,
+                "repo_dirty": False,
+                "worker_branches": {},
+            }
+
+        head_branch = self._current_branch(self.repo_root)
+        st_res = self._run_git(["status", "--porcelain"], cwd=self.repo_root, check=False)
+        repo_status = (
+            self._parse_porcelain_status(st_res.stdout, ignore_swarm_dir=True)
+            if st_res.returncode == 0
+            else []
+        )
+        repo_dirty = len(repo_status) > 0
+
+        worker_branches: Dict[str, Dict[str, Any]] = {}
+        seen_branch_names: Set[str] = set()
+
+        for item in (members or []):
+            if isinstance(item, dict):
+                w_name = str(item.get("name") or "").strip()
+                b_name = item.get("branch_name")
+                w_mode = str(item.get("workspace_mode") or "inherit").strip().lower()
+                w_path = item.get("workspace_path")
+            else:
+                w_name = str(getattr(item, "name", "") or "").strip()
+                b_name = getattr(item, "branch_name", None)
+                w_mode = str(getattr(item, "workspace_mode", "inherit") or "inherit").strip().lower()
+                w_path = getattr(item, "workspace_path", None)
+
+            if not b_name and w_mode == "inherit":
+                continue
+
+            eff_branch = str(b_name or f"swarm/{w_name}").strip()
+            sha: Optional[str] = None
+            if w_path:
+                wp = Path(str(w_path)).expanduser().resolve()
+                if wp.exists() and wp != self.repo_root:
+                    sha = self._head_commit(wp)
+            if sha is None and eff_branch:
+                rev_res = self._run_git(
+                    ["rev-parse", "--verify", f"refs/heads/{eff_branch}^{{commit}}"],
+                    cwd=self.repo_root,
+                    check=False,
+                )
+                if rev_res.returncode == 0 and rev_res.stdout.strip():
+                    sha = rev_res.stdout.strip()
+
+            if sha:
+                key = w_name or eff_branch
+                seen_branch_names.add(eff_branch)
+                worker_branches[key] = {
+                    "worker": w_name,
+                    "branch_name": eff_branch,
+                    "mode": w_mode,
+                    "workspace_path": str(w_path) if w_path else None,
+                    "commit": sha,
+                }
+
+        # Also capture any local refs/heads/swarm/* branches not yet listed in members
+        refs_res = self._run_git(
+            ["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/swarm"],
+            cwd=self.repo_root,
+            check=False,
+        )
+        if refs_res.returncode == 0 and refs_res.stdout:
+            for line in refs_res.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) != 2:
+                    continue
+                b_ref, b_sha = parts[0], parts[1]
+                if b_ref in seen_branch_names:
+                    continue
+                leaf = b_ref.split("/", 1)[1] if "/" in b_ref else b_ref
+                cand_wt = (self.repo_root / ".swarm" / "worktrees" / leaf).resolve()
+                seen_branch_names.add(b_ref)
+                worker_branches.setdefault(
+                    leaf,
+                    {
+                        "worker": leaf,
+                        "branch_name": b_ref,
+                        "mode": "worktree",
+                        "workspace_path": str(cand_wt) if cand_wt.exists() else None,
+                        "commit": b_sha,
+                    },
+                )
+
+        return {
+            "is_git_repo": True,
+            "head_commit": head_commit,
+            "head_branch": head_branch,
+            "repo_dirty": repo_dirty,
+            "worker_branches": worker_branches,
+        }
+
+    def restore_git_state(
+        self,
+        git_state: Optional[Dict[str, Any]],
+        *,
+        restore_main: bool = False,
+    ) -> Dict[str, Any]:
+        """Rolls back isolated worker worktrees/clones/branches (and optionally clean main repo HEAD) to a snapshot."""
+        if not isinstance(git_state, dict) or not git_state.get("is_git_repo"):
+            return {
+                "ok": True,
+                "restored_branches": [],
+                "skipped": [],
+                "main_restored": False,
+            }
+
+        restored_list: List[Dict[str, Any]] = []
+        skipped_list: List[Dict[str, Any]] = []
+        main_restored = False
+        swarm_root = (self.repo_root / ".swarm").resolve()
+
+        def _is_safe_subpath(candidate: Path) -> bool:
+            try:
+                resolved = candidate.resolve()
+                resolved.relative_to(swarm_root)
+                return resolved != swarm_root
+            except ValueError:
+                return False
+
+        raw_branches = git_state.get("worker_branches") or {}
+        if isinstance(raw_branches, dict):
+            for key, entry in raw_branches.items():
+                if not isinstance(entry, dict):
+                    continue
+                w_name = str(entry.get("worker") or key)
+                b_name = str(entry.get("branch_name") or "").strip()
+                sha = str(entry.get("commit") or "").strip()
+                raw_ws = entry.get("workspace_path")
+
+                if not sha or not _HEX_SHA_RE.match(sha):
+                    skipped_list.append(
+                        {"worker": w_name, "branch_name": b_name, "reason": "invalid commit SHA"}
+                    )
+                    continue
+
+                ws_path = Path(str(raw_ws)).expanduser().resolve() if raw_ws else None
+                if (
+                    ws_path is not None
+                    and ws_path.is_dir()
+                    and _is_safe_subpath(ws_path)
+                    and (ws_path / ".git").exists()
+                ):
+                    has_obj = self._run_git(
+                        ["cat-file", "-e", f"{sha}^{{commit}}"],
+                        cwd=ws_path,
+                        check=False,
+                    )
+                    if has_obj.returncode != 0:
+                        self._run_git(
+                            ["fetch", "--quiet", str(self.repo_root), sha],
+                            cwd=ws_path,
+                            check=False,
+                        )
+                        has_obj = self._run_git(
+                            ["cat-file", "-e", f"{sha}^{{commit}}"],
+                            cwd=ws_path,
+                            check=False,
+                        )
+                    if has_obj.returncode != 0:
+                        skipped_list.append(
+                            {
+                                "worker": w_name,
+                                "branch_name": b_name,
+                                "reason": f"commit {sha} not found in workspace object DB",
+                            }
+                        )
+                        continue
+
+                    rst = self._run_git(["reset", "--hard", sha], cwd=ws_path, check=False)
+                    cln = self._run_git(["clean", "-fd"], cwd=ws_path, check=False)
+                    if rst.returncode == 0 and cln.returncode == 0:
+                        restored_list.append(
+                            {
+                                "worker": w_name,
+                                "branch_name": b_name,
+                                "commit": sha,
+                                "workspace_path": str(ws_path),
+                            }
+                        )
+                    else:
+                        err = (rst.stderr or cln.stderr or "reset/clean failed").strip()
+                        skipped_list.append(
+                            {"worker": w_name, "branch_name": b_name, "reason": err}
+                        )
+                    continue
+
+                # Workspace directory absent: update branch ref directly in repo_root if safe
+                has_repo_obj = self._run_git(
+                    ["cat-file", "-e", f"{sha}^{{commit}}"],
+                    cwd=self.repo_root,
+                    check=False,
+                )
+                if has_repo_obj.returncode != 0:
+                    skipped_list.append(
+                        {
+                            "worker": w_name,
+                            "branch_name": b_name,
+                            "reason": f"commit {sha} not found in repo_root",
+                        }
+                    )
+                    continue
+
+                if not b_name:
+                    skipped_list.append(
+                        {
+                            "worker": w_name,
+                            "branch_name": b_name,
+                            "reason": "missing branch_name and workspace_path",
+                        }
+                    )
+                    continue
+
+                cur_branch = self._current_branch(self.repo_root)
+                if cur_branch == b_name:
+                    skipped_list.append(
+                        {
+                            "worker": w_name,
+                            "branch_name": b_name,
+                            "reason": "branch is currently checked out in repo_root",
+                        }
+                    )
+                    continue
+
+                br_res = self._run_git(["branch", "-f", b_name, sha], cwd=self.repo_root, check=False)
+                if br_res.returncode == 0:
+                    restored_list.append(
+                        {
+                            "worker": w_name,
+                            "branch_name": b_name,
+                            "commit": sha,
+                            "workspace_path": None,
+                        }
+                    )
+                else:
+                    skipped_list.append(
+                        {
+                            "worker": w_name,
+                            "branch_name": b_name,
+                            "reason": (br_res.stderr or br_res.stdout or "branch update failed").strip(),
+                        }
+                    )
+
+        if restore_main and git_state.get("head_commit"):
+            main_sha = str(git_state["head_commit"]).strip()
+            st_res = self._run_git(["status", "--porcelain"], cwd=self.repo_root, check=False)
+            dirty_entries = (
+                self._parse_porcelain_status(st_res.stdout, ignore_swarm_dir=True)
+                if st_res.returncode == 0
+                else []
+            )
+            if dirty_entries:
+                skipped_list.append(
+                    {
+                        "worker": "main",
+                        "branch_name": self._current_branch(self.repo_root),
+                        "reason": "repo_root has uncommitted changes",
+                    }
+                )
+            elif not _HEX_SHA_RE.match(main_sha):
+                skipped_list.append(
+                    {
+                        "worker": "main",
+                        "branch_name": self._current_branch(self.repo_root),
+                        "reason": "invalid head_commit SHA",
+                    }
+                )
+            else:
+                has_main_obj = self._run_git(
+                    ["cat-file", "-e", f"{main_sha}^{{commit}}"],
+                    cwd=self.repo_root,
+                    check=False,
+                )
+                if has_main_obj.returncode != 0:
+                    skipped_list.append(
+                        {
+                            "worker": "main",
+                            "branch_name": self._current_branch(self.repo_root),
+                            "reason": f"commit {main_sha} not found in repo_root",
+                        }
+                    )
+                else:
+                    rst_main = self._run_git(
+                        ["reset", "--hard", main_sha],
+                        cwd=self.repo_root,
+                        check=False,
+                    )
+                    if rst_main.returncode == 0:
+                        main_restored = True
+                    else:
+                        skipped_list.append(
+                            {
+                                "worker": "main",
+                                "branch_name": self._current_branch(self.repo_root),
+                                "reason": (rst_main.stderr or "main reset failed").strip(),
+                            }
+                        )
+
+        return {
+            "ok": True,
+            "restored_branches": restored_list,
+            "skipped": skipped_list,
+            "main_restored": main_restored,
+        }

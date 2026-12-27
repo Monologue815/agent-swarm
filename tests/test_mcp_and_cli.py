@@ -112,6 +112,7 @@ class TestMCPStdioServer(unittest.TestCase):
                 "swarm://board/timeline",
                 "swarm://board/tasks",
                 "swarm://board/stats",
+                "swarm://board/checkpoints",
                 "swarm://ui/dashboard",
             }
             self.assertTrue(expected_uris.issubset(uris), f"Missing MCP resources: {uris}")
@@ -994,6 +995,33 @@ class TestCLISubcommands(unittest.TestCase):
         codex_toml = (self.fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
         self.assertIn("http://127.0.0.1:8765/mcp", codex_toml)
         self.assertIn("SWARM_AUTH_TOKEN", codex_toml)
+
+    def test_v120_checkpoint_cli_lifecycle(self) -> None:
+        r_ver = self._run_cli("--version")
+        self.assertEqual(r_ver.returncode, 0)
+        self.assertIn("1.2.0", r_ver.stdout + r_ver.stderr)
+
+        self._run_cli("init", "--title", "v1.2.0 CLI Checkpoint Swarm")
+        self._run_cli("post", "Milestone before CLI checkpoint")
+
+        r_cp = self._run_cli("checkpoint", "create", "cli-cp1", "--label", "Clean milestone")
+        self.assertEqual(r_cp.returncode, 0, f"checkpoint create failed: {r_cp.stderr}\n{r_cp.stdout}")
+
+        self._run_cli("post", "Unwanted post after cli-cp1")
+        r_ls = self._run_cli("checkpoint", "list")
+        self.assertEqual(r_ls.returncode, 0)
+        self.assertIn("cli-cp1", r_ls.stdout)
+
+        r_rest = self._run_cli("checkpoint", "restore", "cli-cp1")
+        self.assertEqual(r_rest.returncode, 0, f"checkpoint restore failed: {r_rest.stderr}\n{r_rest.stdout}")
+
+        store = self._open_store(self.db_path)
+        texts = [m.text for m in store.read_messages(since=0, channel="*")]
+        self.assertTrue(any("Milestone before CLI checkpoint" in t for t in texts))
+        self.assertFalse(any("Unwanted post after cli-cp1" in t for t in texts))
+
+        r_del = self._run_cli("checkpoint", "delete", "cli-cp1")
+        self.assertEqual(r_del.returncode, 0, f"checkpoint delete failed: {r_del.stderr}\n{r_del.stdout}")
 
 
 if __name__ == "__main__":

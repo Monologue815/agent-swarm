@@ -29,6 +29,7 @@ WAKE_ALL_CHANNEL_VIEWERS = ("coordinator", "monitor", "narrator")
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 _TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_CHECKPOINT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _CHANNEL_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@#([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEMBER_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEDIA_LINE_RE = re.compile(r"(?:^|[\s>*(\[-])(screenshot|artifact):\s*(.+)$", re.IGNORECASE)
@@ -86,6 +87,15 @@ def validate_task_id(task_id: str) -> str:
             f"Invalid task_id {task_id!r}: must match lowercase [a-z0-9][a-z0-9_-]{{0,31}}"
         )
     return task_id
+
+
+def validate_checkpoint_id(checkpoint_id: str) -> str:
+    """Validate a checkpoint identifier (lowercase [a-z0-9][a-z0-9_-]{0,47})."""
+    if not isinstance(checkpoint_id, str) or not _CHECKPOINT_ID_RE.match(checkpoint_id):
+        raise ValueError(
+            f"Invalid checkpoint_id {checkpoint_id!r}: must match lowercase [a-z0-9][a-z0-9_-]{{0,47}}"
+        )
+    return checkpoint_id
 
 
 def parse_mentions(text: str) -> tuple[list[str], list[str], bool]:

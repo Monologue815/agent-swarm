@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
@@ -53,6 +53,15 @@ MCP_RESOURCES: list[dict[str, Any]] = [
         "uri": "swarm://board/timeline",
         "name": "Swarm Visual & Artifact Timeline",
         "description": "Chronological timeline of screenshots and artifacts posted on the board.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "swarm://board/checkpoints",
+        "name": "Swarm Checkpoints & Time-Travel Snapshots",
+        "description": (
+            "Online SQLite backup checkpoints and captured Git branch/worktree commit snapshots "
+            "for non-destructive time-travel rollback."
+        ),
         "mimeType": "application/json",
     },
     {
@@ -504,6 +513,27 @@ class MCPServer:
                         "title": store.get_title(),
                         "count": len(items),
                         "items": items,
+                    }
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
+                    )
+
+                if uri == "swarm://board/checkpoints":
+                    checkpoints = store.list_checkpoints()
+                    payload = {
+                        "ok": True,
+                        "title": store.get_title(),
+                        "count": len(checkpoints),
+                        "checkpoints": checkpoints,
                     }
                     return self._ok_response(
                         req_id,

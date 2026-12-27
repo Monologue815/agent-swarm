@@ -36,6 +36,7 @@ VALID_ACTIONS = (
     "search",
     "stats",
     "compact",
+    "checkpoint",
     "export",
     "swarms",
     "auth",
@@ -63,12 +64,14 @@ VALID_TASK_OPS = (
     "dispatch",
 )
 VALID_AUTH_OPS = ("status", "enable", "rotate", "disable")
+VALID_CHECKPOINT_OPS = ("create", "list", "get", "restore", "delete")
 VALID_ALL_OPS = tuple(
     dict.fromkeys(
         list(VALID_CHANNEL_OPS)
         + list(VALID_CONFIG_OPS)
         + list(VALID_TASK_OPS)
         + list(VALID_AUTH_OPS)
+        + list(VALID_CHECKPOINT_OPS)
         + ["add", "show"]
     )
 )
@@ -281,6 +284,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'search' performs full-text search across board messages and offloaded artifacts; "
             "'stats' summarizes per-worker and per-driver turn latency, success rates, interrupts, and quota failovers; "
             "'compact' archives older chatter messages to disk while preserving '[done]' milestones; "
+            "'checkpoint' creates, lists, inspects, restores, or deletes online SQLite + Git worktree time-travel checkpoints; "
             "'export' generates a standalone shareable Markdown, JSON, or HTML run report; "
             "'swarms' discovers all active and registered local swarm workspaces across this machine; "
             "'auth' inspects, enables, rotates, or disables constant-time Bearer token authentication; "
@@ -298,7 +302,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, export, swarms, auth, model, kill, title, channel, or plan."
+                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, checkpoint, export, swarms, auth, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -411,9 +415,44 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ALL_OPS),
                     "description": (
                         "Sub-operation for action='channel' (create, list, subscribe, unsubscribe, archive), "
-                        "action='config' (init, validate, apply, export), or "
-                        "action='task' (create, list, get, update, done, fail, cancel, delete, graph, dispatch)."
+                        "action='config' (init, validate, apply, export), "
+                        "action='task' (create, list, get, update, done, fail, cancel, delete, graph, dispatch), "
+                        "action='checkpoint' (create, list, get, restore, delete), or "
+                        "action='auth' (status, enable, rotate, disable)."
                     ),
+                },
+                "checkpoint_id": {
+                    "type": "string",
+                    "description": "Checkpoint identifier (e.g. 'cp-1' or 'before-merge') for action='checkpoint'.",
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Human-readable description for action='checkpoint' (op='create').",
+                },
+                "include_git": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Capture main HEAD and worker branch/worktree commit refs on checkpoint creation (default true).",
+                },
+                "restore_git": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Roll back worker git branches/worktrees to captured commits when restoring a checkpoint (default true).",
+                },
+                "restore_main": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also reset clean main repository HEAD when restoring a checkpoint (default false).",
+                },
+                "safety_backup": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Create an automatic 'pre-restore-*' undo safety checkpoint before restoring (default true).",
+                },
+                "post_notice": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Post a non-waking '[checkpoint]' audit message after restoring a checkpoint (default true).",
                 },
                 "task_id": {
                     "type": "string",
@@ -919,6 +958,8 @@ class SwarmToolHandler:
             return self._action_stats(args)
         if action == "compact":
             return self._action_compact(args)
+        if action == "checkpoint":
+            return self._action_checkpoint(args)
         if action == "export":
             return self._action_export(args)
         if action == "swarms":
@@ -2439,6 +2480,158 @@ class SwarmToolHandler:
         resp.setdefault("ok", True)
         resp["action"] = "compact"
         return resp
+
+    def _action_checkpoint(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_op = str(args.get("op") or "list").strip().lower()
+        op = "get" if raw_op == "show" else raw_op
+        if op not in VALID_CHECKPOINT_OPS:
+            raise ValueError(
+                f"Invalid checkpoint op {raw_op!r}; expected one of {', '.join(VALID_CHECKPOINT_OPS)}"
+            )
+
+        raw_cp_id = (
+            args.get("checkpoint_id")
+            if args.get("checkpoint_id") is not None
+            else (args.get("id") if args.get("id") is not None else args.get("name"))
+        )
+        cp_id: Optional[str] = (
+            str(raw_cp_id).strip()
+            if raw_cp_id is not None and str(raw_cp_id).strip()
+            else None
+        )
+
+        if op == "create":
+            label = str(
+                args.get("label")
+                if args.get("label") is not None
+                else (args.get("brief") or "")
+            )
+            include_git = (
+                bool(args.get("include_git"))
+                if "include_git" in args and args.get("include_git") is not None
+                else True
+            )
+            git_state: Optional[dict[str, Any]] = None
+            if include_git:
+                from agent_swarm.workspaces import WorkspaceManager
+
+                wm = WorkspaceManager(self.repo_root)
+                if hasattr(wm, "snapshot_git_state"):
+                    git_state = wm.snapshot_git_state(
+                        self.store.list_members(include_killed=False)
+                    )
+
+            cp = self.store.create_checkpoint(cp_id, label=label, git_state=git_state)
+            return {
+                "ok": True,
+                "action": "checkpoint",
+                "op": "create",
+                "checkpoint": cp,
+            }
+
+        if op == "list":
+            checkpoints = self.store.list_checkpoints()
+            return {
+                "ok": True,
+                "action": "checkpoint",
+                "op": "list",
+                "checkpoints": checkpoints,
+                "count": len(checkpoints),
+            }
+
+        if op == "get":
+            if not cp_id:
+                raise ValueError("Parameter 'checkpoint_id' is required for checkpoint op='get'")
+            cp = self.store.get_checkpoint(cp_id)
+            if cp is None:
+                raise ValueError(f"Unknown checkpoint: {cp_id}")
+            return {
+                "ok": True,
+                "action": "checkpoint",
+                "op": "get",
+                "checkpoint": cp,
+            }
+
+        if op == "restore":
+            if not cp_id:
+                raise ValueError("Parameter 'checkpoint_id' is required for checkpoint op='restore'")
+            caller_member = self.store.get_member(self.caller)
+            if (
+                not self._is_privileged_caller()
+                and caller_member is not None
+                and caller_member.mode == "spawn"
+            ):
+                raise SwarmPermissionError(
+                    "Only coordinator or human operator can restore checkpoints"
+                )
+
+            restore_git = (
+                bool(args.get("restore_git"))
+                if "restore_git" in args and args.get("restore_git") is not None
+                else True
+            )
+            restore_main = bool(args.get("restore_main", False))
+            if "safety_backup" in args and args.get("safety_backup") is not None:
+                safety_backup = bool(args.get("safety_backup"))
+            elif "create_safety_backup" in args and args.get("create_safety_backup") is not None:
+                safety_backup = bool(args.get("create_safety_backup"))
+            else:
+                safety_backup = True
+            post_notice = (
+                bool(args.get("post_notice"))
+                if "post_notice" in args and args.get("post_notice") is not None
+                else True
+            )
+
+            res = dict(
+                self.store.restore_checkpoint(
+                    cp_id,
+                    create_safety_backup=safety_backup,
+                    post_notice=post_notice,
+                )
+            )
+            restored_manifest = res.get("restored")
+            if (
+                restore_git
+                and isinstance(restored_manifest, dict)
+                and restored_manifest.get("git_state")
+            ):
+                from agent_swarm.workspaces import WorkspaceManager
+
+                wm = WorkspaceManager(self.repo_root)
+                if hasattr(wm, "restore_git_state"):
+                    git_res = wm.restore_git_state(
+                        restored_manifest["git_state"],
+                        restore_main=restore_main,
+                    )
+                    res["git_restore"] = git_res
+            res.setdefault("ok", True)
+            res["action"] = "checkpoint"
+            res["op"] = "restore"
+            return res
+
+        if op == "delete":
+            if not cp_id:
+                raise ValueError("Parameter 'checkpoint_id' is required for checkpoint op='delete'")
+            caller_member = self.store.get_member(self.caller)
+            if (
+                not self._is_privileged_caller()
+                and caller_member is not None
+                and caller_member.mode == "spawn"
+            ):
+                raise SwarmPermissionError(
+                    "Only coordinator or human operator can delete checkpoints"
+                )
+            deleted = bool(self.store.delete_checkpoint(cp_id))
+            return {
+                "ok": True,
+                "action": "checkpoint",
+                "op": "delete",
+                "checkpoint_id": cp_id,
+                "deleted": deleted,
+            }
+
+        raise ValueError(f"Unsupported checkpoint op: {op}")
 
     def _action_export(self, args: dict[str, Any]) -> dict[str, Any]:
         from agent_swarm.runner import export_swarm_report

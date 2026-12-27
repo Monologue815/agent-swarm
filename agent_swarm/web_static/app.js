@@ -26,7 +26,7 @@
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
   const state = {
-    version: "1.1.0",
+    version: "1.2.0",
     title: "Untitled Swarm",
     dbPath: "",
     headSeq: 0,
@@ -37,6 +37,10 @@
     timelineCount: 0,
     totalTurns: 0,
     telemetry: null,
+    checkpointCount: 0,
+    checkpoints: [],
+    confirmRestoreCp: null,
+    confirmRestoreTimer: null,
     policies: {},
     scopeCollisions: [],
     authRequired: false,
@@ -168,6 +172,14 @@
     exportHtmlBtn: document.getElementById("exportHtmlBtn"),
     exportMarkdownBtn: document.getElementById("exportMarkdownBtn"),
     exportJsonBtn: document.getElementById("exportJsonBtn"),
+    checkpointsCountLabel: document.getElementById("checkpointsCountLabel"),
+    createCheckpointForm: document.getElementById("createCheckpointForm"),
+    checkpointLabelInput: document.getElementById("checkpointLabelInput"),
+    checkpointIdInput: document.getElementById("checkpointIdInput"),
+    createCheckpointBtn: document.getElementById("createCheckpointBtn"),
+    checkpointRestoreGitToggle: document.getElementById("checkpointRestoreGitToggle"),
+    checkpointSafetyToggle: document.getElementById("checkpointSafetyToggle"),
+    checkpointsList: document.getElementById("checkpointsList"),
     compactBoardForm: document.getElementById("compactBoardForm"),
     compactKeepRecentInput: document.getElementById("compactKeepRecentInput"),
     compactPreserveMilestones: document.getElementById("compactPreserveMilestones"),
@@ -470,7 +482,7 @@
 
   function decorateTextSegment(escapedText) {
     let out = escapedText.replace(
-      /\[(done|stall|steer|error|quota|quota-failover|compact)\]/gi,
+      /\[(done|stall|steer|error|quota|quota-failover|compact|checkpoint)\]/gi,
       function (_, tag) {
         const lower = tag.toLowerCase();
         return `<span class="status-tag-pill tag-${lower}">[${escapeHtml(tag)}]</span>`;
@@ -635,6 +647,9 @@
     const doneTasks = Number(counts.done || 0);
     el.tasksCountBadge.textContent = `${doneTasks}/${totalTasks}`;
     el.statsTurnsBadge.textContent = String(state.totalTurns || 0);
+    if (el.checkpointsCountLabel) {
+      el.checkpointsCountLabel.textContent = String(state.checkpointCount || 0);
+    }
     if (state.dbPath) {
       el.dbPathLabel.textContent = state.dbPath;
       el.dbPathLabel.title = state.dbPath;
@@ -890,6 +905,7 @@
       loadTaskGraph();
     } else if (state.overviewTab === "stats") {
       loadTelemetryStats();
+      loadCheckpoints();
     }
   }
 
@@ -1051,6 +1067,109 @@
           })
           .join("")
       : `<div class="doctor-check-detail">No recent turns.</div>`;
+  }
+
+  /* ---------- v1.2 Time-Travel Checkpoints ---------- */
+
+  async function loadCheckpoints() {
+    try {
+      const data = await apiRequest("/api/checkpoints");
+      state.checkpoints = Array.isArray(data.checkpoints) ? data.checkpoints : [];
+      state.checkpointCount = state.checkpoints.length;
+      renderHeader();
+      renderCheckpoints();
+    } catch (err) {
+      el.checkpointsList.innerHTML = `<div class="doctor-check-detail">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderCheckpoints() {
+    const list = state.checkpoints || [];
+    if (list.length === 0) {
+      el.checkpointsList.innerHTML = `<div class="doctor-check-detail">No checkpoints saved yet. Click <strong>+ Snapshot</strong> before risky merges or experiments.</div>`;
+      return;
+    }
+
+    el.checkpointsList.innerHTML = list
+      .map((cp) => {
+        const id = cp.id || "cp";
+        const confirming = state.confirmRestoreCp === id;
+        const gs = cp.git_state || {};
+        const shortSha = gs.head_commit ? String(gs.head_commit).slice(0, 7) : "";
+        const wtCount =
+          gs.worker_branches && typeof gs.worker_branches === "object"
+            ? Object.keys(gs.worker_branches).length
+            : 0;
+
+        return `
+          <div class="checkpoint-card">
+            <div class="checkpoint-card-top">
+              <div class="merge-banner-badges">
+                <span class="checkpoint-id-pill">${escapeHtml(id)}</span>
+                ${cp.label ? `<span style="font-size:11.5px;font-weight:600">${escapeHtml(cp.label)}</span>` : ""}
+              </div>
+              <div class="dag-task-actions">
+                <button
+                  type="button"
+                  class="btn-mini checkpoint-restore-btn ${confirming ? "confirming" : ""}"
+                  data-restore-cp="${escapeHtml(id)}"
+                  title="Roll back SQLite board & worktrees to ${escapeHtml(id)}"
+                >
+                  ${confirming ? "Confirm?" : "Restore"}
+                </button>
+                <button
+                  type="button"
+                  class="btn-mini"
+                  data-delete-cp="${escapeHtml(id)}"
+                  title="Delete checkpoint ${escapeHtml(id)}"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <div class="dag-task-meta">
+              <span class="meta-badge">head #${Number(cp.head_seq || 0)}</span>
+              <span class="meta-badge">${Number(cp.member_count || 0)}w · ${Number(cp.task_count || 0)}t</span>
+              ${shortSha ? `<span class="meta-badge badge-worktree">git ${escapeHtml(shortSha)}${wtCount ? ` (+${wtCount} wt)` : ""}</span>` : ""}
+              <span class="doctor-check-detail">${escapeHtml(formatTimestamp(cp.created_at))}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async function handleRestoreCheckpoint(cpId) {
+    if (state.confirmRestoreCp !== cpId) {
+      state.confirmRestoreCp = cpId;
+      clearTimeout(state.confirmRestoreTimer);
+      state.confirmRestoreTimer = setTimeout(() => {
+        state.confirmRestoreCp = null;
+        renderCheckpoints();
+      }, 3200);
+      renderCheckpoints();
+      return;
+    }
+
+    state.confirmRestoreCp = null;
+    clearTimeout(state.confirmRestoreTimer);
+    try {
+      const res = await apiRequest("/api/checkpoints", {
+        method: "POST",
+        body: {
+          op: "restore",
+          checkpoint_id: cpId,
+          restore_git: Boolean(el.checkpointRestoreGitToggle.checked),
+          safety_backup: Boolean(el.checkpointSafetyToggle.checked),
+        },
+      });
+      await loadInitialDataAndConnect();
+      await loadCheckpoints();
+      const safetyNote = res.safety_checkpoint_id ? ` (undo: ${res.safety_checkpoint_id})` : "";
+      showToast(`Restored checkpoint ${cpId}${safetyNote}`, "ok");
+    } catch (err) {
+      showToast(`Restore failed: ${err.message}`, "error");
+    }
   }
 
   function syncTaskFormSelectors() {
@@ -2639,6 +2758,10 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     if (typeof snap.total_turns === "number") {
       state.totalTurns = snap.total_turns;
     }
+    const prevCpCount = state.checkpointCount;
+    if (typeof snap.checkpoint_count === "number") {
+      state.checkpointCount = snap.checkpoint_count;
+    }
     if (snap.policies && typeof snap.policies === "object") {
       state.policies = snap.policies;
     }
@@ -2664,6 +2787,9 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     }
     if (state.overviewTab === "stats" && state.totalTurns !== prevTurns) {
       loadTelemetryStats();
+    }
+    if (state.overviewTab === "stats" && state.checkpointCount !== prevCpCount) {
+      loadCheckpoints();
     }
   }
 
@@ -2812,6 +2938,49 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
         jumpToSequence(seqNum);
       }
     });
+    // v1.2 Checkpoints create / restore / delete events
+    el.createCheckpointForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const label = el.checkpointLabelInput.value.trim();
+      const customId = el.checkpointIdInput.value.trim().toLowerCase();
+      const body = { op: "create", label, include_git: true };
+      if (customId) body.checkpoint_id = customId;
+      el.createCheckpointBtn.disabled = true;
+      try {
+        const res = await apiRequest("/api/checkpoints", { method: "POST", body });
+        el.checkpointLabelInput.value = "";
+        el.checkpointIdInput.value = "";
+        await loadCheckpoints();
+        const createdId = (res.checkpoint && res.checkpoint.id) || customId || "checkpoint";
+        showToast(`Created checkpoint ${createdId}`, "ok");
+      } catch (err) {
+        showToast(`Checkpoint failed: ${err.message}`, "error");
+      } finally {
+        el.createCheckpointBtn.disabled = false;
+      }
+    });
+    el.checkpointsList.addEventListener("click", async (e) => {
+      const restoreBtn = e.target.closest("[data-restore-cp]");
+      if (restoreBtn) {
+        handleRestoreCheckpoint(restoreBtn.dataset.restoreCp);
+        return;
+      }
+      const delBtn = e.target.closest("[data-delete-cp]");
+      if (delBtn) {
+        const cpId = delBtn.dataset.deleteCp;
+        try {
+          await apiRequest("/api/checkpoints", {
+            method: "POST",
+            body: { op: "delete", checkpoint_id: cpId },
+          });
+          await loadCheckpoints();
+          showToast(`Deleted checkpoint ${cpId}`, "ok");
+        } catch (err) {
+          showToast(`Delete failed: ${err.message}`, "error");
+        }
+      }
+    });
+
     el.compactBoardForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const keepRecent = Math.max(0, Number(el.compactKeepRecentInput.value || 20));

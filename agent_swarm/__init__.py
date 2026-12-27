@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",
@@ -29,6 +29,7 @@ __all__ = [
     "VALID_ACTIONS",
     "VALID_AUTH_OPS",
     "VALID_CHANNEL_OPS",
+    "VALID_CHECKPOINT_OPS",
     "VALID_CONFIG_OPS",
     "VALID_DRIVERS",
     "VALID_TASK_OPS",
@@ -66,6 +67,7 @@ __all__ = [
     "send_desktop_notification",
     "unregister_python_worker",
     "validate_channel_name",
+    "validate_checkpoint_id",
     "validate_member_name",
     "validate_task_id",
 ]
@@ -92,6 +94,7 @@ def __getattr__(name: str) -> Any:
         "resolve_db_path",
         "resolve_registry_path",
         "validate_channel_name",
+        "validate_checkpoint_id",
         "validate_member_name",
         "validate_task_id",
     ):
@@ -110,6 +113,7 @@ def __getattr__(name: str) -> Any:
         "VALID_ACTIONS",
         "VALID_AUTH_OPS",
         "VALID_CHANNEL_OPS",
+        "VALID_CHECKPOINT_OPS",
         "VALID_CONFIG_OPS",
         "VALID_DRIVERS",
         "VALID_TASK_OPS",

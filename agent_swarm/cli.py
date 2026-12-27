@@ -1318,6 +1318,58 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also compact '[done]' and '[compact]' milestone messages (default preserves them).",
     )
 
+    # checkpoint
+    p_checkpoint = sub.add_parser(
+        "checkpoint",
+        parents=[common],
+        help="Create, list, inspect, restore, or delete online SQLite + Git worktree checkpoints.",
+    )
+    p_checkpoint.add_argument(
+        "op",
+        nargs="?",
+        choices=["create", "list", "show", "get", "restore", "delete"],
+        default="list",
+        help="Checkpoint operation: create, list, show, restore, or delete.",
+    )
+    p_checkpoint.add_argument(
+        "checkpoint_id",
+        nargs="?",
+        default=None,
+        help="Checkpoint ID (optional on 'create'; required on 'show', 'restore', 'delete').",
+    )
+    p_checkpoint.add_argument(
+        "--id",
+        dest="checkpoint_id_flag",
+        default=None,
+        help="Explicit checkpoint ID override.",
+    )
+    p_checkpoint.add_argument(
+        "--label",
+        "-l",
+        default="",
+        help="Human-readable checkpoint label (for 'create').",
+    )
+    p_checkpoint.add_argument(
+        "--no-git",
+        action="store_true",
+        help="Skip capturing or restoring worker Git branch/worktree commit snapshots.",
+    )
+    p_checkpoint.add_argument(
+        "--restore-main",
+        action="store_true",
+        help="Also reset clean main repository HEAD when restoring a checkpoint.",
+    )
+    p_checkpoint.add_argument(
+        "--no-safety-backup",
+        action="store_true",
+        help="Skip creating an automatic 'pre-restore-*' undo safety checkpoint before restore.",
+    )
+    p_checkpoint.add_argument(
+        "--no-notice",
+        action="store_true",
+        help="Do not post a '[checkpoint]' audit message on the board after restore.",
+    )
+
     # export
     p_export = sub.add_parser(
         "export",
@@ -2933,6 +2985,123 @@ def _cmd_compact(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_checkpoint_git_summary(cp: dict[str, Any]) -> str:
+    git_state = cp.get("git_state")
+    if not isinstance(git_state, dict) or not git_state.get("is_git_repo"):
+        return "-"
+    head_sha = str(git_state.get("head_commit") or "")[:8] or "HEAD"
+    wb = git_state.get("worker_branches")
+    wb_count = len(wb) if isinstance(wb, dict) else 0
+    return f"{head_sha} (+{wb_count} br)" if wb_count else head_sha
+
+
+def _cmd_checkpoint(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    op = "get" if args.op == "show" else args.op
+    cp_id = args.checkpoint_id_flag or args.checkpoint_id
+
+    tool_args: dict[str, Any] = {
+        "action": "checkpoint",
+        "op": op,
+    }
+    if cp_id:
+        tool_args["checkpoint_id"] = cp_id
+
+    if op == "create":
+        tool_args["label"] = args.label or ""
+        tool_args["include_git"] = not bool(args.no_git)
+    elif op == "restore":
+        tool_args["restore_git"] = not bool(args.no_git)
+        tool_args["restore_main"] = bool(args.restore_main)
+        tool_args["safety_backup"] = not bool(args.no_safety_backup)
+        tool_args["post_notice"] = not bool(args.no_notice)
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    if op == "create":
+        cp = res.get("checkpoint") or {}
+        label_suffix = f" — {cp['label']}" if cp.get("label") else ""
+        print(
+            f"Created checkpoint {cp.get('id')} "
+            f"(head=#{cp.get('head_seq', 0)}, members={cp.get('member_count', 0)}, "
+            f"tasks={cp.get('task_count', 0)}, git={_format_checkpoint_git_summary(cp)})"
+            f"{label_suffix}"
+        )
+        return 0
+
+    if op == "list":
+        checkpoints = res.get("checkpoints") or []
+        if not checkpoints:
+            print("(no checkpoints saved yet)")
+            return 0
+        rows: list[list[str]] = []
+        for cp in checkpoints:
+            rows.append(
+                [
+                    str(cp.get("id") or ""),
+                    f"#{cp.get('head_seq', 0)}",
+                    str(cp.get("member_count", 0)),
+                    str(cp.get("task_count", 0)),
+                    _format_checkpoint_git_summary(cp),
+                    str(cp.get("created_at") or ""),
+                    str(cp.get("label") or ""),
+                ]
+            )
+        print(_format_table(["ID", "HEAD", "MEMBERS", "TASKS", "GIT", "CREATED_AT", "LABEL"], rows))
+        return 0
+
+    if op == "get":
+        cp = res.get("checkpoint") or {}
+        print(f"Checkpoint:   {cp.get('id')}")
+        print(f"Label:        {cp.get('label') or '-'}")
+        print(f"Title:        {cp.get('title') or '-'}")
+        print(f"Board Head:   #{cp.get('head_seq', 0)}")
+        print(f"Members:      {cp.get('member_count', 0)}")
+        print(f"Tasks:        {cp.get('task_count', 0)}")
+        print(f"Created At:   {cp.get('created_at') or '-'}")
+        print(f"Git Snapshot: {_format_checkpoint_git_summary(cp)}")
+        git_state = cp.get("git_state")
+        if isinstance(git_state, dict) and isinstance(git_state.get("worker_branches"), dict):
+            wb = git_state["worker_branches"]
+            if wb:
+                print("Worker Branches:")
+                for w_key, w_info in sorted(wb.items()):
+                    if isinstance(w_info, dict):
+                        sha = str(w_info.get("commit") or "")[:12]
+                        br = w_info.get("branch_name") or "-"
+                        print(f"  - @{w_key}: {br} @ {sha}")
+        return 0
+
+    if op == "restore":
+        restored = res.get("restored") or {}
+        safety_id = res.get("safety_checkpoint_id") or "none"
+        print(
+            f"Restored checkpoint {restored.get('id', cp_id)} "
+            f"(head=#{res.get('head_seq', restored.get('head_seq', 0))}, "
+            f"safety_backup={safety_id})"
+        )
+        git_res = res.get("git_restore")
+        if isinstance(git_res, dict):
+            restored_br = git_res.get("restored_branches") or []
+            print(
+                f"Git Rollback: {len(restored_br)} worker branch(es) restored, "
+                f"main_restored={'yes' if git_res.get('main_restored') else 'no'}"
+            )
+        return 0
+
+    if op == "delete":
+        if res.get("deleted"):
+            print(f"Deleted checkpoint {res.get('checkpoint_id', cp_id)}")
+        else:
+            print(f"Checkpoint not found: {res.get('checkpoint_id', cp_id)}")
+        return 0
+
+    return 0
+
+
 def _cmd_export(args: argparse.Namespace) -> int:
     _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
     tool_args: dict[str, Any] = {
@@ -3146,6 +3315,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "search": _cmd_search,
         "stats": _cmd_stats,
         "compact": _cmd_compact,
+        "checkpoint": _cmd_checkpoint,
         "export": _cmd_export,
         "tui": _cmd_tui,
         "swarms": _cmd_swarms,

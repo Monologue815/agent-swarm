@@ -1428,7 +1428,8 @@ kbd,
   border: 1px solid rgba(251, 146, 60, 0.42);
 }
 
-.tag-compact {
+.tag-compact,
+.tag-checkpoint {
   color: var(--accent-purple);
   background: var(--accent-purple-bg);
   border: 1px solid rgba(192, 132, 252, 0.42);
@@ -1608,6 +1609,60 @@ kbd,
 
 .compact-keep-label input {
   width: 68px;
+}
+
+/* v1.2 Time-Travel Checkpoints Deck */
+.checkpoint-inputs-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.checkpoint-id-field {
+  width: 96px;
+  flex-shrink: 0;
+}
+
+.checkpoints-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.checkpoint-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.checkpoint-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.checkpoint-id-pill {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-primary);
+}
+
+.checkpoint-restore-btn.confirming {
+  background: var(--status-working);
+  border-color: var(--status-working);
+  color: #160c00;
+}
+
+[data-theme="light"] .checkpoint-restore-btn.confirming {
+  color: #ffffff;
 }
 
 /* v0.5 [task:id] Message Board Chip & Task DAG Pipeline UI */

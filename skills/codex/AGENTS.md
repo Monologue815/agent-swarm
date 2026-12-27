@@ -1,4 +1,4 @@
-# OpenAI Codex App (macOS Desktop) & Codex CLI — Swarm Setup & `AGENTS.md` Template (`v1.0.0`)
+# OpenAI Codex App (macOS Desktop) & Codex CLI — Swarm Setup & `AGENTS.md` Template (`v1.2.0`)
 
 This guide covers:
 1. **Zero-configuration stdio & Streamable HTTP (`/mcp`) installation** for **both OpenAI Codex App (`Codex.app` on macOS)** and **Codex CLI (`codex`)**—plus Docker, WSL, and remote SSH agents.
@@ -34,7 +34,7 @@ uvx --from git+https://github.com/Monologue815/agent-swarm.git agent-swarm insta
 `agent-swarm install codex --write` automatically configures:
 1. **GUI-Safe `[mcp_servers.agent_swarm.env]` `PATH`**: Ensures Dock-launched `Codex.app` finds `/opt/homebrew/bin` (`codex`, `claude`, `git`, `python3`).
 2. **`/Applications/Codex.app` Binary Auto-Discovery** & **Dual Skill Directories** (`~/.agents/skills/` + `~/.codex/skills/`).
-3. **4 MCP Tools + 6 MCP Resources** (`swarm://board/{status,messages,tasks,timeline,stats}` & `swarm://ui/dashboard`).
+3. **4 MCP Tools + 7 MCP Resources** (`swarm://board/{status,messages,tasks,timeline,stats,checkpoints}` & `swarm://ui/dashboard`).
 
 ### B. Streamable HTTP MCP (`POST /mcp`) + Bearer-Token Security (`v0.9.0`)
 Want agents inside **Docker containers, WSL, remote SSH servers**, or multiple clients to share one running Swarm over HTTP?
@@ -68,7 +68,10 @@ agent-swarm add api --driver codex --workspace worktree \
 agent-swarm policy api        # Inspect guardrails & cross-worker collision checks
 agent-swarm verify api        # Standalone scope audit + test gate (exit 0/1)
 agent-swarm check-merge api   # Non-destructive 3-way Git conflict prediction (exit 0/2)
+agent-swarm checkpoint create --label "pre-merge-api"   # Online SQLite + Git branch snapshot!
 agent-swarm merge api         # Two-gate protected merge (--force to override)
+# Need to roll back board, DAG & worker git branches? Auto-saves pre-restore-* undo backup:
+# agent-swarm checkpoint restore cp-1
 ```
 
 ---
