@@ -127,10 +127,17 @@ def build_gui_safe_path(
 
 
 def get_worker_log_path(db_path: Union[str, Path], worker_name: str) -> Path:
+    if worker_name != "coordinator":
+        from agent_swarm.protocol import validate_member_name
+
+        worker_name = validate_member_name(worker_name)
     resolved_db = Path(db_path).expanduser().resolve()
-    logs_dir = resolved_db.parent / "logs"
+    logs_dir = (resolved_db.parent / "logs").resolve()
     logs_dir.mkdir(parents=True, exist_ok=True)
-    return logs_dir / f"{worker_name}.log"
+    log_path = (logs_dir / f"{worker_name}.log").resolve()
+    if log_path.parent != logs_dir:
+        raise ValueError(f"Invalid worker log path for {worker_name!r}")
+    return log_path
 
 
 def _utc_iso_now() -> str:

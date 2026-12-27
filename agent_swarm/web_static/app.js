@@ -38,6 +38,10 @@
     telemetry: null,
     policies: {},
     scopeCollisions: [],
+    authRequired: false,
+    authToken: "",
+    mcpUrl: "",
+    discoveredSwarms: [],
     ftsTimer: null,
     taskCounts: {},
     taskGraph: { tasks: [], edges: [], layers: [], counts: {} },
@@ -93,6 +97,7 @@
     stallBadgeText: document.getElementById("stallBadgeText"),
     openPresetsBtn: document.getElementById("openPresetsBtn"),
     openConfigBtn: document.getElementById("openConfigBtn"),
+    openHubBtn: document.getElementById("openHubBtn"),
     openDoctorBtn: document.getElementById("openDoctorBtn"),
     joinNameInput: document.getElementById("joinNameInput"),
     copyJoinBtn: document.getElementById("copyJoinBtn"),
@@ -252,6 +257,26 @@
     configResultBanner: document.getElementById("configResultBanner"),
     configTomlTextarea: document.getElementById("configTomlTextarea"),
 
+    // Multi-Swarm Hub & HTTP MCP Modal (v0.9)
+    hubModal: document.getElementById("hubModal"),
+    refreshHubBtn: document.getElementById("refreshHubBtn"),
+    closeHubModalBtn: document.getElementById("closeHubModalBtn"),
+    hubMcpUrlText: document.getElementById("hubMcpUrlText"),
+    hubAuthStatusBadge: document.getElementById("hubAuthStatusBadge"),
+    copyMcpUrlBtn: document.getElementById("copyMcpUrlBtn"),
+    copyCodexHttpTomlBtn: document.getElementById("copyCodexHttpTomlBtn"),
+    openAuthTokenModalBtn: document.getElementById("openAuthTokenModalBtn"),
+    hubSwarmsList: document.getElementById("hubSwarmsList"),
+
+    // Bearer Auth Unlock Modal (v0.9)
+    authUnlockModal: document.getElementById("authUnlockModal"),
+    closeAuthModalBtn: document.getElementById("closeAuthModalBtn"),
+    authUnlockForm: document.getElementById("authUnlockForm"),
+    authTokenInput: document.getElementById("authTokenInput"),
+    authErrorBanner: document.getElementById("authErrorBanner"),
+    clearAuthTokenBtn: document.getElementById("clearAuthTokenBtn"),
+    saveAuthTokenBtn: document.getElementById("saveAuthTokenBtn"),
+
     toastContainer: document.getElementById("toastContainer"),
   };
 
@@ -315,14 +340,57 @@
     }, 3000);
   }
 
+  function authHeaders(extra) {
+    const hdrs = Object.assign({}, extra || {});
+    if (state.authToken) {
+      hdrs["Authorization"] = `Bearer ${state.authToken}`;
+    }
+    return hdrs;
+  }
+
+  function withAuthUrl(rawUrl) {
+    if (!state.authToken) return rawUrl;
+    const sep = rawUrl.includes("?") ? "&" : "?";
+    return `${rawUrl}${sep}token=${encodeURIComponent(state.authToken)}`;
+  }
+
+  function syncExportLinks() {
+    if (el.exportHtmlBtn) {
+      el.exportHtmlBtn.href = withAuthUrl("/api/export?format=html&download=1");
+    }
+    if (el.exportMarkdownBtn) {
+      el.exportMarkdownBtn.href = withAuthUrl("/api/export?format=markdown&download=1");
+    }
+    if (el.exportJsonBtn) {
+      el.exportJsonBtn.href = withAuthUrl("/api/export?format=json&download=1");
+    }
+  }
+
+  function promptAuthUnlock(errMsg) {
+    el.authUnlockModal.classList.remove("hidden");
+    el.authTokenInput.value = state.authToken || "";
+    if (errMsg) {
+      el.authErrorBanner.textContent = errMsg;
+      el.authErrorBanner.classList.remove("hidden");
+    } else {
+      el.authErrorBanner.classList.add("hidden");
+    }
+    el.authTokenInput.focus();
+  }
+
   async function apiRequest(path, options) {
-    const opts = Object.assign({ headers: {} }, options || {});
+    const opts = Object.assign({}, options || {});
+    opts.headers = authHeaders(opts.headers);
     if (opts.body && typeof opts.body === "object") {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
     }
     const resp = await fetch(path, opts);
     const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401) {
+      state.authRequired = true;
+      promptAuthUnlock(data.error || "Bearer token required to access this swarm");
+    }
     if (!resp.ok || data.ok === false) {
       throw new Error(data.error || data.summary || `HTTP ${resp.status}`);
     }
@@ -480,7 +548,7 @@
     if (mediaItems.length === 0) return "";
 
     const chips = mediaItems.map((item) => {
-      const mediaUrl = `/api/media?seq=${encodeURIComponent(msg.seq)}&index=${encodeURIComponent(item.index)}`;
+      const mediaUrl = withAuthUrl(`/api/media?seq=${encodeURIComponent(msg.seq)}&index=${encodeURIComponent(item.index)}`);
       const fname = basenameOf(item.path);
       const isImage = item.kind === "screenshot" || IMAGE_EXT_RE.test(fname);
 
@@ -1319,7 +1387,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
         const seq = Number(item.seq);
         const idx = Number(item.index || 0);
         const fname = basenameOf(item.path);
-        const mediaUrl = `/api/media?seq=${encodeURIComponent(seq)}&index=${encodeURIComponent(idx)}`;
+        const mediaUrl = withAuthUrl(`/api/media?seq=${encodeURIComponent(seq)}&index=${encodeURIComponent(idx)}`);
         const isImage = item.kind === "screenshot" || IMAGE_EXT_RE.test(fname);
         const caption = item.caption || fname;
 
@@ -1380,7 +1448,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
 
   async function openMediaPreview(seq, idx, kind, title, caption) {
     state.lightboxSeq = Number(seq);
-    const mediaUrl = `/api/media?seq=${encodeURIComponent(seq)}&index=${encodeURIComponent(idx)}`;
+    const mediaUrl = withAuthUrl(`/api/media?seq=${encodeURIComponent(seq)}&index=${encodeURIComponent(idx)}`);
     el.mediaModalTitle.textContent = title || `Media #${seq}`;
     el.mediaModalSubtitle.textContent = `#${seq} · ${caption || ""}`;
     el.mediaJumpMsgBtn.textContent = `Jump to #${seq}`;
@@ -1777,7 +1845,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       if (customVerifyCmd) body.verify_cmd = customVerifyCmd;
       const resp = await fetch("/api/members/merge", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(body),
       });
       const res = await resp.json().catch(() => ({}));
@@ -1929,7 +1997,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     try {
       const resp = await fetch("/api/members/verify", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ name: worker, verify_cmd: verifyCmd || undefined }),
       });
       const res = await resp.json().catch(() => ({}));
@@ -2179,8 +2247,12 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
   async function loadDoctorDiagnostics() {
     el.doctorSummaryBar.innerHTML = `<span class="meta-badge">Running environment diagnostics...</span>`;
     try {
-      const resp = await fetch("/api/doctor");
+      const resp = await fetch("/api/doctor", { headers: authHeaders() });
       const data = await resp.json();
+      if (resp.status === 401) {
+        promptAuthUnlock(data.error);
+        return;
+      }
       renderDoctorReport(data, false);
     } catch (err) {
       el.doctorSummaryBar.innerHTML = `<span class="check-badge check-error">Doctor error: ${escapeHtml(err.message)}</span>`;
@@ -2192,10 +2264,14 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     try {
       const resp = await fetch("/api/doctor/repair", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: "{}",
       });
       const data = await resp.json();
+      if (resp.status === 401) {
+        promptAuthUnlock(data.error);
+        return;
+      }
       renderDoctorReport(data, true);
       const snap = await apiRequest("/api/state");
       applyStateSnapshot(snap);
@@ -2247,6 +2323,76 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
 
   function closeConfigModal() {
     el.configModal.classList.add("hidden");
+  }
+
+  /* ---------- v0.9 Multi-Swarm Workspace Hub & Streamable HTTP /mcp ---------- */
+
+  async function loadSwarmsHub() {
+    const mcpEndpoint = state.mcpUrl || `${window.location.origin}/mcp`;
+    el.hubMcpUrlText.textContent = mcpEndpoint;
+    el.hubAuthStatusBadge.className =
+      "check-badge " + (state.authRequired ? "check-warn" : "check-ok");
+    el.hubAuthStatusBadge.textContent = state.authRequired
+      ? "Bearer Auth Protected"
+      : "Local Loopback";
+
+    el.hubSwarmsList.innerHTML = `<span class="meta-badge">Scanning registered local swarms...</span>`;
+    try {
+      const data = await apiRequest("/api/swarms");
+      if (data.mcp_url) {
+        state.mcpUrl = data.mcp_url;
+        el.hubMcpUrlText.textContent = data.mcp_url;
+      }
+      const list = Array.isArray(data.swarms) ? data.swarms : [];
+      state.discoveredSwarms = list;
+      const currentDb = data.current_db || state.dbPath;
+
+      if (list.length === 0) {
+        el.hubSwarmsList.innerHTML = `<div class="doctor-check-detail">No registered swarms discovered yet.</div>`;
+        return;
+      }
+
+      el.hubSwarmsList.innerHTML = list
+        .map((sw) => {
+          const isCurrent = currentDb && sw.db_path === currentDb;
+          const mc = sw.member_counts || {};
+          const working = Number(mc.working || 0);
+          const waiting = Number(mc.waiting || 0);
+          const runnerAlive = Boolean(sw.runner_alive);
+          return `
+            <div class="hub-swarm-card ${isCurrent ? "is-current-swarm" : ""}">
+              <div class="hub-swarm-top">
+                <div class="merge-banner-badges">
+                  <strong>${escapeHtml(sw.title || "Untitled Swarm")}</strong>
+                  ${isCurrent ? `<span class="check-badge check-ok">current</span>` : ""}
+                  <span class="meta-badge">head #${Number(sw.head_seq || 0)}</span>
+                  <span class="meta-badge">${working} working · ${waiting} waiting</span>
+                  <span class="check-badge ${runnerAlive ? "check-ok" : "check-warn"}">${runnerAlive ? "runner up" : "runner idle"}</span>
+                  ${sw.auth_enabled ? `<span class="meta-badge badge-worktree">auth</span>` : ""}
+                </div>
+                ${
+                  sw.web_url && !isCurrent
+                    ? `<a class="btn btn-xs btn-subtle export-link" href="${escapeHtml(sw.web_url)}" target="_blank" rel="noopener">Open Dashboard ↗</a>`
+                    : ""
+                }
+              </div>
+              <div class="doctor-check-detail">${escapeHtml(sw.db_path || "")}</div>
+            </div>
+          `;
+        })
+        .join("");
+    } catch (err) {
+      el.hubSwarmsList.innerHTML = `<div class="doctor-check-detail">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function openHubModal() {
+    el.hubModal.classList.remove("hidden");
+    loadSwarmsHub();
+  }
+
+  function closeHubModal() {
+    el.hubModal.classList.add("hidden");
   }
 
   async function handleValidateOrApplyConfig(op) {
@@ -2464,6 +2610,12 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     if (Array.isArray(snap.scope_collisions)) {
       state.scopeCollisions = snap.scope_collisions;
     }
+    if (typeof snap.auth_required === "boolean") {
+      state.authRequired = snap.auth_required;
+    }
+    if (typeof snap.mcp_url === "string" && snap.mcp_url) {
+      state.mcpUrl = snap.mcp_url;
+    }
 
     renderHeader();
     renderChannels();
@@ -2499,7 +2651,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       state.eventSource.close();
     }
     setSseBadge("connecting");
-    const es = new EventSource(`/api/events?since=${state.sseCursor}`);
+    const es = new EventSource(withAuthUrl(`/api/events?since=${state.sseCursor}`));
     state.eventSource = es;
 
     es.onopen = function () {
@@ -2772,15 +2924,77 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       if (e.key === "Escape") {
         if (!el.mediaLightboxModal.classList.contains("hidden")) {
           closeMediaModal();
+        } else if (!el.hubModal.classList.contains("hidden")) {
+          closeHubModal();
         } else if (!el.doctorModal.classList.contains("hidden")) {
           closeDoctorModal();
         } else if (!el.configModal.classList.contains("hidden")) {
           closeConfigModal();
         } else if (!el.presetsModal.classList.contains("hidden")) {
           closePresetsModal();
+        } else if (!el.authUnlockModal.classList.contains("hidden")) {
+          el.authUnlockModal.classList.add("hidden");
         } else if (state.inspectorOpen) {
           closeInspector();
         }
+      }
+    });
+
+    // Multi-Swarm Hub & Bearer Auth Modal events (v0.9)
+    el.openHubBtn.addEventListener("click", openHubModal);
+    el.closeHubModalBtn.addEventListener("click", closeHubModal);
+    el.refreshHubBtn.addEventListener("click", loadSwarmsHub);
+    el.hubModal.addEventListener("click", (e) => {
+      if (e.target === el.hubModal) closeHubModal();
+    });
+    el.copyMcpUrlBtn.addEventListener("click", async () => {
+      const mcpUrl = state.mcpUrl || `${window.location.origin}/mcp`;
+      try {
+        await navigator.clipboard.writeText(mcpUrl);
+      } catch (_) {}
+      showToast(`Copied MCP URL: ${mcpUrl}`, "ok");
+    });
+    el.copyCodexHttpTomlBtn.addEventListener("click", async () => {
+      const mcpUrl = state.mcpUrl || `${window.location.origin}/mcp`;
+      const snippet =
+        `[mcp_servers.agent_swarm]\nurl = "${mcpUrl}"\n` +
+        (state.authRequired ? `bearer_token_env_var = "SWARM_AUTH_TOKEN"\n` : "");
+      try {
+        await navigator.clipboard.writeText(snippet);
+      } catch (_) {}
+      showToast("Copied Codex Streamable HTTP config.toml snippet", "ok");
+    });
+    el.openAuthTokenModalBtn.addEventListener("click", () => {
+      closeHubModal();
+      promptAuthUnlock("");
+    });
+    el.closeAuthModalBtn.addEventListener("click", () => {
+      el.authUnlockModal.classList.add("hidden");
+    });
+    el.clearAuthTokenBtn.addEventListener("click", () => {
+      state.authToken = "";
+      try {
+        sessionStorage.removeItem("swarm_auth_token");
+      } catch (_) {}
+      el.authTokenInput.value = "";
+      syncExportLinks();
+      showToast("Cleared saved Bearer token", "ok");
+    });
+    el.authUnlockForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const tok = el.authTokenInput.value.trim();
+      state.authToken = tok;
+      try {
+        if (tok) sessionStorage.setItem("swarm_auth_token", tok);
+        else sessionStorage.removeItem("swarm_auth_token");
+      } catch (_) {}
+      syncExportLinks();
+      try {
+        await loadInitialDataAndConnect();
+        el.authUnlockModal.classList.add("hidden");
+        showToast("Authenticated & connected to swarm board", "ok");
+      } catch (err) {
+        promptAuthUnlock(err.message);
       }
     });
 
@@ -3224,30 +3438,64 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
 
   /* ---------- Bootstrap ---------- */
 
+  async function loadInitialDataAndConnect() {
+    const [snap, msgPayload] = await Promise.all([
+      apiRequest("/api/state"),
+      apiRequest("/api/messages?since=0&channel=*&limit=500"),
+    ]);
+    applyStateSnapshot(snap);
+    state.messages = [];
+    state.messagesBySeq.clear();
+    const list = Array.isArray(msgPayload.messages) ? msgPayload.messages : [];
+    for (const m of list) {
+      ingestMessage(m, true);
+    }
+    if (typeof msgPayload.head_seq === "number" && msgPayload.head_seq > state.sseCursor) {
+      state.sseCursor = msgPayload.head_seq;
+    }
+    renderHeader();
+    renderAllMessages();
+    connectEventStream();
+  }
+
   async function bootstrap() {
     initTheme();
+    try {
+      const urlTok = new URLSearchParams(window.location.search).get("token");
+      if (urlTok) {
+        state.authToken = urlTok.trim();
+        sessionStorage.setItem("swarm_auth_token", state.authToken);
+      } else {
+        state.authToken = sessionStorage.getItem("swarm_auth_token") || "";
+      }
+    } catch (_) {}
+
+    syncExportLinks();
     bindEvents();
 
     try {
-      const [snap, msgPayload] = await Promise.all([
-        apiRequest("/api/state"),
-        apiRequest("/api/messages?since=0&channel=*&limit=500"),
-      ]);
-      applyStateSnapshot(snap);
-      const list = Array.isArray(msgPayload.messages) ? msgPayload.messages : [];
-      for (const m of list) {
-        ingestMessage(m, true);
-      }
-      if (typeof msgPayload.head_seq === "number" && msgPayload.head_seq > state.sseCursor) {
-        state.sseCursor = msgPayload.head_seq;
-      }
+      const healthResp = await fetch("/api/health");
+      const health = await healthResp.json().catch(() => ({}));
+      state.authRequired = Boolean(health.auth_required);
+      state.mcpUrl = health.mcp_url || `${window.location.origin}/mcp`;
+      if (typeof health.title === "string") state.title = health.title;
+      if (typeof health.head_seq === "number") state.headSeq = health.head_seq;
       renderHeader();
-      renderAllMessages();
-    } catch (err) {
-      showToast(`Failed loading initial board state: ${err.message}`, "error");
+    } catch (_) {}
+
+    if (state.authRequired && !state.authToken) {
+      promptAuthUnlock("");
+      return;
     }
 
-    connectEventStream();
+    try {
+      await loadInitialDataAndConnect();
+    } catch (err) {
+      if (!state.authRequired) {
+        showToast(`Failed loading initial board state: ${err.message}`, "error");
+        connectEventStream();
+      }
+    }
   }
 
   bootstrap();

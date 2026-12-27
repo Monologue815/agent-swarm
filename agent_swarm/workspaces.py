@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+from agent_swarm.protocol import validate_member_name
+
+_SWARM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 
 
 def _audit_owned_paths_safe(
@@ -117,10 +122,25 @@ class WorkspaceManager:
             raise WorkspaceError(f"Unable to initialize HEAD commit in {self.repo_root}")
         return head
 
+    def _assert_within_swarm_dir(self, target: Path) -> None:
+        swarm_root = (self.repo_root / ".swarm").resolve()
+        resolved_target = target.resolve()
+        try:
+            resolved_target.relative_to(swarm_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Refusing workspace directory operation on {resolved_target} outside {swarm_root}"
+            ) from exc
+        if resolved_target == swarm_root:
+            raise ValueError(f"Refusing destructive operation on root swarm directory {swarm_root}")
+
     def _branch_and_subdir(self, worker_name: str, swarm_id: str) -> Tuple[str, str]:
+        worker_name = validate_member_name(worker_name)
         clean_swarm = (swarm_id or "default").strip()
         if not clean_swarm or clean_swarm == "default":
             return f"swarm/{worker_name}", worker_name
+        if not _SWARM_ID_RE.match(clean_swarm):
+            raise ValueError(f"Invalid swarm_id {swarm_id!r}")
         return f"swarm/{clean_swarm}/{worker_name}", f"{clean_swarm}-{worker_name}"
 
     def prepare(
@@ -131,6 +151,7 @@ class WorkspaceManager:
         *,
         base_ref: Optional[str] = None,
     ) -> Tuple[str, Optional[str]]:
+        worker_name = validate_member_name(worker_name)
         norm_mode = (mode or "inherit").strip().lower()
         if norm_mode not in ("inherit", "worktree", "branch"):
             raise ValueError(
@@ -149,6 +170,7 @@ class WorkspaceManager:
             worktrees_root = self.repo_root / ".swarm" / "worktrees"
             worktrees_root.mkdir(parents=True, exist_ok=True)
             wt_path = (worktrees_root / dir_leaf).resolve()
+            self._assert_within_swarm_dir(wt_path)
 
             self._run_git(["worktree", "prune"], cwd=self.repo_root, check=False)
             if wt_path.exists():
@@ -172,6 +194,7 @@ class WorkspaceManager:
         clones_root = self.repo_root / ".swarm" / "clones"
         clones_root.mkdir(parents=True, exist_ok=True)
         clone_path = (clones_root / dir_leaf).resolve()
+        self._assert_within_swarm_dir(clone_path)
         if clone_path.exists():
             shutil.rmtree(clone_path, ignore_errors=True)
 
@@ -254,6 +277,7 @@ class WorkspaceManager:
         max_patch_chars: int = 40000,
         owned_paths: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
+        worker_name = validate_member_name(worker_name)
         norm_mode = (mode or "inherit").strip().lower()
         if workspace_path:
             ws_path = Path(workspace_path).expanduser().resolve()
@@ -425,6 +449,7 @@ class WorkspaceManager:
         owned_paths: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Simulates a 3-way merge in a temporary detached worktree outside repo_root without touching HEAD or working files."""
+        worker_name = validate_member_name(worker_name)
         norm_mode = (mode or "worktree").strip().lower()
         if workspace_path:
             ws_path = Path(workspace_path).expanduser().resolve()
@@ -818,6 +843,7 @@ class WorkspaceManager:
         force: bool = False,
         verify_timeout: float = 180.0,
     ) -> Dict[str, Any]:
+        worker_name = validate_member_name(worker_name)
         ws_path: Optional[Path] = None
         if workspace_path:
             ws_path = Path(workspace_path).expanduser().resolve()
@@ -985,6 +1011,7 @@ class WorkspaceManager:
         workspace_path: str,
         branch_name: Optional[str] = None,
     ) -> None:
+        worker_name = validate_member_name(worker_name)
         norm_mode = (mode or "inherit").strip().lower()
         if norm_mode == "inherit" or not workspace_path:
             return
@@ -992,6 +1019,7 @@ class WorkspaceManager:
         target = Path(workspace_path).expanduser().resolve()
         if target == self.repo_root:
             return
+        self._assert_within_swarm_dir(target)
 
         if norm_mode == "worktree":
             if target.exists():

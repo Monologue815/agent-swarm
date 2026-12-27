@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "0.8.0"
+SERVER_VERSION = "0.9.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
@@ -294,20 +294,27 @@ class MCPServer:
             "error": err,
         }
 
-    def handle_message(
+    def dispatch_jsonrpc_payload(
         self,
-        message: Any,
+        payload: Any,
     ) -> Optional[Union[dict[str, Any], list[dict[str, Any]]]]:
-        if isinstance(message, list):
-            if not message:
+        """Transport-agnostic JSON-RPC 2.0 dispatcher for stdio and Streamable HTTP (/mcp)."""
+        if isinstance(payload, list):
+            if not payload:
                 return self._error_response(None, -32600, "Invalid Request: empty batch")
             responses: list[dict[str, Any]] = []
-            for item in message:
+            for item in payload:
                 resp = self._handle_single(item)
                 if resp is not None:
                     responses.append(resp)
             return responses if responses else None
-        return self._handle_single(message)
+        return self._handle_single(payload)
+
+    def handle_message(
+        self,
+        message: Any,
+    ) -> Optional[Union[dict[str, Any], list[dict[str, Any]]]]:
+        return self.dispatch_jsonrpc_payload(message)
 
     def _handle_single(self, msg: Any) -> Optional[dict[str, Any]]:
         if not isinstance(msg, dict):
@@ -318,9 +325,7 @@ class MCPServer:
         method = msg.get("method")
         params = msg.get("params")
 
-        if not isinstance(method, str) or not method:
-            if is_notification:
-                return None
+        if not isinstance(method, str) or not method.strip():
             return self._error_response(req_id, -32600, "Invalid Request: missing method")
 
         # Notifications do not receive JSON-RPC responses
@@ -620,7 +625,7 @@ class MCPServer:
                 )
                 continue
 
-            response = self.handle_message(decoded)
+            response = self.dispatch_jsonrpc_payload(decoded)
             if response is not None:
                 self.write_frame(response, framing=framing)
 

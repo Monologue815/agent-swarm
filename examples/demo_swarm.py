@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from agent_swarm.mcp_server import MCPServer
 from agent_swarm.protocol import (
     MessageRecord,
     audit_owned_paths,
@@ -23,11 +24,13 @@ from agent_swarm.protocol import (
 )
 from agent_swarm.runner import (
     SwarmRunner,
+    discover_swarms,
     export_swarm_report,
     read_worker_log,
     run_environment_diagnostics,
 )
 from agent_swarm.store import SwarmStore
+from agent_swarm.tools import SwarmToolHandler
 from agent_swarm.tui import render_tui_snapshot
 from agent_swarm.web_server import SwarmWebServer
 from agent_swarm.workspaces import WorkspaceManager
@@ -47,13 +50,13 @@ def _wait_until(predicate, timeout: float = 10.0, interval: float = 0.05) -> boo
 def _write_demo_svg(svg_path: Path) -> Path:
     svg_path.parent.mkdir(parents=True, exist_ok=True)
     svg_content = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="430" height="96" viewBox="0 0 430 96">\n'
-        '  <rect width="430" height="96" rx="12" fill="#0f172a"/>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="440" height="96" viewBox="0 0 440 96">\n'
+        '  <rect width="440" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v0.8.0</text>\n"
+        "agent-swarm v0.9.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
-        "Scope Guardrails • Verify Gates • TUI • Task DAG</text>\n"
+        "HTTP /mcp • Multi-Swarm Hub • Bearer Auth • Guardrails</text>\n"
         "</svg>\n"
     )
     svg_path.write_text(svg_content, encoding="utf-8")
@@ -131,22 +134,29 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         else Path(f"/tmp/agent_swarm_demo_{os.getpid()}").resolve()
     )
     demo_dir.mkdir(parents=True, exist_ok=True)
-    db_path = resolve_db_path(workspace=demo_dir)
 
-    store = SwarmStore(db_path)
+    # Isolate demo registry inside demo_dir so temp runs never pollute user ~/.agent-swarm/registry.json
+    prev_registry = os.environ.get("SWARM_REGISTRY")
+    demo_registry = demo_dir / "registry.json"
+    os.environ["SWARM_REGISTRY"] = str(demo_registry)
+
+    db_path = resolve_db_path(workspace=demo_dir)
+    store: Optional[SwarmStore] = None
     runner: Optional[SwarmRunner] = None
     web_server: Optional[SwarmWebServer] = None
     web_url = "(web server unavailable in restricted socket environment)"
 
     try:
+        store = SwarmStore(db_path)
+
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v0.8.0 Live Demo — Guardrails, TUI & Task DAG")
+        store.set_title("Agent Swarm v0.9.0 Live Demo — HTTP MCP, Hub & Guardrails")
         plan = {
             "goal": {
-                "title": "Guardrailed Two-Stage Acyclic DAG Release",
+                "title": "Secure Multi-Transport Swarm & Guardrailed DAG Release",
                 "line": (
-                    "Demonstrate v0.8.0 file-scope guardrails & verify gates, automatic DAG dispatch, "
-                    "external join, terminal TUI snapshot, FTS5 search, telemetry, and HTML report."
+                    "Demonstrate v0.9.0 Streamable HTTP MCP JSON-RPC, Multi-Swarm Hub discovery, "
+                    "HMAC Bearer auth, file-scope guardrails, terminal TUI, and Task DAG."
                 ),
             },
             "threads": [
@@ -171,7 +181,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             creator="coordinator",
         )
 
-        # 3. Start Live Local Web Dashboard
+        # 3. Start Live Local Web Dashboard (+ Streamable HTTP `/mcp` endpoint!)
         try:
             web_server = SwarmWebServer(store, host="127.0.0.1", port=0)
             web_url = web_server.start_in_thread()
@@ -179,16 +189,18 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             web_server = None
             web_url = f"(localhost bind skipped: {exc})"
 
+        mcp_url = f"{web_url}/mcp" if web_server is not None else "(embedded MCP dispatcher)"
         print("=" * 76)
-        print("AGENT SWARM v0.8.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v0.9.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
         print(f"SQLite WAL Board : {db_path}")
         print(f"Live Web UI      : {web_url}")
+        print(f"HTTP MCP Endpoint: {mcp_url}")
         print("-" * 76)
 
-        # 4. Register Roster & Enforced v0.8.0 File-Scope / Verification Guardrails
+        # 4. Register Roster & Enforced File-Scope / Verification Guardrails
         store.add_member(
             "backend",
             brief="Core service author on #core",
@@ -252,7 +264,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         t2 = store.create_task(
             task_id="t-docs",
             title="Generate verified release notes after t-api completes",
-            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.8.0\\n",
+            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.9.0\\n",
             assignee="docs",
             verifier="verifier",
             channel="main",
@@ -318,7 +330,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             if not (demo_dir / expected_rel).exists():
                 raise RuntimeError(f"Expected demo artifact {expected_rel} was not created.")
 
-        # 7. Verify v0.8.0 File-Scope Ownership Audit & Pre-Merge Verification Gate
+        # 7. Verify Guardrails, Verification Gate, Bearer Auth, Multi-Swarm Hub & JSON-RPC MCP Batch
         clean_audit = audit_owned_paths(["src/service.py", "artifacts/spec.md"], backend_policy["owned_paths"])
         blocked_audit = audit_owned_paths(["tests/rogue_edit.py"], backend_policy["owned_paths"])
         if not (clean_audit.get("enforced") and clean_audit.get("ok") and not clean_audit.get("violations")):
@@ -335,6 +347,47 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         if not verify_gate.get("ok"):
             raise RuntimeError(f"Expected backend pre-merge verify_cmd gate to pass, got: {verify_gate}")
 
+        # v0.9.0: Constant-time Bearer Token Auth + Multi-Swarm Hub + Transport-Agnostic MCP Batch
+        auth_token = store.ensure_auth_token()
+        store.set_auth_enabled(True)
+        if not (
+            store.is_auth_enabled()
+            and store.verify_auth_token(auth_token)
+            and not store.verify_auth_token("invalid-token")
+        ):
+            raise RuntimeError("Bearer token verification self-check failed.")
+        # Leave auth disabled if user passed --keep-web so interactive browsing requires zero manual paste
+        if keep_web:
+            store.set_auth_enabled(False)
+
+        mcp_engine = MCPServer(
+            SwarmToolHandler(
+                store,
+                repo_root=demo_dir,
+                caller="coordinator",
+                auto_daemon=False,
+                auto_web=False,
+            )
+        )
+        batch_resp = mcp_engine.dispatch_jsonrpc_payload(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}},
+            ]
+        )
+        if not isinstance(batch_resp, list) or len(batch_resp) != 2:
+            raise RuntimeError(f"Expected 2 batch JSON-RPC responses, got: {batch_resp}")
+        mcp_tools_count = len(batch_resp[0].get("result", {}).get("tools", []))
+        mcp_resources_count = len(batch_resp[1].get("result", {}).get("resources", []))
+        if mcp_tools_count != 4 or mcp_resources_count < 6:
+            raise RuntimeError(
+                f"Unexpected MCP inventory: {mcp_tools_count} tools, {mcp_resources_count} resources"
+            )
+
+        discovered = discover_swarms(registry_path=demo_registry)
+        if not any(Path(item["db_path"]).resolve() == db_path.resolve() for item in discovered):
+            raise RuntimeError(f"Expected active demo swarm in discover_swarms(), got: {discovered}")
+
         t_docs_final = store.get_task("t-docs")
         assert t_docs_final is not None and t_docs_final.result_seq is not None
         store.post_message(
@@ -343,7 +396,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channel="main",
         )
 
-        # 8. Render Terminal TUI Snapshot, Task DAG, Guardrail Audit, Search, Telemetry & HTML Export
+        # 8. Render Terminal TUI Snapshot, Task DAG, Guardrails, v0.9.0 Hub/MCP/Auth, & Observability
         tui_frame = render_tui_snapshot(
             store,
             selected_worker="backend",
@@ -371,12 +424,13 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             print(f"  Layer {layer_idx}: " + "; ".join(parts))
 
         print(
-            f"\nGUARDRAILS & PRE-MERGE VERIFY GATE (v0.8.0):\n"
-            f"  @backend owned_paths : {backend_policy['owned_paths']}\n"
-            f"  Scope Audit          : ok={clean_audit['ok']} (allowed={clean_audit['allowed_files']}, "
-            f"collisions={len(collisions)})\n"
-            f"  Verify Gate          : ok={verify_gate['ok']} (rc={verify_gate['returncode']}, "
-            f"{verify_gate['duration_ms']}ms)"
+            f"\nGUARDRAILS, HTTP MCP & MULTI-SWARM HUB (v0.8.0–v0.9.0):\n"
+            f"  Scope & Verify Gate  : ok={clean_audit['ok']} & rc={verify_gate['returncode']} "
+            f"(0 collisions across {len(store.list_members(include_killed=False))} members)\n"
+            f"  MCP JSON-RPC Engine  : {mcp_tools_count} tools + {mcp_resources_count} resources "
+            f"(stdio & Streamable HTTP {mcp_url})\n"
+            f"  HMAC Bearer Auth     : verified 256-bit token ({auth_token[:6]}...{auth_token[-4:]})\n"
+            f"  Multi-Swarm Hub      : {len(discovered)} registered workspace swarm(s) discovered"
         )
 
         channels = store.list_channels(include_archived=False)
@@ -404,14 +458,6 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         exported = export_swarm_report(store, fmt="html", output_path=report_file)
         if not exported.get("ok") or not report_file.is_file() or "<html" not in exported.get("content", "").lower():
             raise RuntimeError(f"HTML report export failed: {exported}")
-
-        print(
-            f"\nOBSERVABILITY & EXPORT SUMMARY:\n"
-            f"  FTS5 Search Hits : {len(search_hits)} hit(s) for 'SERVICE_STATUS'\n"
-            f"  Turn Telemetry   : {telemetry['total_turns']} turns, {telemetry['ok_turns']} OK, "
-            f"avg {telemetry['avg_duration_ms']:.1f}ms\n"
-            f"  HTML Run Report  : {exported['path']} ({exported['bytes']} bytes)"
-        )
 
         timeline_items = store.list_timeline_items()
         if not timeline_items or not any(item.get("kind") == "screenshot" for item in timeline_items):
@@ -474,7 +520,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages, 2/2 DAG tasks done, "
-            f"guardrails, verify gate, TUI, FTS5 & HTML report verified, 0 errors)."
+            f"HTTP MCP, Hub, Bearer auth, guardrails & TUI verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:
@@ -491,13 +537,17 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             runner.stop()
         if web_server is not None:
             web_server.stop()
+        if prev_registry is None:
+            os.environ.pop("SWARM_REGISTRY", None)
+        else:
+            os.environ["SWARM_REGISTRY"] = prev_registry
         if created_temp and not keep_web:
             shutil.rmtree(demo_dir, ignore_errors=True)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run a self-contained Agent Swarm v0.8.0 showcase (guardrails, verify gates, TUI, Task DAG)."
+        description="Run a self-contained Agent Swarm v0.9.0 showcase (HTTP MCP, Hub, Bearer auth, guardrails, TUI)."
     )
     parser.add_argument(
         "--dir",

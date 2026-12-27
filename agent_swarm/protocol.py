@@ -6,6 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
+import threading
+import time
 from typing import Any, Optional, Sequence, Union
 
 VALID_STATUSES = ("waiting", "working", "stopped", "killed")
@@ -1294,3 +1297,175 @@ def render_swarm_config_template(title: str = "Project Swarm") -> str:
         "# Switch worker `driver` to \"codex\", \"claude\", \"gemini\", or \"command\" for live runs.\n"
     )
     return header_hint + dump_swarm_config_toml(template_cfg)
+
+
+# ------------------------------------------------------------------
+# Sandbox-Safe Multi-Swarm Workspace Registry (v0.9.0)
+# ------------------------------------------------------------------
+
+_REGISTRY_LOCK = threading.Lock()
+
+
+def _fallback_temp_registry_path() -> Path:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    fallback = (Path(tempfile.gettempdir()) / f"agent-swarm-{uid}" / "registry.json").resolve()
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def resolve_registry_path(registry_path: Optional[Union[str, Path]] = None) -> Path:
+    """Resolve the local multi-swarm registry JSON path with sandbox-safe /tmp fallback."""
+    if registry_path is not None and str(registry_path).strip() != "":
+        explicit = Path(registry_path).expanduser().resolve()
+        explicit.parent.mkdir(parents=True, exist_ok=True)
+        return explicit
+
+    env_reg = os.environ.get("SWARM_REGISTRY", "").strip()
+    if env_reg:
+        from_env = Path(env_reg).expanduser().resolve()
+        try:
+            from_env.parent.mkdir(parents=True, exist_ok=True)
+            return from_env
+        except OSError:
+            return _fallback_temp_registry_path()
+
+    try:
+        default_path = (Path.home() / ".agent-swarm" / "registry.json").resolve()
+        default_path.parent.mkdir(parents=True, exist_ok=True)
+        # Verify actual write permission (handles macOS Seatbelt / container sandboxes)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=str(default_path.parent),
+            prefix=".reg_probe_",
+            delete=True,
+        ) as probe:
+            probe.write("")
+            probe.flush()
+        return default_path
+    except OSError:
+        return _fallback_temp_registry_path()
+
+
+def _read_registry_unlocked(reg_file: Path) -> dict[str, dict[str, Any]]:
+    if not reg_file.is_file():
+        return {}
+    try:
+        parsed = json.loads(reg_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    swarms = parsed.get("swarms")
+    if not isinstance(swarms, dict):
+        return {}
+    clean: dict[str, dict[str, Any]] = {}
+    for k, v in swarms.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            clean[k] = dict(v)
+    return clean
+
+
+def _write_registry_atomic_unlocked(
+    reg_file: Path,
+    swarms: dict[str, dict[str, Any]],
+) -> None:
+    reg_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"swarms": swarms}, ensure_ascii=False, indent=2) + "\n"
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=str(reg_file.parent),
+        prefix=".registry_",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_name, str(reg_file))
+    except BaseException:
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def register_swarm_instance(
+    db_path: Union[str, Path],
+    *,
+    title: str = "",
+    workspace_root: Optional[str] = None,
+    web_url: Optional[str] = None,
+    registry_path: Optional[Union[str, Path]] = None,
+) -> dict[str, Any]:
+    """Register or update a Swarm SQLite instance in the local multi-swarm registry."""
+    resolved_db = Path(db_path).expanduser().resolve()
+    key = str(resolved_db)
+    reg_file = resolve_registry_path(registry_path)
+
+    with _REGISTRY_LOCK:
+        swarms = _read_registry_unlocked(reg_file)
+        prev = swarms.get(key, {})
+        max_prev_ts = max(
+            (float(item.get("updated_at", 0.0) or 0.0) for item in swarms.values()),
+            default=0.0,
+        )
+
+        eff_title = title if title else str(prev.get("title") or "")
+        if workspace_root is not None:
+            eff_ws: Optional[str] = workspace_root or None
+        elif prev.get("workspace_root"):
+            eff_ws = str(prev["workspace_root"])
+        elif resolved_db.parent.name == ".swarm":
+            eff_ws = str(resolved_db.parent.parent)
+        else:
+            eff_ws = None
+
+        if web_url is not None:
+            eff_url: Optional[str] = web_url or None
+        else:
+            eff_url = str(prev["web_url"]) if prev.get("web_url") else None
+
+        now_ts = max(time.time(), max_prev_ts + 1e-6)
+        entry: dict[str, Any] = {
+            "db_path": key,
+            "title": eff_title,
+            "workspace_root": eff_ws,
+            "web_url": eff_url,
+            "updated_at": now_ts,
+        }
+        swarms[key] = entry
+        _write_registry_atomic_unlocked(reg_file, swarms)
+        return dict(entry)
+
+
+def list_registered_swarms(
+    *,
+    registry_path: Optional[Union[str, Path]] = None,
+    prune_missing: bool = True,
+) -> list[dict[str, Any]]:
+    """List registered swarm instances sorted by updated_at descending."""
+    reg_file = resolve_registry_path(registry_path)
+    with _REGISTRY_LOCK:
+        swarms = _read_registry_unlocked(reg_file)
+        if not swarms:
+            return []
+
+        kept: dict[str, dict[str, Any]] = {}
+        pruned = False
+        for key, entry in swarms.items():
+            db_str = str(entry.get("db_path") or key)
+            if prune_missing and not Path(db_str).is_file():
+                pruned = True
+                continue
+            kept[key] = dict(entry)
+
+        if pruned:
+            try:
+                _write_registry_atomic_unlocked(reg_file, kept)
+            except OSError:
+                pass
+
+        entries = list(kept.values())
+        entries.sort(key=lambda item: float(item.get("updated_at", 0.0) or 0.0), reverse=True)
+        return entries

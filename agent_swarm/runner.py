@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -32,6 +33,7 @@ from agent_swarm.protocol import (
     MessageRecord,
     parse_mentions,
     resolve_db_path,
+    validate_member_name,
 )
 from agent_swarm.store import SwarmStore
 
@@ -99,8 +101,13 @@ def read_worker_log(
     worker_name: str,
     tail_lines: int = 200,
 ) -> Dict[str, Any]:
+    if worker_name != "coordinator":
+        worker_name = validate_member_name(worker_name)
     resolved_db = Path(db_path).expanduser().resolve()
-    log_path = resolved_db.parent / "logs" / f"{worker_name}.log"
+    logs_dir = (resolved_db.parent / "logs").resolve()
+    log_path = (logs_dir / f"{worker_name}.log").resolve()
+    if log_path.parent != logs_dir:
+        raise ValueError(f"Invalid worker name {worker_name!r}")
     if not log_path.exists():
         return {
             "ok": True,
@@ -217,6 +224,121 @@ def send_desktop_notification(
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _is_non_loopback_url(web_url: str) -> bool:
+    if not web_url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(web_url)
+        host = (parsed.hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in ("127.0.0.1", "localhost", "::1") or host.startswith("127."):
+        return False
+    return True
+
+
+def discover_swarms(
+    *,
+    registry_path: Optional[Union[str, Path]] = None,
+    prune_missing: bool = True,
+) -> List[Dict[str, Any]]:
+    """Discovers registered local swarm instances and enriches them with live SQLite & daemon status."""
+    from agent_swarm.protocol import list_registered_swarms
+
+    entries = list_registered_swarms(
+        registry_path=registry_path,
+        prune_missing=prune_missing,
+    )
+    results: List[Dict[str, Any]] = []
+    for entry in entries:
+        db_str = str(entry.get("db_path") or "").strip()
+        if not db_str:
+            continue
+        db_p = Path(db_str)
+        try:
+            exists = db_p.is_file()
+        except OSError:
+            exists = False
+
+        if not exists:
+            if prune_missing:
+                continue
+            results.append(
+                {
+                    **entry,
+                    "exists": False,
+                    "head_seq": 0,
+                    "member_counts": {"waiting": 0, "working": 0, "stopped": 0, "killed": 0},
+                    "runner_pid": None,
+                    "runner_alive": False,
+                    "web_pid": None,
+                    "web_alive": False,
+                    "auth_enabled": False,
+                }
+            )
+            continue
+
+        st: Optional[SwarmStore] = None
+        try:
+            st = SwarmStore(db_p)
+            live_title = st.get_title() or str(entry.get("title") or "")
+            head_seq = st.head_seq()
+            hc = st.health_check() if hasattr(st, "health_check") else {}
+            member_counts = hc.get("member_counts") or {}
+            raw_rpid = st.get_meta("runner_pid")
+            runner_pid = int(raw_rpid) if (raw_rpid and raw_rpid.isdigit()) else None
+            runner_alive = bool(runner_pid is not None and _is_pid_alive(runner_pid))
+            raw_wpid = st.get_meta("web_pid")
+            web_pid = int(raw_wpid) if (raw_wpid and raw_wpid.isdigit()) else None
+            web_alive = bool(web_pid is not None and _is_pid_alive(web_pid))
+            web_url = st.get_meta("web_url") or entry.get("web_url") or None
+            auth_enabled = (
+                bool(st.is_auth_enabled())
+                if hasattr(st, "is_auth_enabled")
+                else (st.get_meta("auth_enabled") == "1")
+            )
+            workspace_root = (
+                st.get_meta("workspace_root")
+                or entry.get("workspace_root")
+                or str(_infer_repo_root(db_p))
+            )
+            results.append(
+                {
+                    **entry,
+                    "db_path": str(db_p.resolve()),
+                    "exists": True,
+                    "title": live_title,
+                    "head_seq": head_seq,
+                    "member_counts": member_counts,
+                    "runner_pid": runner_pid,
+                    "runner_alive": runner_alive,
+                    "web_pid": web_pid,
+                    "web_alive": web_alive,
+                    "web_url": web_url,
+                    "auth_enabled": auth_enabled,
+                    "workspace_root": workspace_root,
+                }
+            )
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            results.append(
+                {
+                    **entry,
+                    "exists": exists,
+                    "error": str(exc),
+                }
+            )
+        finally:
+            if st is not None:
+                try:
+                    st.close()
+                except Exception:
+                    pass
+
+    return results
 
 
 def _probe_web_health(web_url: str, timeout: float = 0.4) -> bool:
@@ -564,6 +686,67 @@ def run_environment_diagnostics(
                     "detail": "",
                 }
             )
+
+    # 8. Security check (Bearer auth posture, non-loopback bind safety, and .swarm/ permissions)
+    sec_auth_enabled = False
+    sec_web_url = ""
+    sec_dir = resolved_repo / ".swarm"
+    if store is not None:
+        sec_auth_enabled = (
+            bool(store.is_auth_enabled())
+            if hasattr(store, "is_auth_enabled")
+            else (store.get_meta("auth_enabled") == "1")
+        )
+        sec_web_url = (store.get_meta("web_url") or "").strip()
+        sec_dir = store.db_path.parent
+
+    non_loopback = _is_non_loopback_url(sec_web_url)
+    dir_mode_str = "absent"
+    world_writable = False
+    try:
+        if sec_dir.exists():
+            mode_bits = sec_dir.stat().st_mode & 0o777
+            dir_mode_str = oct(mode_bits)
+            world_writable = bool(mode_bits & 0o002)
+            if world_writable and repair and os.name != "nt":
+                tightened = mode_bits & ~0o022
+                os.chmod(sec_dir, tightened)
+                dir_mode_str = oct(tightened)
+                world_writable = False
+                repaired.append(f"tightened world-writable permissions on {sec_dir}")
+    except OSError:
+        pass
+
+    if non_loopback and not sec_auth_enabled:
+        checks.append(
+            {
+                "id": "security",
+                "status": "error",
+                "summary": f"Unauthenticated non-loopback web bind detected ({sec_web_url}); enable Bearer auth!",
+                "detail": f"auth_enabled={sec_auth_enabled}, web_url={sec_web_url}, swarm_dir={sec_dir} ({dir_mode_str})",
+            }
+        )
+    elif world_writable:
+        checks.append(
+            {
+                "id": "security",
+                "status": "warn",
+                "summary": f"Swarm state directory {sec_dir} is world-writable ({dir_mode_str})",
+                "detail": f"auth_enabled={sec_auth_enabled}, web_url={sec_web_url or 'none'}",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "security",
+                "status": "ok",
+                "summary": (
+                    f"Bearer auth {'enabled' if sec_auth_enabled else 'optional on loopback'}; "
+                    f"state_dir_mode={dir_mode_str}"
+                ),
+                "detail": f"auth_enabled={sec_auth_enabled}, web_url={sec_web_url or 'none'}, swarm_dir={sec_dir}",
+            }
+        )
 
     overall_ok = all(c["status"] != "error" for c in checks)
     return {

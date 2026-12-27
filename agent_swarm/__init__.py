@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "__version__",
@@ -23,11 +23,13 @@ __all__ = [
     "WorkspaceManager",
     "audit_owned_paths",
     "build_gui_safe_path",
+    "discover_swarms",
     "dump_swarm_config_toml",
     "ensure_runner_daemon",
     "ensure_web_daemon",
     "export_swarm_report",
     "interrupt_member_process",
+    "list_registered_swarms",
     "load_swarm_config",
     "match_owned_path",
     "parse_mentions",
@@ -35,9 +37,11 @@ __all__ = [
     "parse_simple_toml",
     "parse_swarm_config_text",
     "read_worker_log",
+    "register_swarm_instance",
     "render_swarm_config_template",
     "render_tui_snapshot",
     "resolve_db_path",
+    "resolve_registry_path",
     "run_curses_tui",
     "run_environment_diagnostics",
     "send_desktop_notification",
@@ -55,14 +59,17 @@ def __getattr__(name: str) -> Any:
         "VALID_TASK_STATUSES",
         "audit_owned_paths",
         "dump_swarm_config_toml",
+        "list_registered_swarms",
         "load_swarm_config",
         "match_owned_path",
         "parse_mentions",
         "parse_screenshots",
         "parse_simple_toml",
         "parse_swarm_config_text",
+        "register_swarm_instance",
         "render_swarm_config_template",
         "resolve_db_path",
+        "resolve_registry_path",
         "validate_member_name",
         "validate_task_id",
     ):
@@ -96,6 +103,7 @@ def __getattr__(name: str) -> Any:
     if name in (
         "CoordinatorSupervisor",
         "SwarmRunner",
+        "discover_swarms",
         "ensure_runner_daemon",
         "export_swarm_report",
         "interrupt_member_process",

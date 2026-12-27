@@ -37,6 +37,8 @@ VALID_ACTIONS = (
     "stats",
     "compact",
     "export",
+    "swarms",
+    "auth",
     "model",
     "kill",
     "title",
@@ -60,11 +62,13 @@ VALID_TASK_OPS = (
     "graph",
     "dispatch",
 )
+VALID_AUTH_OPS = ("status", "enable", "rotate", "disable")
 VALID_ALL_OPS = tuple(
     dict.fromkeys(
         list(VALID_CHANNEL_OPS)
         + list(VALID_CONFIG_OPS)
         + list(VALID_TASK_OPS)
+        + list(VALID_AUTH_OPS)
         + ["add", "show"]
     )
 )
@@ -278,6 +282,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'stats' summarizes per-worker and per-driver turn latency, success rates, interrupts, and quota failovers; "
             "'compact' archives older chatter messages to disk while preserving '[done]' milestones; "
             "'export' generates a standalone shareable Markdown, JSON, or HTML run report; "
+            "'swarms' discovers all active and registered local swarm workspaces across this machine; "
+            "'auth' inspects, enables, rotates, or disables constant-time Bearer token authentication; "
             "'model' switches a member's model/driver (recording handoff memory across drivers) and configures quota_fallback; "
             "'kill' permanently stops a worker (or numbered group) and cleans up its isolated workspace; "
             "'title' gets or sets the swarm title; "
@@ -292,7 +298,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, export, model, kill, title, channel, or plan."
+                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, export, swarms, auth, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -531,6 +537,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "default": 180,
                     "minimum": 1,
                     "description": "Verification command timeout in seconds for action='verify' (default 180).",
+                },
+                "prune": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Prune deleted swarm database entries when listing local swarms (action='swarms', default true).",
+                },
+                "reveal": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Reveal the full Bearer auth token instead of a redacted preview (action='auth', op='status').",
                 },
                 "member": {
                     "type": "string",
@@ -905,6 +921,10 @@ class SwarmToolHandler:
             return self._action_compact(args)
         if action == "export":
             return self._action_export(args)
+        if action == "swarms":
+            return self._action_swarms(args)
+        if action == "auth":
+            return self._action_auth(args)
         if action == "model":
             return self._action_model(args)
         if action == "title":
@@ -2432,6 +2452,71 @@ class SwarmToolHandler:
         resp.setdefault("ok", True)
         resp["action"] = "export"
         return resp
+
+    def _action_swarms(self, args: dict[str, Any]) -> dict[str, Any]:
+        from agent_swarm.runner import discover_swarms
+
+        prune = (
+            bool(args.get("prune"))
+            if "prune" in args and args.get("prune") is not None
+            else True
+        )
+        registry_path = args.get("registry_path")
+        swarms = discover_swarms(
+            registry_path=registry_path,
+            prune_missing=prune,
+        )
+        return {
+            "ok": True,
+            "action": "swarms",
+            "current_db": str(self.store.db_path),
+            "swarms": swarms,
+            "count": len(swarms),
+        }
+
+    def _action_auth(self, args: dict[str, Any]) -> dict[str, Any]:
+        op = str(args.get("op") or "status").strip().lower()
+        if op not in VALID_AUTH_OPS:
+            raise ValueError(
+                f"Invalid auth op {op!r}; expected one of {', '.join(VALID_AUTH_OPS)}"
+            )
+        if op in ("enable", "rotate", "disable") and not self._is_privileged_caller():
+            raise SwarmPermissionError(
+                "Only coordinator or human operator can modify Bearer authentication settings"
+            )
+
+        reveal = bool(args.get("reveal", False))
+        tok: Optional[str] = None
+        if op == "enable":
+            self.store.set_auth_enabled(True)
+            tok = self.store.ensure_auth_token(rotate=False)
+        elif op == "rotate":
+            self.store.set_auth_enabled(True)
+            tok = self.store.ensure_auth_token(rotate=True)
+        elif op == "disable":
+            self.store.set_auth_enabled(False)
+            tok = self.store.get_auth_token()
+        else:
+            tok = self.store.get_auth_token()
+
+        enabled = self.store.is_auth_enabled()
+        if tok:
+            shown_tok: Optional[str] = (
+                tok
+                if (reveal or op in ("enable", "rotate"))
+                else (f"{tok[:6]}...{tok[-4:]}" if len(tok) > 12 else "***")
+            )
+        else:
+            shown_tok = None
+
+        return {
+            "ok": True,
+            "action": "auth",
+            "op": op,
+            "auth_enabled": enabled,
+            "has_token": bool(tok),
+            "token": shown_tok,
+        }
 
     def _unique_member_name(self, base_name: str) -> str:
         if self.store.get_member(base_name) is None:

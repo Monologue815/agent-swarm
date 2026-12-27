@@ -604,6 +604,137 @@ class TestSwarmWebServer(unittest.TestCase):
         finally:
             wm.cleanup("web-guard", "worktree", wt_str, br)
 
+    def test_v090_streamable_http_mcp_bearer_auth_dos_guard_and_swarms_hub(self) -> None:
+        # 1. GET /mcp & POST /mcp Streamable HTTP JSON-RPC (initialize, 202 notification, tools/list, X-Swarm-Agent, batch)
+        g_code, _, raw_meta = self._get("/mcp")
+        self.assertEqual(g_code, 200)
+        self.assertEqual(json.loads(raw_meta.decode("utf-8")).get("transport"), "streamable-http")
+
+        init_code, init_rpc = self._post_json(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        )
+        self.assertEqual(init_code, 200)
+        self.assertEqual(init_rpc["result"]["serverInfo"]["name"], "agent-swarm")
+
+        notif_body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
+        n_code, _, _ = self._request(
+            "POST",
+            "/mcp",
+            body=notif_body,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(notif_body))},
+        )
+        self.assertIn(n_code, (202, 204))
+
+        call_body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "post_message",
+                    "arguments": {"text": "Hello over Streamable HTTP MCP!", "channel": "main"},
+                },
+            }
+        ).encode("utf-8")
+        c_code, _, raw_call = self._request(
+            "POST",
+            "/mcp",
+            body=call_body,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(call_body)),
+                "X-Swarm-Agent": "ext-bot",
+            },
+        )
+        self.assertEqual(c_code, 200)
+        call_rpc = json.loads(raw_call.decode("utf-8"))
+        self.assertFalse(call_rpc["result"].get("isError", False))
+        board_msgs = self.store.read_messages(since=0, channel="main")
+        self.assertTrue(any(m.sender == "ext-bot" and "Streamable HTTP MCP!" in m.text for m in board_msgs))
+
+        batch_body = json.dumps(
+            [
+                {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/list"},
+            ]
+        ).encode("utf-8")
+        b_code, _, raw_batch = self._request(
+            "POST",
+            "/mcp",
+            body=batch_body,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(batch_body))},
+        )
+        self.assertEqual(b_code, 200)
+        batch_resp = json.loads(raw_batch.decode("utf-8"))
+        self.assertEqual([item["id"] for item in batch_resp], [10, 11])
+
+        # 2. GET /api/swarms
+        sw_code, _, raw_sw = self._get("/api/swarms")
+        self.assertEqual(sw_code, 200)
+        sw_data = json.loads(raw_sw.decode("utf-8"))
+        self.assertTrue(sw_data["ok"])
+        self.assertTrue(sw_data["mcp_url"].endswith("/mcp"))
+
+        # 3. Bearer Token Auth enforcement & 413 Payload Too Large DoS guard
+        token = self.store.ensure_auth_token()
+        self.store.set_auth_enabled(True)
+        try:
+            # / and /api/health stay public, reporting auth_required=True
+            h_code, _, raw_h = self._get("/api/health")
+            self.assertEqual(h_code, 200)
+            self.assertTrue(json.loads(raw_h.decode("utf-8")).get("auth_required"))
+
+            # Unauthenticated /api/state and /mcp return 401
+            unauth_state, _, _ = self._get("/api/state")
+            self.assertEqual(unauth_state, 401)
+
+            ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")
+            unauth_mcp, _, _ = self._request(
+                "POST",
+                "/mcp",
+                body=ping_bytes,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(ping_bytes))},
+            )
+            self.assertEqual(unauth_mcp, 401)
+
+            # Wrong Bearer token -> 401; valid Bearer header & ?token= query -> 200
+            bad_tok_code, _, _ = self._request("GET", "/api/state", headers={"Authorization": "Bearer wrong-tok"})
+            self.assertEqual(bad_tok_code, 401)
+
+            ok_hdr_code, _, _ = self._request("GET", "/api/state", headers={"Authorization": f"Bearer {token}"})
+            self.assertEqual(ok_hdr_code, 200)
+
+            ok_qry_code, _, _ = self._get(f"/api/state?token={token}")
+            self.assertEqual(ok_qry_code, 200)
+
+            ok_mcp_code, _, _ = self._request(
+                "POST",
+                "/mcp",
+                body=ping_bytes,
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(ping_bytes)),
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+            self.assertEqual(ok_mcp_code, 200)
+
+            # Oversized Content-Length (> 4MB) rejected immediately with 413 without reading body
+            conn = self._open_conn(timeout=5.0)
+            try:
+                conn.putrequest("POST", "/api/post")
+                conn.putheader("Authorization", f"Bearer {token}")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", "10000000")
+                conn.endheaders()
+                resp_413 = conn.getresponse()
+                self.assertEqual(resp_413.status, 413)
+            finally:
+                conn.close()
+        finally:
+            self.store.set_auth_enabled(False)
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         try:

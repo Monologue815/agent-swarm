@@ -15,14 +15,17 @@ from agent_swarm.protocol import (
     TaskRecord,
     audit_owned_paths,
     dump_swarm_config_toml,
+    list_registered_swarms,
     load_swarm_config,
     match_owned_path,
     parse_mentions,
     parse_screenshots,
     parse_simple_toml,
     parse_swarm_config_text,
+    register_swarm_instance,
     render_swarm_config_template,
     resolve_db_path,
+    resolve_registry_path,
     validate_member_name,
     validate_task_id,
 )
@@ -841,6 +844,67 @@ Keep 100% Python 3.9 compatibility."""
         cfg2 = parse_swarm_config_text(dumped)
         self.assertEqual(cfg2["workers"][0]["owned_paths"], ["src/api/**", "!src/api/vendor/**"])
         self.assertEqual(cfg2["workers"][0]["verify_cmd"], cfg["workers"][0]["verify_cmd"])
+
+    def test_v090_multi_swarm_registry_and_constant_time_bearer_auth(self) -> None:
+        # 1. Sandbox-safe registry resolution, multi-DB registration, ordering, and prune_missing
+        reg_file = Path(self.tmpdir.name) / "isolated_registry.json"
+        self.assertEqual(Path(resolve_registry_path(reg_file)).resolve(), reg_file.resolve())
+        # Default resolve_registry_path() must never raise PermissionError inside restricted sandboxes
+        default_reg = resolve_registry_path()
+        self.assertIsInstance(default_reg, Path)
+
+        db_one = Path(self.tmpdir.name) / "proj1" / ".swarm" / "swarm.db"
+        db_two = Path(self.tmpdir.name) / "proj2" / ".swarm" / "swarm.db"
+        SwarmStore(db_one).set_title("Swarm One")
+        SwarmStore(db_two).set_title("Swarm Two")
+
+        register_swarm_instance(db_one, title="Swarm One", workspace_root=str(db_one.parent.parent), registry_path=reg_file)
+        time.sleep(0.02)
+        register_swarm_instance(
+            db_two,
+            title="Swarm Two",
+            workspace_root=str(db_two.parent.parent),
+            web_url="http://127.0.0.1:9999",
+            registry_path=reg_file,
+        )
+
+        listed = list_registered_swarms(registry_path=reg_file, prune_missing=True)
+        self.assertEqual(len(listed), 2)
+        self.assertEqual(listed[0]["title"], "Swarm Two")
+        self.assertEqual(listed[1]["title"], "Swarm One")
+
+        # Deleting db_one prunes it automatically when prune_missing=True
+        db_one.unlink()
+        pruned = list_registered_swarms(registry_path=reg_file, prune_missing=True)
+        self.assertEqual(len(pruned), 1)
+        self.assertEqual(pruned[0]["title"], "Swarm Two")
+
+        # 2. Cryptographic Bearer-Token auth lifecycle & constant-time verification
+        self.assertFalse(self.store.is_auth_enabled())
+        self.assertIsNone(self.store.get_auth_token())
+        self.assertFalse(self.store.verify_auth_token("any-token"))
+
+        state_on = self.store.set_auth_enabled(True)
+        self.assertTrue(state_on["auth_enabled"])
+        self.assertTrue(state_on["has_token"])
+        self.assertTrue(self.store.is_auth_enabled())
+
+        tok1 = self.store.ensure_auth_token()
+        self.assertGreaterEqual(len(tok1), 32)
+        self.assertEqual(self.store.ensure_auth_token(rotate=False), tok1)
+        self.assertTrue(self.store.verify_auth_token(tok1))
+        self.assertTrue(self.store.verify_auth_token(f"  {tok1}  "))
+        self.assertFalse(self.store.verify_auth_token("wrong-token"))
+        self.assertFalse(self.store.verify_auth_token(""))
+        self.assertFalse(self.store.verify_auth_token(None))
+
+        tok2 = self.store.ensure_auth_token(rotate=True)
+        self.assertNotEqual(tok2, tok1)
+        self.assertFalse(self.store.verify_auth_token(tok1))
+        self.assertTrue(self.store.verify_auth_token(tok2))
+
+        self.store.set_auth_enabled(False)
+        self.assertFalse(self.store.is_auth_enabled())
 
 
 if __name__ == "__main__":

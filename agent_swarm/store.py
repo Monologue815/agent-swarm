@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -26,6 +28,7 @@ from agent_swarm.protocol import (
     match_owned_path,
     parse_mentions,
     parse_screenshots,
+    register_swarm_instance,
     resolve_db_path,
     split_group_member_name,
     validate_channel_name,
@@ -312,6 +315,21 @@ class SwarmStore:
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('created_epoch', ?)",
                 (str(now_epoch),),
             )
+        self._sync_registry()
+
+    def _sync_registry(self) -> None:
+        try:
+            ws_root = self.get_meta("workspace_root")
+            if not ws_root and self.db_path.parent.name == ".swarm":
+                ws_root = str(self.db_path.parent.parent)
+            register_swarm_instance(
+                self.db_path,
+                title=self.get_title(),
+                workspace_root=ws_root,
+                web_url=self.get_meta("web_url") or "",
+            )
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------
     # Metadata KV & Plan Overview
@@ -336,6 +354,8 @@ class SwarmStore:
                     """,
                     (key, str(value)),
                 )
+        if key in ("title", "web_url", "workspace_root"):
+            self._sync_registry()
 
     def set_title(self, title: str) -> None:
         if not isinstance(title, str):
@@ -2689,3 +2709,64 @@ class SwarmStore:
                         }
                     )
         return collisions
+
+    # ------------------------------------------------------------------
+    # Cryptographic Bearer-Token Authentication (v0.9.0)
+    # ------------------------------------------------------------------
+
+    def ensure_auth_token(self, *, rotate: bool = False) -> str:
+        """Return existing Bearer auth token or generate a 256-bit cryptographic token."""
+        if not rotate:
+            existing = self.get_auth_token()
+            if existing:
+                return existing
+
+        token = secrets.token_hex(32)
+        self.set_meta("auth_token", token)
+
+        token_file = self.db_path.parent / "auth.token"
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(
+                str(token_file),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o600,
+            )
+            try:
+                os.write(fd, (token + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(str(token_file), 0o600)
+        except OSError:
+            pass
+
+        return token
+
+    def get_auth_token(self) -> Optional[str]:
+        raw = self.get_meta("auth_token")
+        if not raw or not raw.strip():
+            return None
+        return raw.strip()
+
+    def is_auth_enabled(self) -> bool:
+        return self.get_meta("auth_enabled") == "1"
+
+    def set_auth_enabled(self, enabled: bool) -> dict[str, Any]:
+        flag = bool(enabled)
+        self.set_meta("auth_enabled", "1" if flag else "0")
+        if flag:
+            self.ensure_auth_token()
+        return {
+            "auth_enabled": flag,
+            "has_token": bool(self.get_auth_token()),
+        }
+
+    def verify_auth_token(self, candidate: Optional[str]) -> bool:
+        """Verify candidate Bearer token in constant time via hmac.compare_digest."""
+        expected = self.get_auth_token()
+        if not expected or candidate is None or not isinstance(candidate, str):
+            return False
+        cleaned = candidate.strip()
+        if not cleaned:
+            return False
+        return hmac.compare_digest(expected.encode("utf-8"), cleaned.encode("utf-8"))

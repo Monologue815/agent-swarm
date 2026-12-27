@@ -887,6 +887,84 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertTrue((self.root / "allowed" / "feature.py").exists())
         self.assertTrue((self.root / "outside" / "intrusion.py").exists())
 
+    def test_v090_mcp_dispatcher_swarms_auth_and_http_installer(self) -> None:
+        from agent_swarm.mcp_server import MCPServer
+        from agent_swarm.protocol import register_swarm_instance
+        from agent_swarm.store import SwarmStore
+        from agent_swarm.tools import SwarmToolHandler
+
+        reg_file = self.root / "cli_registry.json"
+        env_reg = {"SWARM_REGISTRY": str(reg_file)}
+
+        self._run_cli("init", "--title", "v0.9.0 Hub & Auth Swarm", env_overrides=env_reg)
+        store = SwarmStore(self.db_path)
+        register_swarm_instance(self.db_path, title=store.get_title(), workspace_root=str(self.root), registry_path=reg_file)
+
+        # 1. MCPServer.dispatch_jsonrpc_payload (single, notification -> None, batch -> list, invalid -> -32600)
+        handler = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
+        mcp = MCPServer(handler)
+
+        single = mcp.dispatch_jsonrpc_payload(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
+        )
+        self.assertIsInstance(single, dict)
+        self.assertEqual(single["id"], 1)
+
+        notif = mcp.dispatch_jsonrpc_payload({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertIsNone(notif)
+
+        batch = mcp.dispatch_jsonrpc_payload(
+            [
+                {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/list"},
+            ]
+        )
+        self.assertIsInstance(batch, list)
+        self.assertEqual([item["id"] for item in batch], [10, 11])
+
+        invalid = mcp.dispatch_jsonrpc_payload([])
+        self.assertIsInstance(invalid, dict)
+        self.assertEqual(invalid["error"]["code"], -32600)
+
+        # 2. CLI & Tool auth enable | status | rotate | disable & swarms
+        r_en = self._run_cli("auth", "enable", env_overrides=env_reg)
+        self.assertEqual(r_en.returncode, 0, f"auth enable failed: {r_en.stderr}\n{r_en.stdout}")
+        self.assertTrue(store.is_auth_enabled())
+        tok1 = store.get_auth_token()
+        assert tok1 is not None
+
+        r_st = self._run_cli("auth", "status", "--reveal", env_overrides=env_reg)
+        self.assertEqual(r_st.returncode, 0)
+        self.assertIn(tok1, r_st.stdout)
+
+        r_rot = self._run_cli("auth", "rotate", env_overrides=env_reg)
+        self.assertEqual(r_rot.returncode, 0)
+        tok2 = store.get_auth_token()
+        self.assertNotEqual(tok1, tok2)
+
+        r_dis = self._run_cli("auth", "disable", env_overrides=env_reg)
+        self.assertEqual(r_dis.returncode, 0)
+        self.assertFalse(store.is_auth_enabled())
+
+        r_sw = self._run_cli("swarms", env_overrides=env_reg)
+        self.assertEqual(r_sw.returncode, 0, f"cli swarms failed: {r_sw.stderr}\n{r_sw.stdout}")
+        self.assertIn("v0.9.0 Hub & Auth Swarm", r_sw.stdout)
+
+        # 3. install codex --http-url http://127.0.0.1:8765/mcp
+        r_http_inst = self._run_cli(
+            "install",
+            "codex",
+            "--http-url",
+            "http://127.0.0.1:8765/mcp",
+            "--write",
+            env_overrides=env_reg,
+        )
+        self.assertEqual(r_http_inst.returncode, 0, f"install codex --http-url failed: {r_http_inst.stderr}\n{r_http_inst.stdout}")
+        codex_toml = (self.fake_home / ".codex" / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("http://127.0.0.1:8765/mcp", codex_toml)
+        self.assertIn("SWARM_AUTH_TOKEN", codex_toml)
+
 
 if __name__ == "__main__":
     unittest.main()

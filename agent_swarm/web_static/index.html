@@ -82,6 +82,10 @@
           <span>swarm.toml</span>
         </button>
 
+        <button class="btn btn-sm btn-subtle" id="openHubBtn" type="button" title="Multi-Swarm Workspace Hub & Streamable HTTP /mcp Endpoint">
+          <span>Hub / MCP</span>
+        </button>
+
         <button class="btn btn-sm btn-subtle" id="openDoctorBtn" type="button" title="Run environment, driver, Codex App & daemon health diagnostics">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
             <path d="M1.5 8h3l1.8-4.5 3.2 9 2-4.5h3" stroke-linecap="round" stroke-linejoin="round"/>
@@ -805,6 +809,73 @@
           placeholder="# Loading swarm.toml..."
         ></textarea>
       </div>
+    </div>
+  </div>
+
+  <!-- Multi-Swarm Workspace Hub & Streamable HTTP /mcp Modal (v0.9) -->
+  <div class="modal-backdrop hidden" id="hubModal">
+    <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="hubModalTitle">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="hubModalTitle">Multi-Swarm Workspace Hub &amp; Remote HTTP MCP</h3>
+          <p class="modal-subtitle">Connect Codex App, Docker, or remote agents over Streamable HTTP <code>/mcp</code> &amp; switch across local swarms</p>
+        </div>
+        <div class="inspector-actions">
+          <button type="button" class="btn btn-xs btn-subtle" id="refreshHubBtn">Refresh</button>
+          <button class="btn-mini" id="closeHubModalBtn" type="button" title="Close (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="diff-section-box">
+          <div class="diff-section-title">STREAMABLE HTTP MCP ENDPOINT (POST /mcp)</div>
+          <div class="hub-mcp-box">
+            <div class="hub-mcp-url-row">
+              <code class="hub-mcp-url" id="hubMcpUrlText">http://127.0.0.1/mcp</code>
+              <span class="check-badge check-ok" id="hubAuthStatusBadge">Local Loopback</span>
+            </div>
+            <div class="inspector-actions">
+              <button type="button" class="btn btn-xs btn-primary" id="copyMcpUrlBtn">Copy MCP URL</button>
+              <button type="button" class="btn btn-xs btn-subtle" id="copyCodexHttpTomlBtn">Copy Codex config.toml</button>
+              <button type="button" class="btn btn-xs btn-subtle" id="openAuthTokenModalBtn">Set Bearer Token</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="diff-section-box">
+          <div class="diff-section-title">DISCOVERED LOCAL SWARM INSTANCES</div>
+          <div class="hub-swarms-list" id="hubSwarmsList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bearer Token Auth Unlock Modal (v0.9) -->
+  <div class="modal-backdrop hidden" id="authUnlockModal">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="authUnlockTitle">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="authUnlockTitle">Unlock Swarm Console</h3>
+          <p class="modal-subtitle">This swarm requires Bearer token authentication (<code>agent-swarm auth status --reveal</code>)</p>
+        </div>
+        <button class="btn-mini" id="closeAuthModalBtn" type="button" title="Close">✕</button>
+      </div>
+      <form class="modal-body" id="authUnlockForm">
+        <div class="form-field">
+          <label class="form-label" for="authTokenInput">Bearer Token</label>
+          <input
+            type="password"
+            id="authTokenInput"
+            class="control-input mono"
+            placeholder="Paste 64-char hex token from .swarm/auth.token..."
+            autocomplete="off"
+          />
+        </div>
+        <div class="config-result-banner banner-error hidden" id="authErrorBanner"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-sm btn-ghost" id="clearAuthTokenBtn">Clear Token</button>
+          <button type="submit" class="btn btn-sm btn-primary" id="saveAuthTokenBtn">Unlock Dashboard</button>
+        </div>
+      </form>
     </div>
   </div>
 

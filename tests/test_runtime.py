@@ -25,6 +25,7 @@ from agent_swarm.adapters import (
 from agent_swarm.runner import (
     CoordinatorSupervisor,
     SwarmRunner,
+    discover_swarms,
     export_swarm_report,
     interrupt_member_process,
     read_worker_log,
@@ -1024,6 +1025,39 @@ class TestAdaptersAndRunner(unittest.TestCase):
             self.assertTrue((self.root / "forbidden" / "hack.py").exists())
         finally:
             wm.cleanup("guarded-wt", "worktree", wt_str, br)
+
+    def test_v090_discover_swarms_security_doctor_and_path_traversal_guards(self) -> None:
+        from agent_swarm.protocol import register_swarm_instance
+
+        # 1. discover_swarms enriches live SQLite store metadata
+        reg_file = self.root / "test_registry.json"
+        self.store.set_title("Primary Swarm Hub")
+        self.store.add_member("hub-w1", brief="Hub worker", driver="mock")
+        self.store.set_auth_enabled(True)
+        register_swarm_instance(self.db_path, title="Stale Title", workspace_root=str(self.root), registry_path=reg_file)
+
+        discovered = discover_swarms(registry_path=reg_file, prune_missing=True)
+        self.assertEqual(len(discovered), 1)
+        self.assertEqual(discovered[0]["title"], "Primary Swarm Hub")
+        self.assertGreaterEqual(discovered[0]["head_seq"], 1)
+        self.assertTrue(discovered[0]["auth_enabled"])
+        self.assertIn("member_counts", discovered[0])
+
+        # 2. run_environment_diagnostics includes 'security' check
+        diag = run_environment_diagnostics(self.store, repo_root=self.root)
+        check_ids = {c["id"] for c in diag["checks"]}
+        self.assertIn("security", check_ids)
+
+        # 3. Path traversal rejection on WorkspaceManager and read_worker_log
+        wm = WorkspaceManager(self.root)
+        for malicious in ("../../evil", "../escape", "sub/dir", "sub\\dir", ".."):
+            with self.subTest(malicious=malicious):
+                with self.assertRaises(ValueError):
+                    wm.prepare(malicious, mode="worktree")
+                with self.assertRaises(ValueError):
+                    wm.cleanup(malicious, "worktree", str(self.root / ".swarm" / "worktrees" / "x"))
+                with self.assertRaises(ValueError):
+                    read_worker_log(self.db_path, malicious)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -44,6 +45,15 @@ ALLOWED_MEDIA_MIMES: Dict[str, str] = {
 }
 
 MAX_MEDIA_BYTES = 25 * 1024 * 1024
+MAX_BODY_BYTES = 4 * 1024 * 1024
+
+DEFAULT_SECURITY_HEADERS: Dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN",
+    "Referrer-Policy": "no-referrer",
+}
+
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 def _to_dict(obj: Any) -> Dict[str, Any]:
@@ -159,6 +169,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
         "total_turns": int(telemetry.get("total_turns", 0)),
         "policies": policies,
         "scope_collisions": scope_collisions,
+        "auth_enabled": bool(getattr(store, "is_auth_enabled", lambda: store.get_meta("auth_enabled") == "1")()),
         "quota_fallback": store.get_meta("quota_fallback") or "",
         "web_url": store.get_meta("web_url"),
         "runner_pid": store.get_meta("runner_pid"),
@@ -209,10 +220,13 @@ class SwarmWebServer:
         store: SwarmStore,
         host: str = "127.0.0.1",
         port: int = 0,
+        *,
+        require_auth: Optional[bool] = None,
     ) -> None:
         self.store = store
         self.host = host
         self.requested_port = int(port)
+        self.require_auth = bool(require_auth)
         self._stop_event = threading.Event()
         self._started_event = threading.Event()
         self._lock = threading.Lock()
@@ -221,6 +235,17 @@ class SwarmWebServer:
         self._in_thread_mode = False
         self._spawned_runner_pids: Set[int] = set()
         self._thread: Optional[threading.Thread] = None
+
+        is_loopback = str(self.host).strip().lower() in LOOPBACK_HOSTS
+        if require_auth is True or not is_loopback:
+            set_auth_fn = getattr(self.store, "set_auth_enabled", None)
+            if callable(set_auth_fn):
+                set_auth_fn(True)
+            else:
+                self.store.set_meta("auth_enabled", "1")
+            ensure_tok_fn = getattr(self.store, "ensure_auth_token", None)
+            if callable(ensure_tok_fn):
+                ensure_tok_fn()
 
         self._httpd = _SwarmThreadingHTTPServer(
             (self.host, self.requested_port),
@@ -231,6 +256,28 @@ class SwarmWebServer:
         self._port = int(bound_port)
         self._url = f"http://{display_host}:{self._port}"
         self._persist_meta()
+
+    def _is_auth_required(self) -> bool:
+        if self.require_auth:
+            return True
+        fn = getattr(self.store, "is_auth_enabled", None)
+        if callable(fn):
+            return bool(fn())
+        return self.store.get_meta("auth_enabled") == "1"
+
+    def _verify_auth_token(self, candidate: Optional[str]) -> bool:
+        if not candidate:
+            return False
+        fn = getattr(self.store, "verify_auth_token", None)
+        if callable(fn):
+            return bool(fn(candidate))
+        expected = self.store.get_meta("auth_token") or ""
+        if not expected:
+            return False
+        return hmac.compare_digest(
+            expected.encode("utf-8"),
+            str(candidate).strip().encode("utf-8"),
+        )
 
     @property
     def url(self) -> str:
@@ -354,9 +401,11 @@ class SwarmWebServer:
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
                     self.send_header("Connection", "close")
+                    merged_headers = dict(DEFAULT_SECURITY_HEADERS)
                     if extra_headers:
-                        for key, val in extra_headers.items():
-                            self.send_header(key, val)
+                        merged_headers.update(extra_headers)
+                    for key, val in merged_headers.items():
+                        self.send_header(key, val)
                     self.end_headers()
                     if body:
                         self.wfile.write(body)
@@ -366,19 +415,36 @@ class SwarmWebServer:
                 finally:
                     self.close_connection = True
 
-            def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+            def _send_json(
+                self,
+                status: int,
+                payload: Dict[str, Any],
+                extra_headers: Optional[Dict[str, str]] = None,
+            ) -> None:
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self._send_bytes(status, raw, "application/json; charset=utf-8")
+                self._send_bytes(status, raw, "application/json; charset=utf-8", extra_headers=extra_headers)
 
-            def _read_json_body(self) -> Optional[Dict[str, Any]]:
+            def _check_content_length(self) -> Optional[int]:
                 length_str = self.headers.get("Content-Length", "0")
                 try:
                     length = int(length_str)
                 except ValueError:
                     self._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
                     return None
-                if length < 0 or length > 2 * 1024 * 1024:
-                    self._send_json(400, {"ok": False, "error": "Invalid request payload size"})
+                if length < 0:
+                    self._send_json(400, {"ok": False, "error": "Negative Content-Length header"})
+                    return None
+                if length > MAX_BODY_BYTES:
+                    self._send_json(
+                        413,
+                        {"ok": False, "error": f"Request payload exceeds {MAX_BODY_BYTES} byte limit"},
+                    )
+                    return None
+                return length
+
+            def _read_json_body(self) -> Optional[Dict[str, Any]]:
+                length = self._check_content_length()
+                if length is None:
                     return None
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
@@ -390,6 +456,36 @@ class SwarmWebServer:
                     self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
                     return None
                 return decoded
+
+            def _check_auth(
+                self,
+                query: Optional[Dict[str, List[str]]] = None,
+                *,
+                allow_query_token: bool = False,
+            ) -> bool:
+                if not server_owner._is_auth_required():
+                    return True
+
+                candidate = ""
+                auth_header = (self.headers.get("Authorization") or "").strip()
+                if auth_header.lower().startswith("bearer "):
+                    candidate = auth_header[7:].strip()
+                elif allow_query_token and query is not None:
+                    candidate = ((query.get("token") or [""])[0] or "").strip()
+
+                if candidate and server_owner._verify_auth_token(candidate):
+                    return True
+
+                self._send_json(
+                    401,
+                    {
+                        "ok": False,
+                        "error": "Unauthorized: valid Bearer token required",
+                        "auth_required": True,
+                    },
+                    extra_headers={"WWW-Authenticate": 'Bearer realm="agent-swarm"'},
+                )
+                return False
 
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
@@ -411,6 +507,17 @@ class SwarmWebServer:
 
                 if route == "/api/health":
                     self._handle_health()
+                    return
+
+                if not self._check_auth(query, allow_query_token=True):
+                    return
+
+                if route == "/mcp":
+                    self._handle_mcp_info()
+                    return
+
+                if route == "/api/swarms":
+                    self._handle_list_swarms()
                     return
 
                 if route == "/api/state":
@@ -483,6 +590,16 @@ class SwarmWebServer:
                 parsed = urllib.parse.urlparse(self.path)
                 route = parsed.path
 
+                if self._check_content_length() is None:
+                    return
+
+                if not self._check_auth(None, allow_query_token=False):
+                    return
+
+                if route == "/mcp":
+                    self._handle_mcp_post()
+                    return
+
                 if route == "/api/post":
                     self._handle_post_message()
                     return
@@ -554,12 +671,132 @@ class SwarmWebServer:
                         "pid": os.getpid(),
                         "title": store.get_title(),
                         "head_seq": store.head_seq(),
+                        "auth_required": server_owner._is_auth_required(),
+                        "mcp_url": f"{server_owner.url}/mcp",
                     },
                 )
+
+            def _handle_mcp_info(self) -> None:
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "transport": "streamable-http",
+                        "protocol": "mcp",
+                        "server": "agent-swarm",
+                        "post_endpoint": "/mcp",
+                        "mcp_url": f"{server_owner.url}/mcp",
+                    },
+                )
+
+            def _handle_mcp_post(self) -> None:
+                length = self._check_content_length()
+                if length is None:
+                    return
+                raw = self.rfile.read(length) if length > 0 else b""
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except Exception as exc:
+                    self._send_json(
+                        400,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                        },
+                    )
+                    return
+
+                raw_caller = (self.headers.get("X-Swarm-Agent") or "").strip().lstrip("@")
+                if raw_caller and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$", raw_caller):
+                    caller = raw_caller.lower()
+                else:
+                    caller = "coordinator"
+
+                store = server_owner.store
+                before_runner_pid = store.get_meta("runner_pid")
+                try:
+                    from agent_swarm.mcp_server import MCPServer
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=_resolve_repo_root(store),
+                        caller=caller,
+                        auto_daemon=(not server_owner._in_thread_mode),
+                        auto_web=False,
+                    )
+                    mcp_srv = MCPServer(handler)
+                    dispatch_fn = getattr(mcp_srv, "dispatch_jsonrpc_payload", None)
+                    if callable(dispatch_fn):
+                        rpc_result = dispatch_fn(payload)
+                    elif isinstance(payload, list):
+                        if not payload:
+                            rpc_result = {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32600, "message": "Invalid Request: empty batch"},
+                            }
+                        else:
+                            items = [mcp_srv._handle_message(item) for item in payload]
+                            non_null = [r for r in items if r is not None]
+                            rpc_result = non_null if non_null else None
+                    elif isinstance(payload, dict):
+                        rpc_result = mcp_srv._handle_message(payload)
+                    else:
+                        rpc_result = {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Invalid Request"},
+                        }
+
+                    server_owner._track_spawned_runner(before_runner_pid)
+                except Exception as exc:
+                    self._send_json(
+                        500,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": payload.get("id") if isinstance(payload, dict) else None,
+                            "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                        },
+                    )
+                    return
+
+                if rpc_result is None:
+                    self._send_bytes(202, b"", "application/json; charset=utf-8")
+                    return
+
+                encoded = json.dumps(rpc_result, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(200, encoded, "application/json; charset=utf-8")
+
+            def _handle_list_swarms(self) -> None:
+                store = server_owner.store
+                try:
+                    try:
+                        from agent_swarm.runner import discover_swarms
+
+                        swarms = list(discover_swarms())
+                    except ImportError:
+                        from agent_swarm.protocol import list_registered_swarms
+
+                        swarms = list(list_registered_swarms())
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "current_db": str(store.db_path),
+                            "mcp_url": f"{server_owner.url}/mcp",
+                            "swarms": swarms,
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
 
             def _handle_state(self) -> None:
                 try:
                     snapshot = _build_state_snapshot(server_owner.store)
+                    snapshot["auth_required"] = server_owner._is_auth_required()
+                    snapshot["mcp_url"] = f"{server_owner.url}/mcp"
                     self._send_json(200, snapshot)
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
@@ -1621,6 +1858,8 @@ class SwarmWebServer:
                     self.send_header("Cache-Control", "no-cache, no-transform")
                     self.send_header("Connection", "keep-alive")
                     self.send_header("X-Accel-Buffering", "no")
+                    for sk, sv in DEFAULT_SECURITY_HEADERS.items():
+                        self.send_header(sk, sv)
                     self.end_headers()
 
                     self._write_sse_comment("connected")
@@ -1810,10 +2049,20 @@ def ensure_web_daemon(
     db_path: Union[str, Path],
     host: str = "127.0.0.1",
     port: int = 0,
+    *,
+    require_auth: bool = False,
 ) -> str:
     """Ensure a background SwarmWebServer daemon is running for `db_path` and return its URL."""
     resolved_db = resolve_db_path(db_path)
     store = SwarmStore(resolved_db)
+
+    if require_auth or str(host).strip().lower() not in LOOPBACK_HOSTS:
+        set_auth_fn = getattr(store, "set_auth_enabled", None)
+        if callable(set_auth_fn):
+            set_auth_fn(True)
+        ensure_tok_fn = getattr(store, "ensure_auth_token", None)
+        if callable(ensure_tok_fn):
+            ensure_tok_fn()
 
     existing_url = store.get_meta("web_url")
     if existing_url:
@@ -1846,6 +2095,8 @@ def ensure_web_daemon(
         "--port",
         str(int(port)),
     ]
+    if require_auth:
+        cmd.append("--require-auth")
 
     with open(log_path, "ab") as log_fh:
         proc = subprocess.Popen(
@@ -1897,11 +2148,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=0,
         help="Bind TCP port (default: 0 for ephemeral free port)",
     )
+    parser.add_argument(
+        "--require-auth",
+        action="store_true",
+        help="Require Bearer token authentication on all API and /mcp routes",
+    )
     args = parser.parse_args(argv)
 
     resolved_db = resolve_db_path(args.db)
     store = SwarmStore(resolved_db)
-    server = SwarmWebServer(store, host=args.host, port=args.port)
+    server = SwarmWebServer(
+        store,
+        host=args.host,
+        port=args.port,
+        require_auth=True if args.require_auth else None,
+    )
 
     def _shutdown_handler(signum: int, frame: Any) -> None:
         server.stop()

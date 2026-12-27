@@ -17,6 +17,7 @@ from agent_swarm import __version__
 from agent_swarm.mcp_server import MCPServer
 from agent_swarm.tools import (
     PRESETS,
+    VALID_AUTH_OPS,
     VALID_CHANNEL_OPS,
     VALID_CONFIG_OPS,
     VALID_DRIVERS,
@@ -189,19 +190,27 @@ def _merge_toml_mcp_section(
     command: str,
     args: list[str],
     env: Optional[dict[str, str]] = None,
+    http_url: Optional[str] = None,
 ) -> str:
-    args_literal = "[" + ", ".join(json.dumps(a) for a in args) + "]"
-    lines = [
-        f"[{section_name}]",
-        f"command = {json.dumps(command)}",
-        f"args = {args_literal}",
-    ]
-    if env:
-        lines.append("")
-        lines.append(f"[{section_name}.env]")
-        for k, v in env.items():
-            key_str = k if re.match(r"^[A-Za-z0-9_-]+$", k) else json.dumps(k)
-            lines.append(f"{key_str} = {json.dumps(str(v))}")
+    if http_url:
+        lines = [
+            f"[{section_name}]",
+            f"url = {json.dumps(http_url)}",
+            'bearer_token_env_var = "SWARM_AUTH_TOKEN"',
+        ]
+    else:
+        args_literal = "[" + ", ".join(json.dumps(a) for a in args) + "]"
+        lines = [
+            f"[{section_name}]",
+            f"command = {json.dumps(command)}",
+            f"args = {args_literal}",
+        ]
+        if env:
+            lines.append("")
+            lines.append(f"[{section_name}.env]")
+            for k, v in env.items():
+                key_str = k if re.match(r"^[A-Za-z0-9_-]+$", k) else json.dumps(k)
+                lines.append(f"{key_str} = {json.dumps(str(v))}")
     new_block = "\n".join(lines) + "\n"
 
     if not existing_text.strip():
@@ -245,6 +254,7 @@ def _merge_json_mcp_config(
     server_key: str,
     command: str,
     args: list[str],
+    http_url: Optional[str] = None,
 ) -> str:
     data: dict[str, Any] = {}
     if existing_text.strip():
@@ -255,10 +265,16 @@ def _merge_json_mcp_config(
     if not isinstance(servers, dict):
         servers = {}
         data["mcpServers"] = servers
-    servers[server_key] = {
-        "command": command,
-        "args": args,
-    }
+    if http_url:
+        servers[server_key] = {
+            "type": "http",
+            "url": http_url,
+        }
+    else:
+        servers[server_key] = {
+            "command": command,
+            "args": args,
+        }
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
@@ -278,9 +294,11 @@ def _plan_install(
     target: str,
     scope: Optional[str],
     project_root: Path,
+    http_url: Optional[str] = None,
 ) -> dict[str, Any]:
     home = _home_dir()
     cmd, cmd_args = _resolve_launcher_command()
+    clean_http_url = str(http_url).strip() if http_url and str(http_url).strip() else None
     coord_skill = _load_skill_source(
         "skills/swarm-coordinator/SKILL.md",
         "swarm",
@@ -321,14 +339,16 @@ def _plan_install(
             "mcp_servers.agent_swarm",
             cmd,
             cmd_args,
-            env=codex_env,
+            env=None if clean_http_url else codex_env,
+            http_url=clean_http_url,
         )
         snippet = _merge_toml_mcp_section(
             "",
             "mcp_servers.agent_swarm",
             cmd,
             cmd_args,
-            env=codex_env,
+            env=None if clean_http_url else codex_env,
+            http_url=clean_http_url,
         )
         files: list[dict[str, Any]] = [
             {"path": config_path, "content": merged_config, "kind": "mcp_config"},
@@ -348,14 +368,21 @@ def _plan_install(
                     "kind": "skill",
                 }
             )
-        cli_hint = f"codex mcp add agent_swarm -- {shlex.quote(cmd)} " + " ".join(
-            shlex.quote(a) for a in cmd_args
-        )
+        if clean_http_url:
+            cli_hint = (
+                f"codex mcp add agent_swarm --url {shlex.quote(clean_http_url)} "
+                "--bearer-token-env-var SWARM_AUTH_TOKEN"
+            )
+        else:
+            cli_hint = f"codex mcp add agent_swarm -- {shlex.quote(cmd)} " + " ".join(
+                shlex.quote(a) for a in cmd_args
+            )
         return {
             "target": target,
             "scope": resolved_scope,
             "command": cmd,
             "args": cmd_args,
+            "http_url": clean_http_url,
             "snippet": snippet,
             "cli_hint": cli_hint,
             "files": files,
@@ -371,8 +398,20 @@ def _plan_install(
             skills_base = project_root / ".claude" / "skills"
 
         existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-        merged_config = _merge_json_mcp_config(existing, "agent-swarm", cmd, cmd_args)
-        snippet = _merge_json_mcp_config("", "agent-swarm", cmd, cmd_args)
+        merged_config = _merge_json_mcp_config(
+            existing,
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            http_url=clean_http_url,
+        )
+        snippet = _merge_json_mcp_config(
+            "",
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            http_url=clean_http_url,
+        )
         files = [
             {"path": config_path, "content": merged_config, "kind": "mcp_config"},
             {
@@ -386,14 +425,18 @@ def _plan_install(
                 "kind": "skill",
             },
         ]
-        cli_hint = f"claude mcp add agent-swarm -- {shlex.quote(cmd)} " + " ".join(
-            shlex.quote(a) for a in cmd_args
-        )
+        if clean_http_url:
+            cli_hint = f"claude mcp add --transport http agent-swarm {shlex.quote(clean_http_url)}"
+        else:
+            cli_hint = f"claude mcp add agent-swarm -- {shlex.quote(cmd)} " + " ".join(
+                shlex.quote(a) for a in cmd_args
+            )
         return {
             "target": target,
             "scope": resolved_scope,
             "command": cmd,
             "args": cmd_args,
+            "http_url": clean_http_url,
             "snippet": snippet,
             "cli_hint": cli_hint,
             "files": files,
@@ -406,8 +449,20 @@ def _plan_install(
         skills_base = base_dir / ".cursor" / "skills"
 
         existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-        merged_config = _merge_json_mcp_config(existing, "agent-swarm", cmd, cmd_args)
-        snippet = _merge_json_mcp_config("", "agent-swarm", cmd, cmd_args)
+        merged_config = _merge_json_mcp_config(
+            existing,
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            http_url=clean_http_url,
+        )
+        snippet = _merge_json_mcp_config(
+            "",
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            http_url=clean_http_url,
+        )
         files = [
             {"path": config_path, "content": merged_config, "kind": "mcp_config"},
             {
@@ -426,6 +481,7 @@ def _plan_install(
             "scope": resolved_scope,
             "command": cmd,
             "args": cmd_args,
+            "http_url": clean_http_url,
             "snippet": snippet,
             "cli_hint": None,
             "files": files,
@@ -438,8 +494,20 @@ def _plan_install(
     skills_base = base_dir / ".agents" / "skills"
 
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    merged_config = _merge_json_mcp_config(existing, "agent-swarm", cmd, cmd_args)
-    snippet = _merge_json_mcp_config("", "agent-swarm", cmd, cmd_args)
+    merged_config = _merge_json_mcp_config(
+        existing,
+        "agent-swarm",
+        cmd,
+        cmd_args,
+        http_url=clean_http_url,
+    )
+    snippet = _merge_json_mcp_config(
+        "",
+        "agent-swarm",
+        cmd,
+        cmd_args,
+        http_url=clean_http_url,
+    )
     files = [
         {"path": config_path, "content": merged_config, "kind": "mcp_config"},
         {
@@ -458,6 +526,7 @@ def _plan_install(
         "scope": resolved_scope,
         "command": cmd,
         "args": cmd_args,
+        "http_url": clean_http_url,
         "snippet": snippet,
         "cli_hint": None,
         "files": files,
@@ -1057,6 +1126,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run the HTTP/SSE web server in the foreground.",
     )
+    p_web.add_argument(
+        "--require-auth",
+        action="store_true",
+        help="Enable and enforce Bearer token authentication on /api/* and /mcp.",
+    )
 
     # install
     p_install = sub.add_parser(
@@ -1079,6 +1153,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["user", "project"],
         default=None,
         help="Configuration scope ('user' or 'project').",
+    )
+    p_install.add_argument(
+        "--http-url",
+        default=None,
+        help="Configure Streamable HTTP MCP URL (e.g. http://127.0.0.1:8765/mcp) instead of local stdio.",
     )
 
     # doctor
@@ -1292,6 +1371,37 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Live refresh interval in seconds for interactive TUI (default: 0.5).",
+    )
+
+    # swarms
+    p_swarms = sub.add_parser(
+        "swarms",
+        parents=[common],
+        help="Discover and list all registered local swarm workspaces on this machine.",
+    )
+    p_swarms.add_argument(
+        "--no-prune",
+        action="store_true",
+        help="Include registry entries whose SQLite DB file no longer exists.",
+    )
+
+    # auth
+    p_auth = sub.add_parser(
+        "auth",
+        parents=[common],
+        help="Manage constant-time Bearer token authentication for HTTP API and /mcp.",
+    )
+    p_auth.add_argument(
+        "op",
+        nargs="?",
+        choices=list(VALID_AUTH_OPS),
+        default="status",
+        help="Authentication operation: status, enable, rotate, or disable.",
+    )
+    p_auth.add_argument(
+        "--reveal",
+        action="store_true",
+        help="Reveal the full Bearer token value on status.",
     )
 
     return parser
@@ -2305,12 +2415,29 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 
 def _cmd_web(args: argparse.Namespace) -> int:
     store, _, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    req_auth = bool(getattr(args, "require_auth", False))
+    non_loopback = str(args.host).strip().lower() not in ("127.0.0.1", "localhost", "::1")
+    if (req_auth or non_loopback) and hasattr(store, "set_auth_enabled"):
+        store.set_auth_enabled(True)
+        store.ensure_auth_token()
+
     if args.foreground:
         from agent_swarm.web_server import SwarmWebServer
 
-        server = SwarmWebServer(store, host=args.host, port=args.port)
+        try:
+            server = SwarmWebServer(store, host=args.host, port=args.port, require_auth=req_auth or None)
+        except TypeError:
+            server = SwarmWebServer(store, host=args.host, port=args.port)
         if args.json_output:
-            _print_json({"ok": True, "url": server.url, "foreground": True})
+            _print_json(
+                {
+                    "ok": True,
+                    "url": server.url,
+                    "mcp_url": f"{server.url}/mcp",
+                    "auth_enabled": store.is_auth_enabled() if hasattr(store, "is_auth_enabled") else req_auth,
+                    "foreground": True,
+                }
+            )
         else:
             print(f"Swarm Web Dashboard running at {server.url} (Ctrl-C to stop)", flush=True)
         try:
@@ -2322,12 +2449,26 @@ def _cmd_web(args: argparse.Namespace) -> int:
     from agent_swarm.web_server import ensure_web_daemon
 
     try:
-        url = ensure_web_daemon(store.db_path, host=args.host, port=args.port)
+        try:
+            url = ensure_web_daemon(store.db_path, host=args.host, port=args.port, require_auth=req_auth)
+        except TypeError:
+            url = ensure_web_daemon(store.db_path, host=args.host, port=args.port)
     except OSError:
-        url = ensure_web_daemon(store.db_path, host=args.host, port=0)
+        try:
+            url = ensure_web_daemon(store.db_path, host=args.host, port=0, require_auth=req_auth)
+        except TypeError:
+            url = ensure_web_daemon(store.db_path, host=args.host, port=0)
 
     if args.json_output:
-        _print_json({"ok": True, "url": url, "db_path": str(store.db_path)})
+        _print_json(
+            {
+                "ok": True,
+                "url": url,
+                "mcp_url": f"{url}/mcp",
+                "auth_enabled": store.is_auth_enabled() if hasattr(store, "is_auth_enabled") else req_auth,
+                "db_path": str(store.db_path),
+            }
+        )
     else:
         print(url)
     return 0
@@ -2337,7 +2478,12 @@ def _cmd_install(args: argparse.Namespace) -> int:
     project_root = (
         Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     )
-    plan = _plan_install(args.target, args.scope, project_root)
+    plan = _plan_install(
+        args.target,
+        args.scope,
+        project_root,
+        http_url=getattr(args, "http_url", None),
+    )
     written_paths: list[str] = []
 
     if args.write:
@@ -2354,6 +2500,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
         "dry_run": not bool(args.write),
         "command": plan["command"],
         "args": plan["args"],
+        "http_url": plan.get("http_url"),
         "cli_hint": plan["cli_hint"],
         "files": [
             {
@@ -2860,6 +3007,74 @@ def _cmd_tui(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_swarms(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool(
+        "swarm",
+        {"action": "swarms", "prune": not bool(args.no_prune)},
+    )
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    swarms = res.get("swarms") or []
+    if not swarms:
+        print("(no registered local swarms found)")
+        return 0
+
+    current_db = str(res.get("current_db") or "")
+    rows: list[list[str]] = []
+    for item in swarms:
+        db_str = str(item.get("db_path") or "")
+        marker = "* " if db_str == current_db else "  "
+        title = marker + str(item.get("title") or "(untitled)")
+        head = f"#{item.get('head_seq', 0)}"
+        mc = item.get("member_counts") or {}
+        if isinstance(mc, dict) and mc:
+            active_cnt = int(mc.get("working", 0) or 0) + int(mc.get("waiting", 0) or 0)
+            workers_str = f"{active_cnt} active ({int(mc.get('working', 0) or 0)} run)"
+        else:
+            workers_str = "-"
+        runner_str = (
+            f"up({item.get('runner_pid')})"
+            if item.get("runner_alive")
+            else "down"
+        )
+        auth_str = "bearer" if item.get("auth_enabled") else "local"
+        web_str = str(item.get("web_url") or "-")
+        rows.append([title, head, workers_str, runner_str, auth_str, web_str, db_str])
+    print(_format_table(["TITLE", "HEAD", "WORKERS", "RUNNER", "AUTH", "WEB_URL", "DB_PATH"], rows))
+    return 0
+
+
+def _cmd_auth(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool(
+        "swarm",
+        {
+            "action": "auth",
+            "op": args.op,
+            "reveal": bool(args.reveal),
+        },
+    )
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    state = "ENABLED" if res.get("auth_enabled") else "DISABLED"
+    print(f"Bearer Authentication: {state}")
+    tok = res.get("token")
+    if tok:
+        print(f"Token:                 {tok}")
+        if args.reveal or args.op in ("enable", "rotate"):
+            print(f"\nExport for HTTP MCP / API clients:\n  export SWARM_AUTH_TOKEN={shlex.quote(str(tok))}")
+        else:
+            print("Tip: pass --reveal to print the full token.")
+    else:
+        print("Token:                 (not generated yet; run 'agent-swarm auth enable')")
+    return 0
+
+
 # ----------------------------------------------------------------------
 # Entrypoint
 # ----------------------------------------------------------------------
@@ -2920,6 +3135,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         "compact": _cmd_compact,
         "export": _cmd_export,
         "tui": _cmd_tui,
+        "swarms": _cmd_swarms,
+        "auth": _cmd_auth,
     }
 
     fn = dispatch.get(args.subcommand)
