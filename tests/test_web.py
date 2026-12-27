@@ -427,6 +427,53 @@ class TestSwarmWebServer(unittest.TestCase):
         self.assertIn("task_counts", state)
         self.assertEqual(state["task_counts"].get("done"), 1)
 
+    def test_v060_search_stats_compact_and_html_export_endpoints(self) -> None:
+        # Run a worker turn so telemetry has >= 1 recorded turn, and post searchable + XSS test messages
+        runner = SwarmRunner(self.store, repo_root=self.repo_dir, poll_interval=0.05)
+        runner.tick_once()
+        self.store.post_message("human", "Searchable token web_fts_needle_8899 and <script>alert(9)</script>")
+        self.store.post_message("human", "Older chatter line to compact")
+        self.store.post_message("human", "Newest message kept")
+
+        # 1. GET /api/state includes total_turns & GET /api/stats returns telemetry summary
+        _, _, raw_state = self._get("/api/state")
+        state = json.loads(raw_state.decode("utf-8"))
+        self.assertGreaterEqual(state.get("total_turns", 0), 1)
+
+        st_code, _, raw_stats = self._get("/api/stats")
+        self.assertEqual(st_code, 200)
+        stats = json.loads(raw_stats.decode("utf-8"))
+        self.assertTrue(stats["ok"])
+        self.assertGreaterEqual(stats["total_turns"], 1)
+
+        # 2. GET /api/search?q=... (and 400 when q is empty)
+        empty_code, _, _ = self._get("/api/search?q=")
+        self.assertEqual(empty_code, 400)
+
+        s_code, _, raw_search = self._get("/api/search?q=web_fts_needle_8899")
+        self.assertEqual(s_code, 200)
+        s_data = json.loads(raw_search.decode("utf-8"))
+        self.assertTrue(s_data["ok"])
+        self.assertGreaterEqual(len(s_data["results"]), 1)
+
+        # 3. GET /api/export?format=html&download=1 (Content-Disposition + nosniff + XSS escaping)
+        e_code, e_headers, e_body = self._get("/api/export?format=html&download=1")
+        self.assertEqual(e_code, 200)
+        self.assertIn("text/html", e_headers.get("content-type", ""))
+        self.assertEqual(e_headers.get("x-content-type-options"), "nosniff")
+        self.assertIn("attachment", e_headers.get("content-disposition", ""))
+        html_text = e_body.decode("utf-8")
+        self.assertNotIn("<script>alert(9)</script>", html_text)
+        self.assertIn("&lt;script&gt;alert(9)&lt;/script&gt;", html_text)
+
+        # 4. POST /api/compact
+        c_code, c_resp = self._post_json(
+            "/api/compact",
+            {"keep_recent": 1, "summary": "Compacted from Web UI", "preserve_milestones": True},
+        )
+        self.assertEqual(c_code, 200, f"Web compact failed: {c_resp}")
+        self.assertTrue(c_resp["ok"])
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         try:

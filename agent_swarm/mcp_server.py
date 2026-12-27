@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.6.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
@@ -37,6 +37,15 @@ MCP_RESOURCES: list[dict[str, Any]] = [
         "description": (
             "Structured task board, acyclic dependency edges, topological execution layers, "
             "and per-status task counts."
+        ),
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "swarm://board/stats",
+        "name": "Swarm Turn Telemetry & Worker Statistics",
+        "description": (
+            "Per-worker and per-driver turn latency, success/failure counts, interrupts, "
+            "quota failover events, and output volume."
         ),
         "mimeType": "application/json",
     },
@@ -441,6 +450,26 @@ class MCPServer:
                         "ok": True,
                         "title": store.get_title(),
                         **task_graph,
+                    }
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
+                    )
+
+                if uri == "swarm://board/stats":
+                    stats = store.get_telemetry_summary()
+                    payload = {
+                        "ok": True,
+                        "title": store.get_title(),
+                        **stats,
                     }
                     return self._ok_response(
                         req_id,

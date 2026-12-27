@@ -81,6 +81,7 @@ class SwarmStore:
         self._conns_lock = threading.Lock()
         self._conns: list[sqlite3.Connection] = []
         self._wakeup_cond = threading.Condition()
+        self._fts5_enabled: bool = False
         self._init_db()
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -226,6 +227,79 @@ class SwarmStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS turn_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    worker TEXT NOT NULL,
+                    driver TEXT NOT NULL,
+                    model TEXT,
+                    ok INTEGER NOT NULL,
+                    interrupted INTEGER NOT NULL DEFAULT 0,
+                    quota_exhausted INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL,
+                    unread_count INTEGER NOT NULL DEFAULT 0,
+                    output_chars INTEGER NOT NULL DEFAULT 0,
+                    max_seq INTEGER NOT NULL DEFAULT 0,
+                    error TEXT,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_turn_telemetry_worker ON turn_telemetry(worker, id)"
+            )
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
+                    USING fts5(text, sender, channel)
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_ai
+                    AFTER INSERT ON messages BEGIN
+                        INSERT INTO messages_fts(rowid, text, sender, channel)
+                        VALUES (new.seq, new.text, new.sender, new.channel);
+                    END
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_ad
+                    AFTER DELETE ON messages BEGIN
+                        DELETE FROM messages_fts WHERE rowid = old.seq;
+                    END
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_au
+                    AFTER UPDATE ON messages BEGIN
+                        DELETE FROM messages_fts WHERE rowid = old.seq;
+                        INSERT INTO messages_fts(rowid, text, sender, channel)
+                        VALUES (new.seq, new.text, new.sender, new.channel);
+                    END
+                    """
+                )
+                msg_cnt = int(
+                    conn.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
+                )
+                fts_cnt = int(
+                    conn.execute("SELECT COUNT(*) AS c FROM messages_fts").fetchone()["c"]
+                )
+                if msg_cnt != fts_cnt:
+                    conn.execute("DELETE FROM messages_fts")
+                    conn.execute(
+                        """
+                        INSERT INTO messages_fts(rowid, text, sender, channel)
+                        SELECT seq, text, sender, channel FROM messages
+                        """
+                    )
+                self._fts5_enabled = True
+            except sqlite3.OperationalError:
+                self._fts5_enabled = False
             conn.execute(
                 """
                 INSERT OR IGNORE INTO channels (name, topic, creator, archived, created_at, created_epoch)
@@ -1871,4 +1945,509 @@ class SwarmStore:
             "edges": edges,
             "layers": layers,
             "counts": counts,
+        }
+
+    # ------------------------------------------------------------------
+    # Full-Text Search, Turn Telemetry & Board Compaction (v0.6.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_search_tokens(query: str) -> tuple[list[str], list[str]]:
+        """Return (fts_word_tokens, fallback_substrings) safely extracted from arbitrary query text."""
+        word_tokens: list[str] = []
+        seen_words: set[str] = set()
+        for tok in re.findall(r"[A-Za-z0-9_]+", query):
+            low = tok.lower()
+            if low not in seen_words:
+                seen_words.add(low)
+                word_tokens.append(tok)
+
+        raw_parts: list[str] = []
+        for part in query.split():
+            stripped = part.strip("\"'`")
+            if stripped:
+                raw_parts.append(stripped)
+        return (word_tokens, raw_parts)
+
+    @staticmethod
+    def _build_search_snippet(text: str, terms: Sequence[str], max_len: int = 200) -> str:
+        clean = " ".join(text.split())
+        if not clean:
+            return ""
+        if len(clean) <= max_len:
+            return clean
+
+        low_clean = clean.lower()
+        match_pos = -1
+        for term in terms:
+            if not term:
+                continue
+            idx = low_clean.find(term.lower())
+            if idx >= 0 and (match_pos < 0 or idx < match_pos):
+                match_pos = idx
+
+        if match_pos < 0:
+            return clean[: max_len - 3].rstrip() + "..."
+
+        half = max(30, (max_len - 10) // 2)
+        start = max(0, match_pos - half)
+        end = min(len(clean), start + max_len - 6)
+        if end == len(clean):
+            start = max(0, end - (max_len - 6))
+        snippet = clean[start:end].strip()
+        if start > 0:
+            snippet = "..." + snippet
+        if end < len(clean):
+            snippet = snippet + "..."
+        return snippet
+
+    def search_messages(
+        self,
+        query: str,
+        *,
+        channel: Optional[str] = None,
+        sender: Optional[str] = None,
+        include_artifacts: bool = True,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Full-text search across board messages (FTS5 + LIKE fallback) and disk artifacts."""
+        if not isinstance(query, str) or not query.strip() or limit <= 0:
+            return []
+
+        max_hits = int(limit)
+        word_tokens, raw_parts = self._extract_search_tokens(query)
+        match_terms = word_tokens if word_tokens else raw_parts
+        if not match_terms:
+            return []
+
+        norm_channel: Optional[str] = None
+        if channel is not None and channel != "" and channel != "*":
+            norm_channel = validate_channel_name(channel)
+        norm_sender = sender.strip() if isinstance(sender, str) and sender.strip() else None
+
+        conn = self._get_conn()
+        matched_rows: Optional[list[sqlite3.Row]] = None
+
+        if self._fts5_enabled and word_tokens:
+            fts_expr = " ".join('"' + tok.replace('"', '""') + '"' for tok in word_tokens)
+            sql_parts = [
+                "SELECT m.* FROM messages_fts f",
+                "JOIN messages m ON m.seq = f.rowid",
+                "WHERE messages_fts MATCH ?",
+            ]
+            params: list[Any] = [fts_expr]
+            if norm_channel is not None:
+                sql_parts.append("AND m.channel = ?")
+                params.append(norm_channel)
+            if norm_sender is not None:
+                sql_parts.append("AND m.sender = ?")
+                params.append(norm_sender)
+            sql_parts.append("ORDER BY m.seq ASC LIMIT ?")
+            params.append(max_hits)
+            try:
+                matched_rows = conn.execute(" ".join(sql_parts), tuple(params)).fetchall()
+            except sqlite3.OperationalError:
+                matched_rows = None
+
+        if matched_rows is None:
+            sql_parts = ["SELECT * FROM messages WHERE 1=1"]
+            params = []
+            if norm_channel is not None:
+                sql_parts.append("AND channel = ?")
+                params.append(norm_channel)
+            if norm_sender is not None:
+                sql_parts.append("AND sender = ?")
+                params.append(norm_sender)
+            for term in match_terms:
+                escaped_like = (
+                    term.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                )
+                sql_parts.append(
+                    "AND (LOWER(text) LIKE ? ESCAPE '\\' OR LOWER(sender) LIKE ? ESCAPE '\\' OR LOWER(channel) LIKE ? ESCAPE '\\')"
+                )
+                pat = f"%{escaped_like}%"
+                params.extend([pat, pat, pat])
+            sql_parts.append("ORDER BY seq ASC LIMIT ?")
+            params.append(max_hits)
+            matched_rows = conn.execute(" ".join(sql_parts), tuple(params)).fetchall()
+
+        results: list[dict[str, Any]] = []
+        matched_msg_seqs: set[int] = set()
+        for row in matched_rows:
+            msg = self._row_to_message(row)
+            matched_msg_seqs.add(msg.seq)
+            results.append(
+                {
+                    "kind": "message",
+                    "seq": msg.seq,
+                    "sender": msg.sender,
+                    "channel": msg.channel,
+                    "snippet": self._build_search_snippet(msg.text, match_terms),
+                    "message": msg.to_dict(),
+                    "artifact_path": None,
+                    "created_at": msg.created_at,
+                }
+            )
+            if len(results) >= max_hits:
+                return results
+
+        if include_artifacts and len(results) < max_hits:
+            artifacts_dir = self.db_path.parent / "artifacts"
+            if artifacts_dir.is_dir():
+                art_files = sorted(
+                    (
+                        p
+                        for p in artifacts_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in (".md", ".txt", ".log")
+                    ),
+                    key=lambda p: p.name,
+                )
+                low_terms = [t.lower() for t in match_terms]
+                for art_file in art_files:
+                    if len(results) >= max_hits:
+                        break
+                    try:
+                        content = art_file.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    low_content = content.lower()
+                    if not all(term in low_content for term in low_terms):
+                        continue
+
+                    resolved_str = str(art_file.resolve())
+                    linked_row = conn.execute(
+                        "SELECT seq, sender, channel, created_at FROM messages WHERE INSTR(text, ?) > 0 ORDER BY seq ASC LIMIT 1",
+                        (resolved_str,),
+                    ).fetchone()
+
+                    linked_seq: Optional[int] = None
+                    linked_sender: Optional[str] = None
+                    linked_channel: Optional[str] = None
+                    created_iso: str
+                    if linked_row is not None:
+                        linked_seq = int(linked_row["seq"])
+                        linked_sender = str(linked_row["sender"])
+                        linked_channel = str(linked_row["channel"])
+                        created_iso = str(linked_row["created_at"])
+                        if norm_channel is not None and linked_channel != norm_channel:
+                            continue
+                        if norm_sender is not None and linked_sender != norm_sender:
+                            continue
+                    else:
+                        if norm_channel is not None or norm_sender is not None:
+                            continue
+                        try:
+                            mtime = art_file.stat().st_mtime
+                        except OSError:
+                            mtime = time.time()
+                        created_iso = datetime.fromtimestamp(
+                            mtime, tz=timezone.utc
+                        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+                    results.append(
+                        {
+                            "kind": "artifact",
+                            "seq": linked_seq,
+                            "sender": linked_sender,
+                            "channel": linked_channel,
+                            "snippet": self._build_search_snippet(content, match_terms),
+                            "message": None,
+                            "artifact_path": resolved_str,
+                            "created_at": created_iso,
+                        }
+                    )
+
+        return results
+
+    @staticmethod
+    def _row_to_telemetry_dict(row: sqlite3.Row) -> dict[str, Any]:
+        created_iso = datetime.fromtimestamp(
+            float(row["created_at"]), tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        return {
+            "id": int(row["id"]),
+            "worker": str(row["worker"]),
+            "driver": str(row["driver"]),
+            "model": row["model"],
+            "ok": bool(row["ok"]),
+            "interrupted": bool(row["interrupted"]),
+            "quota_exhausted": bool(row["quota_exhausted"]),
+            "duration_ms": int(row["duration_ms"]),
+            "unread_count": int(row["unread_count"]),
+            "output_chars": int(row["output_chars"]),
+            "max_seq": int(row["max_seq"]),
+            "error": row["error"],
+            "created_at": created_iso,
+        }
+
+    def record_turn_telemetry(
+        self,
+        worker: str,
+        driver: str,
+        *,
+        model: Optional[str] = None,
+        ok: bool = True,
+        interrupted: bool = False,
+        quota_exhausted: bool = False,
+        duration_ms: int = 0,
+        unread_count: int = 0,
+        output_chars: int = 0,
+        max_seq: int = 0,
+        error: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Record execution metrics for a completed, interrupted, or failed worker turn."""
+        if not isinstance(worker, str) or not worker.strip():
+            raise ValueError("worker must be a non-empty string")
+        if not isinstance(driver, str) or not driver.strip():
+            raise ValueError("driver must be a non-empty string")
+        now_epoch = time.time()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO turn_telemetry (
+                    worker, driver, model, ok, interrupted, quota_exhausted,
+                    duration_ms, unread_count, output_chars, max_seq, error, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    worker.strip(),
+                    driver.strip(),
+                    model,
+                    1 if ok else 0,
+                    1 if interrupted else 0,
+                    1 if quota_exhausted else 0,
+                    max(0, int(duration_ms)),
+                    max(0, int(unread_count)),
+                    max(0, int(output_chars)),
+                    max(0, int(max_seq)),
+                    error,
+                    now_epoch,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM turn_telemetry WHERE id = ?",
+                (int(cur.lastrowid),),
+            ).fetchone()
+            return self._row_to_telemetry_dict(row)
+
+    @staticmethod
+    def _new_telemetry_bucket() -> dict[str, Any]:
+        return {
+            "total_turns": 0,
+            "ok_turns": 0,
+            "failed_turns": 0,
+            "interrupted_turns": 0,
+            "quota_events": 0,
+            "total_duration_ms": 0,
+            "avg_duration_ms": 0.0,
+            "total_output_chars": 0,
+        }
+
+    @staticmethod
+    def _accumulate_telemetry_bucket(bucket: dict[str, Any], row: sqlite3.Row) -> None:
+        bucket["total_turns"] += 1
+        if bool(row["ok"]):
+            bucket["ok_turns"] += 1
+        else:
+            bucket["failed_turns"] += 1
+        if bool(row["interrupted"]):
+            bucket["interrupted_turns"] += 1
+        if bool(row["quota_exhausted"]):
+            bucket["quota_events"] += 1
+        bucket["total_duration_ms"] += int(row["duration_ms"])
+        bucket["total_output_chars"] += int(row["output_chars"])
+
+    @staticmethod
+    def _finalize_telemetry_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+        total = int(bucket["total_turns"])
+        bucket["avg_duration_ms"] = (
+            round(float(bucket["total_duration_ms"]) / total, 2) if total > 0 else 0.0
+        )
+        return bucket
+
+    def get_telemetry_summary(
+        self,
+        worker: Optional[str] = None,
+        recent_limit: int = 30,
+    ) -> dict[str, Any]:
+        """Aggregate worker & driver turn telemetry and recent turn history."""
+        conn = self._get_conn()
+        clean_worker = worker.strip() if isinstance(worker, str) and worker.strip() else None
+        if clean_worker is not None:
+            rows = conn.execute(
+                "SELECT * FROM turn_telemetry WHERE worker = ? ORDER BY id ASC",
+                (clean_worker,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM turn_telemetry ORDER BY id ASC").fetchall()
+
+        overall = self._new_telemetry_bucket()
+        by_worker: dict[str, dict[str, Any]] = {}
+        by_driver: dict[str, dict[str, Any]] = {}
+
+        for row in rows:
+            self._accumulate_telemetry_bucket(overall, row)
+            w_name = str(row["worker"])
+            if w_name not in by_worker:
+                by_worker[w_name] = self._new_telemetry_bucket()
+            self._accumulate_telemetry_bucket(by_worker[w_name], row)
+
+            d_name = str(row["driver"])
+            if d_name not in by_driver:
+                by_driver[d_name] = self._new_telemetry_bucket()
+            self._accumulate_telemetry_bucket(by_driver[d_name], row)
+
+        self._finalize_telemetry_bucket(overall)
+        for b in by_worker.values():
+            self._finalize_telemetry_bucket(b)
+        for b in by_driver.values():
+            self._finalize_telemetry_bucket(b)
+
+        cap = int(recent_limit)
+        if cap > 0 and rows:
+            recent_slice = list(reversed(rows[-cap:]))
+            recent_turns = [self._row_to_telemetry_dict(r) for r in recent_slice]
+        else:
+            recent_turns = []
+
+        return {
+            "total_turns": overall["total_turns"],
+            "ok_turns": overall["ok_turns"],
+            "failed_turns": overall["failed_turns"],
+            "interrupted_turns": overall["interrupted_turns"],
+            "quota_events": overall["quota_events"],
+            "total_duration_ms": overall["total_duration_ms"],
+            "avg_duration_ms": overall["avg_duration_ms"],
+            "total_output_chars": overall["total_output_chars"],
+            "by_worker": by_worker,
+            "by_driver": by_driver,
+            "recent_turns": recent_turns,
+        }
+
+    def compact_messages(
+        self,
+        before_seq: Optional[int] = None,
+        *,
+        keep_recent: int = 20,
+        summary: str = "",
+        preserve_milestones: bool = True,
+    ) -> dict[str, Any]:
+        """Archive old board chatter to .swarm/artifacts/ while preserving milestones and seq monotonicity."""
+        prior_head = self.head_seq()
+        if before_seq is not None:
+            cutoff_seq = max(0, int(before_seq))
+        else:
+            cutoff_seq = max(0, prior_head - max(0, int(keep_recent)))
+
+        if cutoff_seq <= 0:
+            return {
+                "ok": True,
+                "archived_count": 0,
+                "cutoff_seq": cutoff_seq,
+                "archive_path": None,
+                "summary_seq": None,
+            }
+
+        conn = self._get_conn()
+        candidate_rows = conn.execute(
+            "SELECT * FROM messages WHERE seq <= ? ORDER BY seq ASC",
+            (cutoff_seq,),
+        ).fetchall()
+
+        to_compact: list[MessageRecord] = []
+        for row in candidate_rows:
+            msg = self._row_to_message(row)
+            if preserve_milestones:
+                low_text = msg.text.lower()
+                if "[done]" in low_text or "[compact]" in low_text:
+                    continue
+            to_compact.append(msg)
+
+        if not to_compact:
+            return {
+                "ok": True,
+                "archived_count": 0,
+                "cutoff_seq": cutoff_seq,
+                "archive_path": None,
+                "summary_seq": None,
+            }
+
+        now_iso, _ = _now_utc()
+        clean_summary = summary.strip() if isinstance(summary, str) else ""
+        md_lines: list[str] = [
+            f"# Compacted Swarm Board Transcript (seq <= #{cutoff_seq})",
+            "",
+            f"- Archived at: {now_iso}",
+            f"- Archived count: {len(to_compact)}",
+            f"- Preserved milestones: {bool(preserve_milestones)}",
+        ]
+        if clean_summary:
+            md_lines.append(f"- Summary: {clean_summary}")
+        md_lines.append("")
+
+        for msg in to_compact:
+            md_lines.append(
+                f"## #{msg.seq} [{msg.channel}] {msg.sender} ({msg.created_at})"
+            )
+            md_lines.append("")
+            md_lines.append(msg.text)
+            md_lines.append("")
+
+        archive_path = self.save_artifact(
+            f"compacted_up_to_{cutoff_seq}",
+            "\n".join(md_lines),
+        )
+        compacted_seqs = [m.seq for m in to_compact]
+        count = len(compacted_seqs)
+
+        with self._write_tx() as tx_conn:
+            current_max_row = tx_conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS h FROM messages"
+            ).fetchone()
+            floor_seq = max(prior_head, int(current_max_row["h"]))
+
+            placeholders = ", ".join("?" for _ in compacted_seqs)
+            tx_conn.execute(
+                f"DELETE FROM messages WHERE seq IN ({placeholders})",
+                tuple(compacted_seqs),
+            )
+
+            # Guarantee AUTOINCREMENT sequence never reuses compacted seq numbers
+            seq_tbl = tx_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+            ).fetchone()
+            if seq_tbl is not None:
+                existing_seq = tx_conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'messages'"
+                ).fetchone()
+                if existing_seq is None:
+                    tx_conn.execute(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES ('messages', ?)",
+                        (floor_seq,),
+                    )
+                elif int(existing_seq["seq"]) < floor_seq:
+                    tx_conn.execute(
+                        "UPDATE sqlite_sequence SET seq = ? WHERE name = 'messages'",
+                        (floor_seq,),
+                    )
+
+            notice_text = (
+                f"[compact] Archived {count} messages (#<= {cutoff_seq}) to {archive_path}"
+                + (f" — {clean_summary}" if clean_summary else "")
+            )
+            summary_msg = self._insert_message_in_tx(
+                tx_conn,
+                "system",
+                notice_text,
+                channel="main",
+            )
+
+        self._notify_waiters()
+        return {
+            "ok": True,
+            "archived_count": count,
+            "cutoff_seq": cutoff_seq,
+            "archive_path": archive_path,
+            "summary_seq": summary_msg.seq,
         }

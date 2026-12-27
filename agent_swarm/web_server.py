@@ -92,12 +92,36 @@ def _safe_task_graph(store: SwarmStore) -> Dict[str, Any]:
     return {"tasks": [], "edges": [], "layers": [], "counts": {}}
 
 
+def _safe_telemetry_summary(
+    store: SwarmStore,
+    worker: Optional[str] = None,
+    recent_limit: int = 30,
+) -> Dict[str, Any]:
+    fn = getattr(store, "get_telemetry_summary", None)
+    if callable(fn):
+        return dict(fn(worker=worker, recent_limit=recent_limit))
+    return {
+        "total_turns": 0,
+        "ok_turns": 0,
+        "failed_turns": 0,
+        "interrupted_turns": 0,
+        "quota_events": 0,
+        "total_duration_ms": 0,
+        "avg_duration_ms": 0.0,
+        "total_output_chars": 0,
+        "by_worker": {},
+        "by_driver": {},
+        "recent_turns": [],
+    }
+
+
 def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
     members = [_to_dict(m) for m in store.list_members(include_killed=True)]
     channels = [_to_dict(c) for c in store.list_channels(include_archived=True)]
     stall = store.detect_stall()
     timeline_items = _safe_list_timeline(store, None)
     task_graph = _safe_task_graph(store)
+    telemetry = _safe_telemetry_summary(store, worker=None, recent_limit=0)
     return {
         "title": store.get_title(),
         "db_path": str(store.db_path),
@@ -108,6 +132,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
         "stall": stall,
         "timeline_count": len(timeline_items),
         "task_counts": task_graph.get("counts", {}),
+        "total_turns": int(telemetry.get("total_turns", 0)),
         "quota_fallback": store.get_meta("quota_fallback") or "",
         "web_url": store.get_meta("web_url"),
         "runner_pid": store.get_meta("runner_pid"),
@@ -124,6 +149,7 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
         "channels": snapshot.get("channels"),
         "timeline_count": snapshot.get("timeline_count"),
         "task_counts": snapshot.get("task_counts"),
+        "total_turns": snapshot.get("total_turns"),
         "quota_fallback": snapshot.get("quota_fallback"),
         "stalled": bool(stall.get("stalled")),
         "unfinished_work": bool(stall.get("unfinished_work")),
@@ -399,6 +425,18 @@ class SwarmWebServer:
                     self._handle_get_tasks()
                     return
 
+                if route == "/api/search":
+                    self._handle_search(query)
+                    return
+
+                if route == "/api/stats":
+                    self._handle_stats(query)
+                    return
+
+                if route == "/api/export":
+                    self._handle_export_report(query)
+                    return
+
                 if route == "/api/events":
                     self._handle_events(query)
                     return
@@ -451,6 +489,10 @@ class SwarmWebServer:
 
                 if route == "/api/tasks":
                     self._handle_post_tasks()
+                    return
+
+                if route == "/api/compact":
+                    self._handle_compact_board()
                     return
 
                 if route == "/api/title":
@@ -972,6 +1014,161 @@ class SwarmWebServer:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_search(self, query: Dict[str, List[str]]) -> None:
+                q_str = ((query.get("q") or query.get("query") or [""])[0] or "").strip()
+                if not q_str:
+                    self._send_json(400, {"ok": False, "error": "Query parameter 'q' is required"})
+                    return
+
+                raw_ch = ((query.get("channel") or [""])[0] or "").strip().lstrip("#")
+                channel_arg = None if raw_ch in ("", "*") else raw_ch
+                raw_sender = ((query.get("sender") or [""])[0] or "").strip().lstrip("@")
+                sender_arg = raw_sender or None
+
+                raw_inc = ((query.get("include_artifacts") or ["1"])[0] or "1").strip().lower()
+                include_artifacts = raw_inc not in ("0", "false", "no")
+
+                try:
+                    limit = int((query.get("limit") or ["50"])[0] or "50")
+                    limit = max(1, min(500, limit))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "limit must be an integer"})
+                    return
+
+                store = server_owner.store
+                try:
+                    search_fn = getattr(store, "search_messages", None)
+                    if not callable(search_fn):
+                        self._send_json(501, {"ok": False, "error": "SwarmStore.search_messages is unavailable"})
+                        return
+                    results = list(
+                        search_fn(
+                            q_str,
+                            channel=channel_arg,
+                            sender=sender_arg,
+                            include_artifacts=include_artifacts,
+                            limit=limit,
+                        )
+                    )
+                    self._send_json(200, {"ok": True, "query": q_str, "results": results})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_stats(self, query: Dict[str, List[str]]) -> None:
+                raw_worker = ((query.get("worker") or query.get("name") or [""])[0] or "").strip().lstrip("@")
+                worker_arg = raw_worker or None
+                try:
+                    limit = int((query.get("limit") or ["30"])[0] or "30")
+                    limit = max(0, min(500, limit))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "limit must be an integer"})
+                    return
+
+                try:
+                    summary = _safe_telemetry_summary(
+                        server_owner.store,
+                        worker=worker_arg,
+                        recent_limit=limit,
+                    )
+                    payload: Dict[str, Any] = {"ok": True}
+                    payload.update(summary)
+                    self._send_json(200, payload)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_compact_board(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                tool_args: Dict[str, Any] = {"action": "compact"}
+                if body.get("before_seq") is not None and str(body.get("before_seq")).strip() != "":
+                    try:
+                        tool_args["before_seq"] = int(body["before_seq"])
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "before_seq must be an integer"})
+                        return
+
+                if body.get("keep_recent") is not None and str(body.get("keep_recent")).strip() != "":
+                    try:
+                        tool_args["keep_recent"] = int(body["keep_recent"])
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"ok": False, "error": "keep_recent must be an integer"})
+                        return
+
+                if body.get("summary") is not None:
+                    tool_args["summary"] = str(body["summary"]).strip()
+
+                if body.get("preserve_milestones") is not None:
+                    tool_args["preserve_milestones"] = bool(body["preserve_milestones"])
+
+                store = server_owner.store
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    res = dict(handler.handle_tool("swarm", tool_args))
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_export_report(self, query: Dict[str, List[str]]) -> None:
+                raw_fmt = ((query.get("format") or query.get("fmt") or ["html"])[0] or "html").strip().lower()
+                if raw_fmt not in ("html", "markdown", "md", "json"):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"Unsupported export format {raw_fmt!r}; expected html, markdown, or json"},
+                    )
+                    return
+
+                download_raw = ((query.get("download") or ["0"])[0] or "0").strip().lower()
+                is_download = download_raw in ("1", "true", "yes", "on")
+
+                try:
+                    from agent_swarm.runner import export_swarm_report
+
+                    res = dict(export_swarm_report(server_owner.store, fmt=raw_fmt))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+
+                norm_fmt = str(res.get("format") or raw_fmt).lower()
+                content = str(res.get("content") or "")
+                if norm_fmt == "html":
+                    mime_type = "text/html; charset=utf-8"
+                    ext = "html"
+                elif norm_fmt == "json":
+                    mime_type = "application/json; charset=utf-8"
+                    ext = "json"
+                else:
+                    mime_type = "text/markdown; charset=utf-8"
+                    ext = "md"
+
+                extra_headers: Dict[str, str] = {
+                    "X-Content-Type-Options": "nosniff",
+                }
+                if is_download:
+                    extra_headers["Content-Disposition"] = f'attachment; filename="swarm-report.{ext}"'
+
+                self._send_bytes(200, content.encode("utf-8"), mime_type, extra_headers=extra_headers)
 
             def _handle_post_tasks(self) -> None:
                 body = self._read_json_body()

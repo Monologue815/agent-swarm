@@ -30,6 +30,10 @@ VALID_ACTIONS = (
     "doctor",
     "config",
     "task",
+    "search",
+    "stats",
+    "compact",
+    "export",
     "model",
     "kill",
     "title",
@@ -264,6 +268,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'doctor' runs environment, driver, Codex App, SQLite WAL, and stale daemon/worker health checks (with optional self-repair); "
             "'config' initializes, validates, applies, or exports declarative swarm.toml configurations; "
             "'task' creates, lists, inspects, updates, completes, graphs, and auto-dispatches structured DAG tasks; "
+            "'search' performs full-text search across board messages and offloaded artifacts; "
+            "'stats' summarizes per-worker and per-driver turn latency, success rates, interrupts, and quota failovers; "
+            "'compact' archives older chatter messages to disk while preserving '[done]' milestones; "
+            "'export' generates a standalone shareable Markdown, JSON, or HTML run report; "
             "'model' switches a member's model/driver (recording handoff memory across drivers) and configures quota_fallback; "
             "'kill' permanently stops a worker (or numbered group) and cleans up its isolated workspace; "
             "'title' gets or sets the swarm title; "
@@ -278,7 +286,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "merge, preset, interrupt, timeline, doctor, config, task, model, kill, title, channel, or plan."
+                        "merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, export, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -448,6 +456,50 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "default": False,
                     "description": "Allow overwriting config_path on action='config' (op='init' or 'export').",
                 },
+                "query": {
+                    "type": "string",
+                    "description": "Full-text search query for action='search'.",
+                },
+                "sender": {
+                    "type": "string",
+                    "description": "Optional sender filter for action='search'.",
+                },
+                "include_artifacts": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Search offloaded .swarm/artifacts/ files in addition to board messages (action='search').",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum items to return for action='search' (default 50) or recent turns for action='stats' (default 30).",
+                },
+                "before_seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Compact messages with seq <= before_seq (action='compact').",
+                },
+                "keep_recent": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 20,
+                    "description": "Number of newest messages to keep uncompacted when before_seq is omitted (action='compact', default 20).",
+                },
+                "preserve_milestones": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Keep '[done]' and '[compact]' milestone messages visible on the board during compaction (default true).",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["markdown", "md", "json", "html"],
+                    "default": "markdown",
+                    "description": "Report output format for action='export': markdown, json, or html.",
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Optional file path on disk to write the exported report (action='export').",
+                },
                 "member": {
                     "type": "string",
                     "description": "Target member name for channel subscribe/unsubscribe (defaults to caller).",
@@ -527,6 +579,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "description": (
                         "Exact message sequence numbers to point-read (ignoring 'since' and 'limit'). "
                         "Non-existent sequence numbers are omitted."
+                    ),
+                },
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Optional full-text search query across board messages and offloaded artifacts."
                     ),
                 },
                 "channel": {
@@ -801,6 +859,14 @@ class SwarmToolHandler:
             return self._action_config(args)
         if action == "task":
             return self._action_task(args)
+        if action == "search":
+            return self._action_search(args)
+        if action == "stats":
+            return self._action_stats(args)
+        if action == "compact":
+            return self._action_compact(args)
+        if action == "export":
+            return self._action_export(args)
         if action == "model":
             return self._action_model(args)
         if action == "title":
@@ -2010,6 +2076,102 @@ class SwarmToolHandler:
 
         raise ValueError(f"Unsupported task op: {op}")
 
+    def _action_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("query") or args.get("q") or "").strip()
+        if not query:
+            raise ValueError("Parameter 'query' is required for swarm action='search'")
+        raw_channel = args.get("channel")
+        channel: Optional[str] = None
+        if raw_channel is not None and str(raw_channel).strip():
+            cleaned = str(raw_channel).strip()
+            channel = "*" if cleaned == "*" else cleaned.lstrip("#")
+        raw_sender = args.get("sender")
+        sender = (
+            str(raw_sender).strip().lstrip("@")
+            if raw_sender is not None and str(raw_sender).strip()
+            else None
+        )
+        include_artifacts = (
+            bool(args.get("include_artifacts"))
+            if "include_artifacts" in args and args.get("include_artifacts") is not None
+            else True
+        )
+        raw_limit = args.get("limit", 50)
+        limit = max(1, int(50 if raw_limit is None else raw_limit))
+
+        results = self.store.search_messages(
+            query,
+            channel=channel,
+            sender=sender,
+            include_artifacts=include_artifacts,
+            limit=limit,
+        )
+        return {
+            "ok": True,
+            "action": "search",
+            "query": query,
+            "results": results,
+            "count": len(results),
+        }
+
+    def _action_stats(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_worker = args.get("name") or args.get("worker")
+        worker = (
+            str(raw_worker).strip().lstrip("@")
+            if raw_worker is not None and str(raw_worker).strip()
+            else None
+        )
+        raw_limit = args.get("limit", 30)
+        limit = max(0, int(30 if raw_limit is None else raw_limit))
+        summary = self.store.get_telemetry_summary(worker=worker, recent_limit=limit)
+        return {
+            "ok": True,
+            "action": "stats",
+            **summary,
+        }
+
+    def _action_compact(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_before = args.get("before_seq")
+        before_seq = int(raw_before) if raw_before is not None else None
+        raw_keep = args.get("keep_recent", 20)
+        keep_recent = max(0, int(20 if raw_keep is None else raw_keep))
+        summary = str(
+            args.get("summary")
+            if args.get("summary") is not None
+            else (args.get("brief") or "")
+        )
+        preserve_milestones = (
+            bool(args.get("preserve_milestones"))
+            if "preserve_milestones" in args and args.get("preserve_milestones") is not None
+            else True
+        )
+        compacted = self.store.compact_messages(
+            before_seq=before_seq,
+            keep_recent=keep_recent,
+            summary=summary,
+            preserve_milestones=preserve_milestones,
+        )
+        resp = dict(compacted)
+        resp.setdefault("ok", True)
+        resp["action"] = "compact"
+        return resp
+
+    def _action_export(self, args: dict[str, Any]) -> dict[str, Any]:
+        from agent_swarm.runner import export_swarm_report
+
+        fmt = str(args.get("format") or args.get("fmt") or "markdown").strip().lower()
+        raw_out = args.get("output_path") or args.get("output") or args.get("path")
+        output_path: Optional[Path] = None
+        if raw_out is not None and str(raw_out).strip():
+            cand = Path(str(raw_out).strip()).expanduser()
+            output_path = cand.resolve() if cand.is_absolute() else (self.repo_root / cand).resolve()
+
+        exported = export_swarm_report(self.store, fmt=fmt, output_path=output_path)
+        resp = dict(exported)
+        resp.setdefault("ok", True)
+        resp["action"] = "export"
+        return resp
+
     def _unique_member_name(self, base_name: str) -> str:
         if self.store.get_member(base_name) is None:
             return base_name
@@ -2485,6 +2647,26 @@ class SwarmToolHandler:
         mentions_only = bool(args.get("mentions_only", False))
         limit = int(args.get("limit", 200) or 200)
         viewer = str(args.get("viewer") or "").strip() or self.caller
+
+        raw_query = args.get("query")
+        query_str = str(raw_query).strip() if raw_query is not None and str(raw_query).strip() else None
+        if query_str is not None:
+            results = self.store.search_messages(
+                query_str,
+                channel=channel,
+                limit=limit,
+            )
+            matched_messages = [
+                r["message"] for r in results if isinstance(r, dict) and r.get("message")
+            ]
+            return {
+                "ok": True,
+                "query": query_str,
+                "results": results,
+                "messages": matched_messages,
+                "count": len(results),
+                "head_seq": self.store.head_seq(),
+            }
 
         messages = self.store.read_messages(
             since=since,

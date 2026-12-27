@@ -724,6 +724,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only return messages that wake/mention the caller.",
     )
+    p_read.add_argument(
+        "--query",
+        "-q",
+        default=None,
+        help="Optional full-text search query across board messages and artifacts.",
+    )
     p_read.add_argument("--limit", type=int, default=200, help="Max messages to return.")
 
     # wait
@@ -1096,6 +1102,85 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-dispatch",
         action="store_true",
         help="Create/update task without auto-dispatching ready tasks onto the board.",
+    )
+
+    # search
+    p_search = sub.add_parser(
+        "search",
+        parents=[common],
+        help="Full-text search across board messages and offloaded artifacts.",
+    )
+    p_search.add_argument("query", help="Search query string.")
+    p_search.add_argument("--channel", "-c", default=None, help="Optional channel filter.")
+    p_search.add_argument("--sender", "-s", default=None, help="Optional sender filter.")
+    p_search.add_argument(
+        "--no-artifacts",
+        action="store_true",
+        help="Search board messages only, skipping .swarm/artifacts/ files.",
+    )
+    p_search.add_argument("--limit", type=int, default=50, help="Max search hits (default: 50).")
+
+    # stats
+    p_stats = sub.add_parser(
+        "stats",
+        parents=[common],
+        help="Show per-worker and per-driver turn telemetry statistics.",
+    )
+    p_stats.add_argument("--worker", "-w", default=None, help="Optional worker name filter.")
+    p_stats.add_argument(
+        "--recent",
+        type=int,
+        default=20,
+        help="Number of recent turn entries to include (default: 20).",
+    )
+
+    # compact
+    p_compact = sub.add_parser(
+        "compact",
+        parents=[common],
+        help="Non-destructively archive older chatter messages to disk while preserving milestones.",
+    )
+    p_compact.add_argument(
+        "--before-seq",
+        type=int,
+        default=None,
+        help="Compact messages with seq <= N (overrides --keep-recent).",
+    )
+    p_compact.add_argument(
+        "--keep-recent",
+        type=int,
+        default=20,
+        help="Number of most recent messages to retain uncompacted (default: 20).",
+    )
+    p_compact.add_argument(
+        "--summary",
+        default="",
+        help="Optional summary note appended to the [compact] milestone notice.",
+    )
+    p_compact.add_argument(
+        "--include-milestones",
+        action="store_true",
+        help="Also compact '[done]' and '[compact]' milestone messages (default preserves them).",
+    )
+
+    # export
+    p_export = sub.add_parser(
+        "export",
+        parents=[common],
+        help="Export a standalone shareable Markdown, JSON, or HTML swarm run report.",
+    )
+    p_export.add_argument(
+        "--format",
+        "-f",
+        choices=["markdown", "md", "json", "html"],
+        default="markdown",
+        help="Report format: markdown, json, or html (default: markdown).",
+    )
+    p_export.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Optional file path to write the report (prints to stdout when omitted).",
     )
 
     return parser
@@ -1575,10 +1660,24 @@ def _cmd_read(args: argparse.Namespace) -> int:
     }
     if merged_seqs is not None:
         tool_args["seqs"] = merged_seqs
+    if getattr(args, "query", None):
+        tool_args["query"] = args.query
 
     res = handler.handle_tool("read_board", tool_args)
     if args.json_output:
         _print_json(res)
+    elif res.get("query"):
+        hits = res.get("results") or []
+        if not hits:
+            print(f"(no search hits for {res['query']!r}; head=#{res['head_seq']})")
+        else:
+            for item in hits:
+                if item.get("kind") == "artifact":
+                    print(f"[artifact] {item.get('artifact_path')}: {item.get('snippet', '')}")
+                else:
+                    ch = item.get("channel") or "main"
+                    snd = item.get("sender") or "?"
+                    print(f"#{item.get('seq', '?')} [{ch}] {snd}: {item.get('snippet', '')}")
     else:
         msgs = res["messages"]
         if not msgs:
@@ -2350,6 +2449,148 @@ def _cmd_task(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_search(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {
+        "action": "search",
+        "query": args.query,
+        "include_artifacts": not bool(args.no_artifacts),
+        "limit": args.limit,
+    }
+    if args.channel:
+        tool_args["channel"] = args.channel
+    if args.sender:
+        tool_args["sender"] = args.sender
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    hits = res.get("results") or []
+    if not hits:
+        print(f"(no search hits for {args.query!r})")
+        return 0
+
+    for item in hits:
+        if item.get("kind") == "artifact":
+            print(f"[artifact] {item.get('artifact_path')}: {item.get('snippet', '')}")
+        else:
+            ch = item.get("channel") or "main"
+            snd = item.get("sender") or "?"
+            print(f"#{item.get('seq', '?')} [{ch}] {snd}: {item.get('snippet', '')}")
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {
+        "action": "stats",
+        "limit": args.recent,
+    }
+    if args.worker:
+        tool_args["name"] = args.worker
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    total = int(res.get("total_turns") or 0)
+    ok_cnt = int(res.get("ok_turns") or 0)
+    fail_cnt = int(res.get("failed_turns") or 0)
+    intr_cnt = int(res.get("interrupted_turns") or 0)
+    quota_cnt = int(res.get("quota_events") or 0)
+    avg_ms = float(res.get("avg_duration_ms") or 0.0)
+    total_chars = int(res.get("total_output_chars") or 0)
+
+    print(
+        f"Turns: {total} (ok={ok_cnt}, failed={fail_cnt}, interrupted={intr_cnt}, quota={quota_cnt}) | "
+        f"Avg Latency: {avg_ms:.1f} ms | Output: {total_chars} chars"
+    )
+    by_worker = res.get("by_worker") or {}
+    if not by_worker:
+        print("(no worker turn telemetry recorded yet)")
+        return 0
+
+    print()
+    rows: list[list[str]] = []
+    for w_name, info in sorted(by_worker.items()):
+        w_turns = int(info.get("turns", info.get("total_turns", 0)) or 0)
+        w_ok = int(info.get("ok", info.get("ok_turns", 0)) or 0)
+        w_fail = int(info.get("failed", info.get("failed_turns", 0)) or 0)
+        w_intr = int(info.get("interrupted", info.get("interrupted_turns", 0)) or 0)
+        w_quota = int(info.get("quota_events", info.get("quota_exhausted", 0)) or 0)
+        w_avg = float(info.get("avg_duration_ms", 0.0) or 0.0)
+        w_chars = int(info.get("output_chars", info.get("total_output_chars", 0)) or 0)
+        rows.append(
+            [
+                w_name,
+                str(w_turns),
+                str(w_ok),
+                str(w_fail),
+                str(w_intr),
+                str(w_quota),
+                f"{w_avg:.1f}",
+                str(w_chars),
+            ]
+        )
+    print(_format_table(["WORKER", "TURNS", "OK", "FAIL", "INTR", "QUOTA", "AVG_MS", "CHARS"], rows))
+    return 0
+
+
+def _cmd_compact(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {
+        "action": "compact",
+        "keep_recent": args.keep_recent,
+        "summary": args.summary or "",
+        "preserve_milestones": not bool(args.include_milestones),
+    }
+    if args.before_seq is not None:
+        tool_args["before_seq"] = args.before_seq
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    archived = int(res.get("archived_count") or 0)
+    cutoff = res.get("cutoff_seq", 0)
+    if archived == 0:
+        print(f"No messages eligible for compaction (cutoff <= #{cutoff}).")
+    else:
+        print(
+            f"Compacted {archived} message(s) (seq <= #{cutoff}) -> {res.get('archive_path')} "
+            f"(summary post #{res.get('summary_seq')})"
+        )
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {
+        "action": "export",
+        "format": args.format,
+    }
+    if args.output:
+        tool_args["output_path"] = args.output
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    if res.get("path"):
+        print(f"Exported {res.get('format')} report ({res.get('bytes', 0)} bytes) to {res['path']}")
+    else:
+        content = str(res.get("content") or "")
+        sys.stdout.write(content)
+        if content and not content.endswith("\n"):
+            sys.stdout.write("\n")
+    return 0
+
+
 # ----------------------------------------------------------------------
 # Entrypoint
 # ----------------------------------------------------------------------
@@ -2402,6 +2643,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         "doctor": _cmd_doctor,
         "config": _cmd_config,
         "task": _cmd_task,
+        "search": _cmd_search,
+        "stats": _cmd_stats,
+        "compact": _cmd_compact,
+        "export": _cmd_export,
     }
 
     fn = dispatch.get(args.subcommand)

@@ -22,6 +22,7 @@ from agent_swarm.protocol import (
 )
 from agent_swarm.runner import (
     SwarmRunner,
+    export_swarm_report,
     read_worker_log,
     run_environment_diagnostics,
 )
@@ -43,13 +44,13 @@ def _wait_until(predicate, timeout: float = 10.0, interval: float = 0.05) -> boo
 def _write_demo_svg(svg_path: Path) -> Path:
     svg_path.parent.mkdir(parents=True, exist_ok=True)
     svg_content = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="380" height="96" viewBox="0 0 380 96">\n'
-        '  <rect width="380" height="96" rx="12" fill="#0f172a"/>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="96" viewBox="0 0 400 96">\n'
+        '  <rect width="400" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v0.5.0</text>\n"
+        "agent-swarm v0.6.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
-        "Task DAG Auto-Unblock • swarm.toml • Doctor</text>\n"
+        "FTS5 Search • Telemetry • HTML Report • Task DAG</text>\n"
         "</svg>\n"
     )
     svg_path.write_text(svg_content, encoding="utf-8")
@@ -136,13 +137,13 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
     try:
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v0.5.0 Live Demo — Automatic Task DAG Pipeline")
+        store.set_title("Agent Swarm v0.6.0 Live Demo — Search, Telemetry & Task DAG")
         plan = {
             "goal": {
-                "title": "Two-Stage Acyclic DAG Release (t-api -> t-docs)",
+                "title": "Two-Stage Acyclic DAG Release + Full Observability",
                 "line": (
-                    "Demonstrate v0.5.0 automatic DAG dispatch & upstream unblock, external join, "
-                    "#seq point-reads, SVG timeline, swarm.toml [[tasks]] export, and Doctor."
+                    "Demonstrate automatic DAG dispatch, external join, FTS5 full-text search, "
+                    "per-worker turn telemetry, standalone HTML report export, and System Doctor."
                 ),
             },
             "threads": [
@@ -167,7 +168,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             creator="coordinator",
         )
 
-        # 3. Start Live Local Web Dashboard (SSE + Tasks/DAG + Doctor + swarm.toml + Timeline)
+        # 3. Start Live Local Web Dashboard (SSE + FTS5 Search + Telemetry + Tasks/DAG)
         try:
             web_server = SwarmWebServer(store, host="127.0.0.1", port=0)
             web_url = web_server.start_in_thread()
@@ -176,7 +177,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             web_url = f"(localhost bind skipped: {exc})"
 
         print("=" * 76)
-        print("AGENT SWARM v0.5.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v0.6.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -184,7 +185,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print(f"Live Web UI      : {web_url}")
         print("-" * 76)
 
-        # 4. Register Roster (waiting cleanly for DAG dispatcher!)
+        # 4. Register Roster (waiting cleanly for DAG dispatcher)
         store.add_member(
             "backend",
             brief="Core service author on #core",
@@ -236,7 +237,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         t2 = store.create_task(
             task_id="t-docs",
             title="Generate verified release notes after t-api completes",
-            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.5.0\\n",
+            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v0.6.0\\n",
             assignee="docs",
             verifier="verifier",
             channel="main",
@@ -265,8 +266,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         )
         reviewer_thread.start()
 
-        # 6. Start SwarmRunner — automatically dispatches t-api, syncs reviewer's [done] [task:t-api],
-        #    auto-unblocks & dispatches t-docs, and syncs verifier's [done] [task:t-docs]!
+        # 6. Start SwarmRunner — auto-dispatches DAG stages and records per-turn telemetry!
         runner = SwarmRunner(
             store,
             repo_root=demo_dir,
@@ -299,7 +299,6 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
                 f"Timed out waiting for 2-stage DAG completion: {[t.to_dict() for t in store.list_tasks()]}"
             )
 
-        # Verify written artifacts exist across both DAG stages
         for expected_rel in ("src/service.py", "RELEASE_NOTES.md", "assets/qa_status_badge.svg"):
             if not (demo_dir / expected_rel).exists():
                 raise RuntimeError(f"Expected demo artifact {expected_rel} was not created.")
@@ -312,10 +311,10 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channel="main",
         )
 
-        # 7. Render Task DAG Graph, Roster, Transcript, #seq Point-Read, Timeline, Logs,
-        #    Declarative swarm.toml (with [[tasks]]), and System Doctor Diagnostics
+        # 7. Render Task DAG, Roster, Transcript, #seq Point-Read, FTS5 Search,
+        #    Turn Telemetry, Standalone HTML Export, Timeline, swarm.toml & Doctor
         dag_graph = store.build_task_graph()
-        print("\nTASK DAG PIPELINE (v0.5.0 build_task_graph — auto-unblocked & completed):")
+        print("\nTASK DAG PIPELINE (build_task_graph — auto-unblocked & completed):")
         task_map = {t["id"]: t for t in dag_graph.get("tasks", [])}
         for layer_idx, layer_ids in enumerate(dag_graph.get("layers", [])):
             parts: List[str] = []
@@ -329,17 +328,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             print(f"  Layer {layer_idx}: " + "; ".join(parts))
 
         channels = store.list_channels(include_archived=False)
-        print("\nROSTER STATUS:")
-        print(f"  {'NAME':<12} {'STATUS':<10} {'MODE':<10} {'DRIVER':<10} {'SEEN':<6} CHANNELS")
-        print(f"  {'-' * 12} {'-' * 10} {'-' * 10} {'-' * 10} {'-' * 6} {'-' * 16}")
         active_members = store.list_members(include_killed=False)
-        for m in active_members:
-            ch_list = ",".join(m.channels) if m.channels else "main"
-            print(
-                f"  {m.name:<12} {m.status:<10} {m.mode:<10} "
-                f"{m.driver:<10} #{m.last_seen_seq:<5} {ch_list}"
-            )
-
         print("\nBOARD TRANSCRIPT:")
         all_messages = store.read_messages(since=0, channel="*", limit=500)
         for msg in all_messages:
@@ -359,25 +348,51 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             first_line = msg.text.splitlines()[0] if msg.text else ""
             print(f"  #{msg.seq:<3} [{msg.channel:<4}] {msg.sender:<12}: {first_line}")
 
+        # v0.6.0: Full-Text Search across Messages & Artifacts
+        search_hits = store.search_messages("SERVICE_STATUS", include_artifacts=True)
+        if not search_hits:
+            raise RuntimeError("Expected search_messages('SERVICE_STATUS') to return hits.")
+        print(f"\nFULL-TEXT SEARCH (v0.6.0 search_messages('SERVICE_STATUS') -> {len(search_hits)} hit(s)):")
+        for hit in search_hits[:3]:
+            print(
+                f"  [{hit.get('kind')}] #{hit.get('seq')} @{hit.get('sender')} "
+                f"on #{hit.get('channel')}: {str(hit.get('snippet', '')).splitlines()[0][:90]}"
+            )
+
+        # v0.6.0: Per-Worker Turn Telemetry
+        telemetry = store.get_telemetry_summary()
+        if int(telemetry.get("total_turns", 0)) < 3:
+            raise RuntimeError(f"Expected >=3 recorded worker turns in telemetry, got: {telemetry}")
+        print("\nWORKER TURN TELEMETRY (v0.6.0 get_telemetry_summary):")
+        print(
+            f"  Total Turns={telemetry['total_turns']} | OK={telemetry['ok_turns']} | "
+            f"Avg Latency={telemetry['avg_duration_ms']:.1f}ms | Output={telemetry['total_output_chars']} chars"
+        )
+        for w_name, w_stats in sorted(telemetry.get("by_worker", {}).items()):
+            print(
+                f"    @{w_name:<10} turns={w_stats.get('total_turns', w_stats.get('turns', 0))} "
+                f"ok={w_stats.get('ok_turns', 0)} avg_ms={w_stats.get('avg_duration_ms', 0):.1f}"
+            )
+
+        # v0.6.0: Shareable Single-File HTML Run Report Export
+        report_file = demo_dir / "reports" / "swarm-report.html"
+        exported = export_swarm_report(store, fmt="html", output_path=report_file)
+        if not exported.get("ok") or not report_file.is_file() or "<html" not in exported.get("content", "").lower():
+            raise RuntimeError(f"HTML report export failed: {exported}")
+        print(
+            f"\nSTANDALONE HTML REPORT (v0.6.0 export_swarm_report): "
+            f"{exported['path']} ({exported['bytes']} bytes)"
+        )
+
         timeline_items = store.list_timeline_items()
         if not timeline_items or not any(item.get("kind") == "screenshot" for item in timeline_items):
             raise RuntimeError(f"Expected screenshot item in timeline, got: {timeline_items}")
-        print("\nVISUAL SCREENSHOT & ARTIFACT TIMELINE (list_timeline_items):")
-        for item in timeline_items:
-            print(
-                f"  #{item['seq']}[{item['index']}] ({item['kind']}) "
-                f"@{item['sender']} on #{item['channel']}: {item['path']} — {item['caption']!r}"
-            )
 
-        print("\nWORKER LIVE LOG PREVIEW (read_worker_log):")
         backend_log = read_worker_log(db_path, "backend", tail_lines=20)
         if not backend_log.get("exists") or not str(backend_log.get("content", "")).strip():
             raise RuntimeError(f"Expected captured turn log for 'backend', got: {backend_log}")
-        print(f"  Log File : {backend_log['log_path']} ({backend_log['lines']} line(s))")
-        for log_line in str(backend_log["content"]).strip().splitlines()[:4]:
-            print(f"    {log_line}")
 
-        # Declarative `swarm.toml` Export & Round-Trip Validation (including v0.5.0 [[tasks]])
+        # Declarative `swarm.toml` Export & Round-Trip Validation (including [[tasks]])
         export_cfg = {
             "title": store.get_title(),
             "quota_fallback": store.get_meta("quota_fallback") or "claude,gemini",
@@ -416,11 +431,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         parsed_roundtrip = parse_swarm_config_text(toml_snapshot)
         if len(parsed_roundtrip.get("tasks", [])) != 2:
             raise RuntimeError(f"Expected 2 [[tasks]] in swarm.toml round-trip, got: {parsed_roundtrip}")
-        print("\nDECLARATIVE CONFIG SNAPSHOT (v0.5.0 swarm.toml with [[tasks]] round-trip OK):")
-        for toml_line in toml_snapshot.strip().splitlines()[-12:]:
-            print(f"    {toml_line}")
 
-        # System Doctor Diagnostics
         diag = run_environment_diagnostics(
             store=store,
             repo_root=demo_dir,
@@ -429,15 +440,11 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         )
         if not diag.get("ok") or not diag.get("store_health", {}).get("ok"):
             raise RuntimeError(f"Environment diagnostics reported error: {diag}")
-        print("\nSYSTEM DOCTOR DIAGNOSTICS (run_environment_diagnostics):")
-        for chk in diag.get("checks", []):
-            badge = str(chk.get("status", "ok")).upper()
-            print(f"  [{badge:<4}] {chk.get('id', ''):<14}: {chk.get('summary', '')}")
 
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages, 2/2 DAG tasks done, "
-            f"{len(timeline_items)} timeline item(s), swarm.toml & doctor verified, 0 errors)."
+            f"{telemetry['total_turns']} telemetry turns, HTML report & FTS5 search verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:
@@ -460,7 +467,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run a self-contained Agent Swarm v0.5.0 showcase (2-stage Task DAG, swarm.toml, doctor, web UI)."
+        description="Run a self-contained Agent Swarm v0.6.0 showcase (FTS5 search, telemetry, HTML export, Task DAG)."
     )
     parser.add_argument(
         "--dir",

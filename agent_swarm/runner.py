@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import html
+import json
 import os
 import re
 import shutil
@@ -13,6 +15,7 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
@@ -661,6 +664,8 @@ class SwarmRunner:
     ) -> None:
         max_unread_seq = unread[-1].seq if unread else member.last_seen_seq
         pre_head_seq = self.store.head_seq()
+        active_driver = member.driver
+        active_model = member.model
         warm_context, fork_session_id, has_handoff = self._prepare_warm_context(member)
 
         def _on_proc_start(proc: subprocess.Popen[Any]) -> None:
@@ -671,6 +676,7 @@ class SwarmRunner:
             except Exception:
                 pass
 
+        t0 = time.monotonic()
         try:
             if bool(self.store.get_meta(f"interrupt:{member.name}")):
                 result = AdapterResult(
@@ -681,7 +687,7 @@ class SwarmRunner:
                     returncode=130,
                 )
             else:
-                adapter = get_adapter(member.driver)
+                adapter = get_adapter(active_driver)
                 result = adapter.run(
                     member,
                     unread,
@@ -705,6 +711,24 @@ class SwarmRunner:
             with self._lock:
                 self._active_procs.pop(member.name, None)
 
+        duration_ms = max(0, int((time.monotonic() - t0) * 1000))
+        was_interrupted = bool(self.store.get_meta(f"interrupt:{member.name}"))
+
+        if hasattr(self.store, "record_turn_telemetry"):
+            self.store.record_turn_telemetry(
+                worker=member.name,
+                driver=active_driver,
+                model=active_model,
+                ok=bool(result.ok and not was_interrupted),
+                interrupted=was_interrupted,
+                quota_exhausted=bool(result.quota_exhausted),
+                duration_ms=duration_ms,
+                unread_count=len(unread),
+                output_chars=len(result.output or ""),
+                max_seq=max_unread_seq,
+                error="interrupted" if was_interrupted else result.error,
+            )
+
         current = self.store.get_member(member.name)
         was_killed = current is not None and current.status == "killed"
         next_status = "killed" if was_killed else "waiting"
@@ -720,7 +744,7 @@ class SwarmRunner:
         )
 
         # 1. Soft-interrupted turn: clear interrupt marker, advance past interrupted batch without posting [error]
-        if bool(self.store.get_meta(f"interrupt:{member.name}")):
+        if was_interrupted:
             self.store.set_meta(f"interrupt:{member.name}", None)
             self.store.update_member(
                 member.name,
@@ -1154,6 +1178,7 @@ class CoordinatorSupervisor:
                 updated_at="",
             )
             adapter = get_adapter(self.driver)
+            t0 = time.monotonic()
             res = adapter.run(
                 coord_member,
                 unread,
@@ -1161,6 +1186,21 @@ class CoordinatorSupervisor:
                 repo_root=self.repo_root,
                 warm_context=self._build_coordinator_context(),
             )
+            duration_ms = max(0, int((time.monotonic() - t0) * 1000))
+            if hasattr(self.store, "record_turn_telemetry"):
+                self.store.record_turn_telemetry(
+                    worker="coordinator",
+                    driver=self.driver,
+                    model=self.model,
+                    ok=bool(res.ok),
+                    interrupted=False,
+                    quota_exhausted=bool(res.quota_exhausted),
+                    duration_ms=duration_ms,
+                    unread_count=len(unread),
+                    output_chars=len(res.output or ""),
+                    max_seq=max_seq,
+                    error=res.error,
+                )
             ok = res.ok
             output = res.output
             error = res.error
@@ -1231,6 +1271,471 @@ class CoordinatorSupervisor:
                 timeout=wait_window,
                 poll_interval=min(0.05, self.poll_interval),
             )
+
+
+def _format_escaped_html_message(raw_text: str) -> str:
+    """Strictly HTML-escapes message text first, then decorates safe alphanumeric swarm badges."""
+    escaped = html.escape(raw_text or "", quote=True)
+    escaped = re.sub(r"\[done\]", '<span class="badge badge-done">[done]</span>', escaped, flags=re.IGNORECASE)
+    escaped = re.sub(r"\[error\]", '<span class="badge badge-err">[error]</span>', escaped, flags=re.IGNORECASE)
+    escaped = re.sub(r"\[stall\]", '<span class="badge badge-warn">[stall]</span>', escaped, flags=re.IGNORECASE)
+    escaped = re.sub(r"\[steer\]", '<span class="badge badge-steer">[steer]</span>', escaped, flags=re.IGNORECASE)
+    escaped = re.sub(r"\[compact\]", '<span class="badge badge-neutral">[compact]</span>', escaped, flags=re.IGNORECASE)
+    escaped = re.sub(
+        r"\[quota(?:-failover)?\]",
+        r'<span class="badge badge-warn">\g<0></span>',
+        escaped,
+        flags=re.IGNORECASE,
+    )
+    escaped = re.sub(
+        r"\[task:([a-z0-9][a-z0-9_-]{0,31})\]",
+        r'<span class="badge badge-task">[task:\1]</span>',
+        escaped,
+        flags=re.IGNORECASE,
+    )
+    escaped = re.sub(
+        r"(?<![A-Za-z0-9_@])@([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])",
+        r'<span class="mention">@\1</span>',
+        escaped,
+    )
+    escaped = re.sub(
+        r"(?<![A-Za-z0-9_#])#(\d+)\b",
+        r'<a class="seq-link" href="#msg-\1">#\1</a>',
+        escaped,
+    )
+    return escaped
+
+
+def _render_markdown_report(snapshot: Dict[str, Any]) -> str:
+    title = str(snapshot.get("title") or "Agent Swarm")
+    telemetry = snapshot.get("telemetry") or {}
+    members = snapshot.get("members") or []
+    tasks_graph = snapshot.get("tasks") or {}
+    tasks_list = tasks_graph.get("tasks") or []
+    timeline = snapshot.get("timeline") or []
+    messages = snapshot.get("messages") or []
+    plan = snapshot.get("plan")
+
+    lines: List[str] = [
+        f"# Swarm Run Report: {title}",
+        "",
+        f"- **Generated At**: `{snapshot.get('generated_at', '')}`",
+        f"- **Head Seq**: `#{snapshot.get('head_seq', 0)}`",
+        f"- **Messages**: `{len(messages)}`",
+        f"- **Workers**: `{len(members)}`",
+        f"- **Total Turns**: `{telemetry.get('total_turns', 0)}` "
+        f"(ok: `{telemetry.get('ok_turns', 0)}`, failed: `{telemetry.get('failed_turns', 0)}`, "
+        f"interrupted: `{telemetry.get('interrupted_turns', 0)}`, quota: `{telemetry.get('quota_events', 0)}`)",
+        f"- **Avg Turn Latency**: `{float(telemetry.get('avg_duration_ms', 0.0)):.1f} ms`",
+        "",
+        "## Goal & Plan",
+    ]
+    if isinstance(plan, dict) and plan:
+        if plan.get("goal"):
+            lines.append(f"**Goal**: {plan['goal']}")
+        threads = plan.get("threads") or []
+        if threads:
+            lines.append("")
+            for th in threads:
+                if isinstance(th, dict):
+                    lines.append(f"- **{th.get('name') or th.get('id') or 'thread'}**: {th.get('goal') or th.get('summary') or ''}")
+                else:
+                    lines.append(f"- {th}")
+    else:
+        lines.append("_No structured plan recorded._")
+
+    lines.extend(
+        [
+            "",
+            "## Turn Telemetry by Worker",
+            "| Worker | Turns | OK | Failed | Interrupted | Quota | Avg (ms) | Output Chars |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    by_worker = telemetry.get("by_worker") or {}
+    if by_worker:
+        for w_name, stats in sorted(by_worker.items()):
+            lines.append(
+                f"| `@{w_name}` | {stats.get('turns', stats.get('total_turns', 0))} | "
+                f"{stats.get('ok_turns', 0)} | {stats.get('failed_turns', 0)} | "
+                f"{stats.get('interrupted_turns', 0)} | {stats.get('quota_events', 0)} | "
+                f"{float(stats.get('avg_duration_ms', 0.0)):.1f} | {stats.get('total_output_chars', stats.get('output_chars', 0))} |"
+            )
+    else:
+        lines.append("| _(none)_ | 0 | 0 | 0 | 0 | 0 | 0.0 | 0 |")
+
+    lines.extend(
+        [
+            "",
+            "## Swarm Roster",
+            "| Name | Status | Mode | Driver | Model | Workspace | Last Seen Seq |",
+            "| --- | --- | --- | --- | --- | --- | ---: |",
+        ]
+    )
+    if members:
+        for m in members:
+            lines.append(
+                f"| `@{m.get('name', '')}` | `{m.get('status', '')}` | `{m.get('mode', '')}` | "
+                f"`{m.get('driver', '')}` | `{m.get('model') or '-'}` | `{m.get('workspace_mode', '')}` | "
+                f"#{m.get('last_seen_seq', 0)} |"
+            )
+    else:
+        lines.append("| _(empty)_ | - | - | - | - | - | #0 |")
+
+    if tasks_list:
+        lines.extend(
+            [
+                "",
+                "## Task DAG Pipeline",
+                "| Task ID | Status | Assignee | Verifier | Depends On | Result Seq | Title |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for t in tasks_list:
+            deps = ", ".join(t.get("depends_on") or []) or "-"
+            r_seq = f"#{t['result_seq']}" if t.get("result_seq") is not None else "-"
+            lines.append(
+                f"| `{t.get('id', '')}` | `{t.get('status', '')}` | `{t.get('assignee') or '-'}` | "
+                f"`{t.get('verifier') or '-'}` | `{deps}` | {r_seq} | {t.get('title', '')} |"
+            )
+
+    if timeline:
+        lines.extend(["", "## Visual & Artifact Timeline"])
+        for item in timeline:
+            cap = f" — {item['caption']}" if item.get("caption") else ""
+            lines.append(
+                f"- **#{item.get('seq')}** (`@{item.get('sender')}`, `{item.get('kind')}`): `{item.get('path')}`{cap}"
+            )
+
+    lines.extend(["", "## Chronological Board Transcript"])
+    if messages:
+        for msg in messages:
+            lines.extend(
+                [
+                    "",
+                    f"### #{msg.get('seq')} [#{msg.get('channel')}] @{msg.get('sender')} ({msg.get('created_at', '')})",
+                    "",
+                    str(msg.get("text") or ""),
+                ]
+            )
+    else:
+        lines.append("\n_No messages recorded._")
+
+    return "\n".join(lines) + "\n"
+
+
+def _render_html_report(snapshot: Dict[str, Any]) -> str:
+    esc = lambda v: html.escape(str(v if v is not None else ""), quote=True)
+    title_e = esc(snapshot.get("title") or "Agent Swarm")
+    gen_e = esc(snapshot.get("generated_at") or "")
+    head_seq = int(snapshot.get("head_seq") or 0)
+    telemetry = snapshot.get("telemetry") or {}
+    members = snapshot.get("members") or []
+    channels = snapshot.get("channels") or []
+    tasks_list = (snapshot.get("tasks") or {}).get("tasks") or []
+    timeline = snapshot.get("timeline") or []
+    messages = snapshot.get("messages") or []
+    plan = snapshot.get("plan")
+
+    total_turns = int(telemetry.get("total_turns") or 0)
+    ok_turns = int(telemetry.get("ok_turns") or 0)
+    success_rate = f"{(100.0 * ok_turns / total_turns):.0f}%" if total_turns > 0 else "N/A"
+    avg_ms = f"{float(telemetry.get('avg_duration_ms') or 0.0):.1f} ms"
+    total_chars = int(telemetry.get("total_output_chars") or 0)
+    intr_quota = f"{int(telemetry.get('interrupted_turns') or 0)} / {int(telemetry.get('quota_events') or 0)}"
+
+    channel_buttons = ['<button class="ch-btn active" data-ch="*">All Channels</button>']
+    seen_ch = set()
+    for ch in channels:
+        ch_name = str(ch.get("name") or "")
+        if ch_name and ch_name not in seen_ch:
+            seen_ch.add(ch_name)
+            ch_e = esc(ch_name)
+            channel_buttons.append(f'<button class="ch-btn" data-ch="{ch_e}">#{ch_e}</button>')
+
+    roster_rows: List[str] = []
+    for m in members:
+        roster_rows.append(
+            "<tr>"
+            f"<td><code>@{esc(m.get('name'))}</code></td>"
+            f"<td><span class=\"pill\">{esc(m.get('status'))}</span></td>"
+            f"<td>{esc(m.get('mode'))}</td>"
+            f"<td><code>{esc(m.get('driver'))}</code></td>"
+            f"<td><code>{esc(m.get('model') or '-')}</code></td>"
+            f"<td>{esc(m.get('workspace_mode'))}</td>"
+            f"<td>#{int(m.get('last_seen_seq') or 0)}</td>"
+            "</tr>"
+        )
+    roster_html = "".join(roster_rows) or '<tr><td colspan="7" class="muted">No members registered.</td></tr>'
+
+    task_rows: List[str] = []
+    for t in tasks_list:
+        deps_e = esc(", ".join(t.get("depends_on") or []) or "-")
+        rseq = f'<a class="seq-link" href="#msg-{int(t["result_seq"])}">#{int(t["result_seq"])}</a>' if t.get("result_seq") is not None else "-"
+        task_rows.append(
+            "<tr>"
+            f"<td><code>{esc(t.get('id'))}</code></td>"
+            f"<td><span class=\"pill\">{esc(t.get('status'))}</span></td>"
+            f"<td><code>{esc(t.get('assignee') or '-')}</code></td>"
+            f"<td><code>{esc(t.get('verifier') or '-')}</code></td>"
+            f"<td><code>{deps_e}</code></td>"
+            f"<td>{rseq}</td>"
+            f"<td>{esc(t.get('title'))}</td>"
+            "</tr>"
+        )
+    tasks_section = ""
+    if task_rows:
+        tasks_section = (
+            '<section class="card"><h2>Task DAG Pipeline</h2>'
+            '<div class="table-wrap"><table><thead><tr>'
+            "<th>ID</th><th>Status</th><th>Assignee</th><th>Verifier</th><th>Depends On</th><th>Result</th><th>Title</th>"
+            f"</tr></thead><tbody>{''.join(task_rows)}</tbody></table></div></section>"
+        )
+
+    timeline_rows: List[str] = []
+    for item in timeline:
+        seq_i = int(item.get("seq") or 0)
+        timeline_rows.append(
+            "<li>"
+            f'<a class="seq-link" href="#msg-{seq_i}">#{seq_i}</a> '
+            f'<span class="pill">{esc(item.get("kind"))}</span> '
+            f"<code>@{esc(item.get('sender'))}</code> — "
+            f"<code>{esc(item.get('path'))}</code>"
+            + (f" ({esc(item.get('caption'))})" if item.get("caption") else "")
+            + "</li>"
+        )
+    timeline_section = (
+        f'<section class="card"><h2>Visual &amp; Artifact Timeline</h2><ul>{"".join(timeline_rows)}</ul></section>'
+        if timeline_rows
+        else ""
+    )
+
+    plan_html = ""
+    if isinstance(plan, dict) and plan.get("goal"):
+        plan_html = f'<section class="card"><h2>Plan &amp; Goal</h2><p>{esc(plan.get("goal"))}</p></section>'
+
+    msg_cards: List[str] = []
+    for msg in messages:
+        seq_i = int(msg.get("seq") or 0)
+        ch_e = esc(msg.get("channel") or "main")
+        sender_e = esc(msg.get("sender") or "unknown")
+        ts_e = esc(msg.get("created_at") or "")
+        body_html = _format_escaped_html_message(str(msg.get("text") or ""))
+        msg_cards.append(
+            f'<article class="msg-card" id="msg-{seq_i}" data-channel="{ch_e}">'
+            '<header class="msg-head">'
+            f'<a class="seq-chip" href="#msg-{seq_i}">#{seq_i}</a>'
+            f'<span class="ch-chip">#{ch_e}</span>'
+            f'<strong class="sender">@{sender_e}</strong>'
+            f'<time class="ts">{ts_e}</time>'
+            "</header>"
+            f'<pre class="msg-body">{body_html}</pre>'
+            "</article>"
+        )
+    messages_html = "".join(msg_cards) or '<p class="muted">No messages recorded.</p>'
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title_e} — Agent Swarm Report</title>
+<style>
+:root {{
+  color-scheme: light dark;
+  --bg: #f8fafc; --surface: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b;
+  --accent: #2563eb; --accent-bg: #eff6ff; --done-bg: #dcfce7; --done-fg: #166534;
+  --err-bg: #fee2e2; --err-fg: #991b1b; --warn-bg: #fef3c7; --warn-fg: #92400e;
+  --task-bg: #ede9fe; --task-fg: #5b21b6;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #0b1120; --surface: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8;
+    --accent: #60a5fa; --accent-bg: #1e293b; --done-bg: #064e3b; --done-fg: #6ee7b7;
+    --err-bg: #7f1d1d; --err-fg: #fca5a5; --warn-bg: #78350f; --warn-fg: #fcd34d;
+    --task-bg: #3b0764; --task-fg: #d8b4fe;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }}
+.container {{ max-width: 1120px; margin: 0 auto; padding: 24px 16px 64px; }}
+.hero {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 20px; }}
+.hero h1 {{ margin: 0; font-size: 1.55rem; }}
+.muted {{ color: var(--muted); font-size: 0.88rem; }}
+.kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }}
+.kpi {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }}
+.kpi .label {{ color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }}
+.kpi .val {{ font-size: 1.35rem; font-weight: 700; margin-top: 4px; }}
+.card {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 18px; }}
+.card h2 {{ margin: 0 0 12px; font-size: 1.08rem; }}
+.table-wrap {{ overflow-x: auto; }}
+table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
+th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }}
+th {{ color: var(--muted); font-weight: 600; }}
+.pill {{ display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--accent-bg); color: var(--accent); font-size: 0.78rem; font-weight: 600; }}
+.toolbar {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }}
+.search-input {{ flex: 1 1 240px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 0.9rem; }}
+.ch-btn {{ padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--text); cursor: pointer; font-size: 0.82rem; }}
+.ch-btn.active {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
+.msg-card {{ border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: var(--bg); }}
+.msg-head {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.84rem; margin-bottom: 6px; }}
+.seq-chip, .seq-link {{ color: var(--accent); font-weight: 700; text-decoration: none; }}
+.ch-chip {{ color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
+.ts {{ color: var(--muted); margin-left: auto; font-size: 0.78rem; }}
+.msg-body {{ margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }}
+.mention {{ background: var(--accent-bg); color: var(--accent); padding: 1px 5px; border-radius: 4px; font-weight: 600; }}
+.badge {{ padding: 1px 6px; border-radius: 4px; font-weight: 700; font-size: 0.78rem; }}
+.badge-done {{ background: var(--done-bg); color: var(--done-fg); }}
+.badge-err {{ background: var(--err-bg); color: var(--err-fg); }}
+.badge-warn, .badge-steer, .badge-neutral {{ background: var(--warn-bg); color: var(--warn-fg); }}
+.badge-task {{ background: var(--task-bg); color: var(--task-fg); }}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="hero">
+    <h1>{title_e}</h1>
+    <div class="muted">Generated {gen_e} &bull; Head #{head_seq} &bull; {len(messages)} messages</div>
+  </div>
+  <div class="kpis">
+    <div class="kpi"><div class="label">Total Turns</div><div class="val">{total_turns}</div></div>
+    <div class="kpi"><div class="label">Success Rate</div><div class="val">{success_rate}</div></div>
+    <div class="kpi"><div class="label">Avg Turn Latency</div><div class="val">{avg_ms}</div></div>
+    <div class="kpi"><div class="label">Output Volume</div><div class="val">{total_chars} chars</div></div>
+    <div class="kpi"><div class="label">Interrupt / Quota</div><div class="val">{intr_quota}</div></div>
+  </div>
+  {plan_html}
+  <section class="card">
+    <h2>Swarm Roster ({len(members)})</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Agent</th><th>Status</th><th>Mode</th><th>Driver</th><th>Model</th><th>Workspace</th><th>Last Seq</th></tr></thead>
+        <tbody>{roster_html}</tbody>
+      </table>
+    </div>
+  </section>
+  {tasks_section}
+  {timeline_section}
+  <section class="card">
+    <h2>Board Transcript ({len(messages)})</h2>
+    <div class="toolbar">
+      <input id="filterInput" class="search-input" type="search" placeholder="Filter messages by text, @agent, or [task:id]...">
+      {"".join(channel_buttons)}
+    </div>
+    <div id="msgList">{messages_html}</div>
+  </section>
+</div>
+<script>
+(function() {{
+  var activeCh = "*";
+  var input = document.getElementById("filterInput");
+  var btns = document.querySelectorAll(".ch-btn");
+  var cards = document.querySelectorAll(".msg-card");
+  function applyFilter() {{
+    var q = (input && input.value ? input.value : "").toLowerCase();
+    for (var i = 0; i < cards.length; i++) {{
+      var c = cards[i];
+      var chOk = (activeCh === "*" || c.getAttribute("data-channel") === activeCh);
+      var txtOk = (!q || (c.textContent || "").toLowerCase().indexOf(q) !== -1);
+      c.style.display = (chOk && txtOk) ? "" : "none";
+    }}
+  }}
+  if (input) input.addEventListener("input", applyFilter);
+  for (var j = 0; j < btns.length; j++) {{
+    btns[j].addEventListener("click", function() {{
+      for (var k = 0; k < btns.length; k++) btns[k].classList.remove("active");
+      this.classList.add("active");
+      activeCh = this.getAttribute("data-ch") || "*";
+      applyFilter();
+    }});
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+def export_swarm_report(
+    store: SwarmStore,
+    fmt: str = "markdown",
+    *,
+    output_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Exports a self-contained Swarm run snapshot in 'markdown', 'json', or 'html' format."""
+    raw_fmt = (fmt or "markdown").strip().lower()
+    if raw_fmt == "md":
+        normalized_fmt = "markdown"
+    elif raw_fmt in ("markdown", "json", "html"):
+        normalized_fmt = raw_fmt
+    else:
+        raise ValueError(
+            f"Unsupported export format {fmt!r}; expected 'markdown', 'json', or 'html'."
+        )
+
+    tasks_graph = (
+        store.build_task_graph()
+        if hasattr(store, "build_task_graph")
+        else {"tasks": [], "edges": [], "layers": [], "counts": {}}
+    )
+    timeline = (
+        store.list_timeline_items()
+        if hasattr(store, "list_timeline_items")
+        else []
+    )
+    telemetry = (
+        store.get_telemetry_summary(recent_limit=100)
+        if hasattr(store, "get_telemetry_summary")
+        else {
+            "total_turns": 0,
+            "ok_turns": 0,
+            "failed_turns": 0,
+            "interrupted_turns": 0,
+            "quota_events": 0,
+            "total_duration_ms": 0,
+            "avg_duration_ms": 0.0,
+            "total_output_chars": 0,
+            "by_worker": {},
+            "by_driver": {},
+            "recent_turns": [],
+        }
+    )
+
+    snapshot: Dict[str, Any] = {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "title": store.get_title() or "Agent Swarm",
+        "db_path": str(store.db_path),
+        "head_seq": store.head_seq(),
+        "plan": store.get_plan(),
+        "members": [m.to_dict() for m in store.list_members(include_killed=True)],
+        "channels": [c.to_dict() for c in store.list_channels(include_archived=True)],
+        "tasks": tasks_graph,
+        "timeline": timeline,
+        "telemetry": telemetry,
+        "messages": [m.to_dict() for m in store.read_messages(since=0, channel="*", limit=10000)],
+    }
+
+    if normalized_fmt == "json":
+        content = json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n"
+    elif normalized_fmt == "markdown":
+        content = _render_markdown_report(snapshot)
+    else:
+        content = _render_html_report(snapshot)
+
+    resolved_path: Optional[str] = None
+    if output_path is not None and str(output_path).strip():
+        out_p = Path(output_path).expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(content, encoding="utf-8")
+        resolved_path = str(out_p)
+
+    return {
+        "ok": True,
+        "format": normalized_fmt,
+        "path": resolved_path,
+        "bytes": len(content.encode("utf-8")),
+        "content": content,
+    }
 
 
 def ensure_runner_daemon(

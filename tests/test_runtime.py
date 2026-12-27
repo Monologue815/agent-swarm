@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -24,6 +25,7 @@ from agent_swarm.adapters import (
 from agent_swarm.runner import (
     CoordinatorSupervisor,
     SwarmRunner,
+    export_swarm_report,
     interrupt_member_process,
     read_worker_log,
     run_environment_diagnostics,
@@ -817,6 +819,92 @@ class TestAdaptersAndRunner(unittest.TestCase):
         self.assertTrue(saw_review_stage, "Expected t-2 to pass through 'review' when w2 hands off to @qa")
         self.assertEqual(final_t2.status, "done")
         self.assertIsNotNone(final_t2.result_seq)
+
+    def test_v060_runner_turn_telemetry_and_standalone_report_exporter(self) -> None:
+        # 1. Verify SwarmRunner records telemetry across ok, interrupted, and quota_exhausted turns
+        self.store.add_member("tel-ok", brief="Quick mock turn", mode="spawn", driver="mock", workspace_path=str(self.root))
+        runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05)
+        runner.tick_once()
+
+        # Interrupted turn (using MockAdapter interruptible sleep:3.0)
+        runner.start_in_thread()
+        try:
+            self.store.add_member(
+                "tel-intr",
+                brief="sleep:3.0 long mock turn",
+                mode="spawn",
+                driver="mock",
+                workspace_path=str(self.root),
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                m = self.store.get_member("tel-intr")
+                if m is not None and m.status == "working":
+                    break
+                time.sleep(0.03)
+            interrupt_member_process(self.store, "tel-intr", grace_seconds=0.3)
+            wait_idle = time.monotonic() + 3.0
+            while time.monotonic() < wait_idle:
+                m = self.store.get_member("tel-intr")
+                if m is not None and m.status == "waiting":
+                    break
+                time.sleep(0.04)
+        finally:
+            runner.stop()
+
+        # Quota-exhausted turn
+        quota_cli = self._make_fake_cli(
+            "tel_quota_codex.py",
+            "import sys; sys.stderr.write('Error 429: insufficient_quota\\n'); sys.exit(1)\n",
+        )
+        old_codex = os.environ.get("SWARM_CODEX_CMD")
+        try:
+            os.environ["SWARM_CODEX_CMD"] = str(quota_cli)
+            self.store.add_member(
+                "tel-quota",
+                brief="Hit 429",
+                mode="spawn",
+                driver="codex",
+                workspace_path=str(self.root),
+            )
+            runner.tick_once()
+        finally:
+            if old_codex is None:
+                os.environ.pop("SWARM_CODEX_CMD", None)
+            else:
+                os.environ["SWARM_CODEX_CMD"] = old_codex
+
+        tel = self.store.get_telemetry_summary()
+        self.assertGreaterEqual(tel["total_turns"], 3)
+        self.assertGreaterEqual(tel["ok_turns"], 1)
+        self.assertGreaterEqual(tel["interrupted_turns"], 1)
+        self.assertGreaterEqual(tel["quota_events"], 1)
+
+        # 2. export_swarm_report across json, markdown, and html (with XSS escaping check!)
+        self.store.set_title("Report <script>alert('title')</script> Swarm")
+        self.store.post_message("coordinator", "XSS payload test: <script>alert(1)</script> [done]")
+
+        rep_json = export_swarm_report(self.store, fmt="json")
+        self.assertTrue(rep_json["ok"])
+        self.assertEqual(rep_json["format"], "json")
+        parsed_bundle = json.loads(rep_json["content"])
+        self.assertIn("telemetry", parsed_bundle)
+        self.assertIn("messages", parsed_bundle)
+
+        rep_md = export_swarm_report(self.store, fmt="md")
+        self.assertTrue(rep_md["ok"])
+        self.assertEqual(rep_md["format"], "markdown")
+        self.assertIn("tel-ok", rep_md["content"])
+
+        html_out = self.root / "exports" / "swarm-report.html"
+        rep_html = export_swarm_report(self.store, fmt="html", output_path=html_out)
+        self.assertTrue(rep_html["ok"])
+        self.assertEqual(rep_html["format"], "html")
+        self.assertTrue(html_out.exists())
+        self.assertIn("<html", rep_html["content"].lower())
+        self.assertNotIn("<script>alert(1)</script>", rep_html["content"])
+        self.assertNotIn("<script>alert('title')</script>", rep_html["content"])
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rep_html["content"])
 
 
 if __name__ == "__main__":

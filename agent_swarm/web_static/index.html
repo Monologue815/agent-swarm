@@ -198,20 +198,37 @@
           </div>
 
           <div class="board-controls">
-            <div class="search-box">
+            <form class="search-box fts-search-box" id="ftsSearchForm" title="SQLite FTS5 full-text search across board messages & .swarm/artifacts">
               <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
                 <circle cx="7" cy="7" r="4.5"/>
                 <path d="M10.5 10.5L14 14" stroke-linecap="round"/>
               </svg>
               <input
                 type="search"
+                id="ftsSearchInput"
+                placeholder="Search messages &amp; artifacts..."
+                autocomplete="off"
+              />
+            </form>
+            <div class="search-box local-filter-box" title="Instant client-side stream filter">
+              <input
+                type="search"
                 id="messageFilterInput"
-                placeholder="Filter #seq, @agent, [done], text..."
+                placeholder="Quick filter..."
                 autocomplete="off"
               />
             </div>
           </div>
         </div>
+
+        <!-- Collapsible FTS5 Search Hits Panel (v0.6) -->
+        <section class="search-results-panel hidden" id="searchResultsPanel" aria-label="Full-text search hits">
+          <div class="search-results-header">
+            <span class="search-results-title" id="searchResultsTitle">Search results</span>
+            <button type="button" class="btn-mini" id="closeSearchPanelBtn">Clear ✕</button>
+          </div>
+          <div class="search-results-list" id="searchResultsList"></div>
+        </section>
 
         <!-- Live Stream Feed -->
         <div class="message-stream" id="messageStream" role="log" aria-live="polite">
@@ -303,6 +320,15 @@
             >
               Timeline <span class="timeline-count-pill" id="timelineCountBadge">0</span>
             </button>
+            <button
+              type="button"
+              class="overview-tab"
+              id="overviewTabStats"
+              role="tab"
+              title="Worker Turn Telemetry, Report Export & Board Compaction"
+            >
+              Stats <span class="timeline-count-pill" id="statsTurnsBadge">0</span>
+            </button>
           </div>
           <button class="btn-mini" id="closeDrawerBtn" type="button" title="Collapse drawer">✕</button>
         </div>
@@ -377,6 +403,76 @@
         </div>
 
         <div class="drawer-body hidden" id="timelineContent"></div>
+
+        <!-- 4th Overview Tab: Telemetry, Report Export & Compaction (v0.6) -->
+        <div class="drawer-body hidden" id="statsContent">
+          <div class="stats-kpi-grid" id="statsKpiGrid"></div>
+
+          <div class="diff-section-box">
+            <div class="diff-section-title">PER-WORKER LATENCY &amp; TURN BREAKDOWN</div>
+            <div class="stats-workers-list" id="statsWorkersList"></div>
+          </div>
+
+          <div class="diff-section-box">
+            <div class="diff-section-title">SHAREABLE RUN REPORTS</div>
+            <div class="maintenance-box">
+              <p class="maintenance-note">Export a standalone, zero-dependency snapshot of this swarm run (plan, DAG, telemetry &amp; full transcript):</p>
+              <div class="export-btns-row">
+                <a class="btn btn-xs btn-primary export-link" id="exportHtmlBtn" href="/api/export?format=html&amp;download=1">
+                  Download HTML Report
+                </a>
+                <a class="btn btn-xs btn-subtle export-link" id="exportMarkdownBtn" href="/api/export?format=markdown&amp;download=1">
+                  Download Markdown
+                </a>
+                <a class="btn btn-xs btn-subtle export-link" id="exportJsonBtn" href="/api/export?format=json&amp;download=1">
+                  JSON
+                </a>
+              </div>
+            </div>
+          </div>
+
+          <div class="diff-section-box">
+            <div class="diff-section-title">NON-DESTRUCTIVE BOARD COMPACTION</div>
+            <form class="maintenance-box" id="compactBoardForm">
+              <p class="maintenance-note">Archive older chatter to <code>.swarm/artifacts/</code> while keeping recent posts and <code>[done]</code> milestones:</p>
+              <div class="compact-fields-row">
+                <label class="compact-keep-label">
+                  <span>Keep recent</span>
+                  <input
+                    type="number"
+                    id="compactKeepRecentInput"
+                    class="topic-input mono"
+                    value="20"
+                    min="0"
+                    max="5000"
+                  />
+                </label>
+                <label class="toggle-killed-label">
+                  <input type="checkbox" id="compactPreserveMilestones" checked />
+                  <span>Keep <code>[done]</code></span>
+                </label>
+              </div>
+              <input
+                type="text"
+                id="compactSummaryInput"
+                class="topic-input"
+                placeholder="Optional phase summary note..."
+                maxlength="160"
+                autocomplete="off"
+              />
+              <div class="form-actions">
+                <button type="submit" class="btn btn-xs btn-subtle" id="compactSubmitBtn">
+                  Compact Old Chatter
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="diff-section-box">
+            <div class="diff-section-title">RECENT WORKER TURNS</div>
+            <div class="stats-recent-list" id="statsRecentTurns"></div>
+          </div>
+        </div>
       </aside>
     </div>
   </div>

@@ -68,6 +68,8 @@ _RESUME_ERROR_HINTS = (
 _WRITE_DIRECTIVE_RE = re.compile(r"(?:^|\n|\s)write:([^\s:]+):([^\n]+)")
 _APPEND_DIRECTIVE_RE = re.compile(r"(?:^|\n|\s)append:([^\s:]+):([^\n]+)")
 _SLEEP_DIRECTIVE_RE = re.compile(r"(?:^|\n|\s)sleep:([0-9]+(?:\.[0-9]+)?)")
+_QUOTA_FAIL_DIRECTIVE_RE = re.compile(r"(?:^|\n|\s)quota_fail:([^\n]*)")
+_FAIL_DIRECTIVE_RE = re.compile(r"(?:^|\n|\s)fail:([^\n]*)")
 _SCREENSHOT_DIRECTIVE_RE = re.compile(
     r"(?:^|\n|\s)screenshot:([^\n|]+)(?:\|([^\n]*))?",
     re.IGNORECASE,
@@ -1344,30 +1346,31 @@ class MockAdapter(BaseAdapter):
                 returncode=130,
             )
 
-        for line in combined.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("quota_fail:"):
-                reason = stripped.split(":", 1)[1].strip() or "429 insufficient_quota"
-                self._write_mock_turn_log(log_path, max_seq, f"[stderr] {reason}", 1)
-                return AdapterResult(
-                    ok=False,
-                    output="",
-                    session_id=session_id,
-                    error=reason,
-                    quota_exhausted=True,
-                    returncode=1,
-                )
-            if stripped.startswith("fail:"):
-                reason = stripped.split(":", 1)[1].strip() or "simulated mock failure"
-                self._write_mock_turn_log(log_path, max_seq, f"[stderr] {reason}", 1)
-                return AdapterResult(
-                    ok=False,
-                    output="",
-                    session_id=session_id,
-                    error=reason,
-                    quota_exhausted=is_quota_error(reason),
-                    returncode=1,
-                )
+        qf_match = _QUOTA_FAIL_DIRECTIVE_RE.search(combined)
+        if qf_match is not None:
+            reason = qf_match.group(1).strip() or "429 insufficient_quota"
+            self._write_mock_turn_log(log_path, max_seq, f"[stderr] {reason}", 1)
+            return AdapterResult(
+                ok=False,
+                output="",
+                session_id=session_id,
+                error=reason,
+                quota_exhausted=True,
+                returncode=1,
+            )
+
+        f_match = _FAIL_DIRECTIVE_RE.search(combined)
+        if f_match is not None:
+            reason = f_match.group(1).strip() or "simulated mock failure"
+            self._write_mock_turn_log(log_path, max_seq, f"[stderr] {reason}", 1)
+            return AdapterResult(
+                ok=False,
+                output="",
+                session_id=session_id,
+                error=reason,
+                quota_exhausted=is_quota_error(reason),
+                returncode=1,
+            )
 
         written_files: List[str] = []
         for match in _WRITE_DIRECTIVE_RE.finditer(combined):

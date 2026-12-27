@@ -641,6 +641,107 @@ Keep 100% Python 3.9 compatibility."""
         self.assertEqual(cfg2["tasks"][1]["id"], "step-2")
         self.assertEqual(cfg2["tasks"][1]["depends_on"], ["step-1"])
 
+    def test_v060_fts5_search_turn_telemetry_and_board_compaction(self) -> None:
+        # 1. search_messages: keyword, special chars (no FTS5 syntax error), filters, and offloaded artifacts
+        self.store.create_channel("search-ch", topic="Search testing")
+        m_main = self.store.post_message("alice", "Migrating storage index to WAL FTS5 engine", channel="main")
+        m_sub = self.store.post_message("bob", "@backend [done] #4 -foo:bar special token check", channel="search-ch")
+
+        # Offloaded >8000-char message with unique needle only in the stripped middle section
+        huge_doc = ("H" * 2600) + " NEEDLE_IN_ARTIFACT_9911 " + ("T" * 6000)
+        self.store.post_message("alice", huge_doc, channel="main")
+
+        hits_wal = self.store.search_messages("FTS5 engine")
+        self.assertTrue(any(h.get("seq") == m_main.seq for h in hits_wal))
+
+        # Special characters must never raise sqlite3.OperationalError: fts5: syntax error
+        hits_special = self.store.search_messages('@backend [done] #4 -foo:bar "special" * ()')
+        self.assertIsInstance(hits_special, list)
+
+        # Channel & sender filtering
+        hits_ch = self.store.search_messages("special token", channel="search-ch", sender="bob")
+        self.assertEqual([h.get("seq") for h in hits_ch if h.get("kind") == "message"], [m_sub.seq])
+        self.assertEqual(self.store.search_messages("special token", channel="main"), [])
+
+        # Artifact search
+        art_hits = self.store.search_messages("NEEDLE_IN_ARTIFACT_9911", include_artifacts=True)
+        self.assertTrue(any(h.get("kind") == "artifact" for h in art_hits))
+        self.assertEqual(self.store.search_messages("NEEDLE_IN_ARTIFACT_9911", include_artifacts=False), [])
+
+        # 2. record_turn_telemetry & get_telemetry_summary
+        self.store.record_turn_telemetry(
+            "w-fast",
+            "codex",
+            model="gpt-5-codex",
+            ok=True,
+            duration_ms=420,
+            unread_count=2,
+            output_chars=180,
+            max_seq=3,
+        )
+        self.store.record_turn_telemetry(
+            "w-fast",
+            "codex",
+            ok=False,
+            interrupted=True,
+            duration_ms=150,
+            unread_count=1,
+            output_chars=0,
+            max_seq=4,
+            error="interrupted",
+        )
+        self.store.record_turn_telemetry(
+            "w-backup",
+            "claude",
+            ok=False,
+            quota_exhausted=True,
+            duration_ms=90,
+            unread_count=1,
+            output_chars=0,
+            max_seq=5,
+            error="429 quota",
+        )
+        summary = self.store.get_telemetry_summary()
+        self.assertEqual(summary["total_turns"], 3)
+        self.assertEqual(summary["ok_turns"], 1)
+        self.assertEqual(summary["interrupted_turns"], 1)
+        self.assertEqual(summary["quota_events"], 1)
+        self.assertEqual(summary["total_duration_ms"], 660)
+        self.assertGreater(summary["avg_duration_ms"], 0.0)
+        self.assertIn("w-fast", summary["by_worker"])
+        self.assertIn("codex", summary["by_driver"])
+        self.assertEqual(self.store.get_telemetry_summary(worker="w-backup")["total_turns"], 1)
+
+        # 3. compact_messages: archive chatter, preserve [done] milestones, monotonic seq even after full compact
+        c1 = self.store.post_message("bob", "early chatter 1")
+        c2 = self.store.post_message("bob", "@coordinator [done] critical milestone alpha")
+        c3 = self.store.post_message("bob", "early chatter 2")
+        c4 = self.store.post_message("bob", "recent active context")
+
+        comp1 = self.store.compact_messages(
+            before_seq=c3.seq,
+            summary="Archived early chatter",
+            preserve_milestones=True,
+        )
+        self.assertTrue(comp1["ok"])
+        self.assertGreaterEqual(comp1["archived_count"], 2)
+        self.assertTrue(Path(comp1["archive_path"]).exists())
+        self.assertIsNotNone(comp1["summary_seq"])
+
+        remaining_seqs = {m.seq for m in self.store.read_messages(since=0, channel="*", limit=500)}
+        self.assertNotIn(c1.seq, remaining_seqs)
+        self.assertNotIn(c3.seq, remaining_seqs)
+        self.assertIn(c2.seq, remaining_seqs, "[done] milestone must be preserved when preserve_milestones=True")
+        self.assertIn(c4.seq, remaining_seqs)
+
+        # Full compaction up to current head_seq with preserve_milestones=False must keep future seq strictly monotonic
+        head_before_full = self.store.head_seq()
+        comp2 = self.store.compact_messages(before_seq=head_before_full, preserve_milestones=False)
+        self.assertTrue(comp2["ok"])
+        self.assertGreater(comp2["summary_seq"], head_before_full)
+        after_msg = self.store.post_message("coordinator", "Fresh post after full compaction")
+        self.assertGreater(after_msg.seq, comp2["summary_seq"])
+
 
 if __name__ == "__main__":
     unittest.main()

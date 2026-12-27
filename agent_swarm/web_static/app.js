@@ -34,11 +34,14 @@
     channels: [],
     stall: null,
     timelineCount: 0,
+    totalTurns: 0,
+    telemetry: null,
+    ftsTimer: null,
     taskCounts: {},
     taskGraph: { tasks: [], edges: [], layers: [], counts: {} },
     quotaFallback: "",
     timelineItems: [],
-    overviewTab: "plan", // "plan" | "tasks" | "timeline"
+    overviewTab: "plan", // "plan" | "tasks" | "timeline" | "stats"
     messages: [],
     messagesBySeq: new Map(),
     activeChannel: "*",
@@ -96,8 +99,10 @@
     overviewTabPlan: document.getElementById("overviewTabPlan"),
     overviewTabTasks: document.getElementById("overviewTabTasks"),
     overviewTabTimeline: document.getElementById("overviewTabTimeline"),
+    overviewTabStats: document.getElementById("overviewTabStats"),
     tasksCountBadge: document.getElementById("tasksCountBadge"),
     timelineCountBadge: document.getElementById("timelineCountBadge"),
+    statsTurnsBadge: document.getElementById("statsTurnsBadge"),
     themeToggleBtn: document.getElementById("themeToggleBtn"),
     themeIconMoon: document.getElementById("themeIconMoon"),
     themeIconSun: document.getElementById("themeIconSun"),
@@ -113,6 +118,12 @@
     dbPathLabel: document.getElementById("dbPathLabel"),
     activeChannelTitle: document.getElementById("activeChannelTitle"),
     activeChannelTopic: document.getElementById("activeChannelTopic"),
+    ftsSearchForm: document.getElementById("ftsSearchForm"),
+    ftsSearchInput: document.getElementById("ftsSearchInput"),
+    searchResultsPanel: document.getElementById("searchResultsPanel"),
+    searchResultsTitle: document.getElementById("searchResultsTitle"),
+    closeSearchPanelBtn: document.getElementById("closeSearchPanelBtn"),
+    searchResultsList: document.getElementById("searchResultsList"),
     messageFilterInput: document.getElementById("messageFilterInput"),
     messageStream: document.getElementById("messageStream"),
     emptyBoardState: document.getElementById("emptyBoardState"),
@@ -141,6 +152,18 @@
     cancelNewTaskBtn: document.getElementById("cancelNewTaskBtn"),
     taskDagLayers: document.getElementById("taskDagLayers"),
     timelineContent: document.getElementById("timelineContent"),
+    statsContent: document.getElementById("statsContent"),
+    statsKpiGrid: document.getElementById("statsKpiGrid"),
+    statsWorkersList: document.getElementById("statsWorkersList"),
+    exportHtmlBtn: document.getElementById("exportHtmlBtn"),
+    exportMarkdownBtn: document.getElementById("exportMarkdownBtn"),
+    exportJsonBtn: document.getElementById("exportJsonBtn"),
+    compactBoardForm: document.getElementById("compactBoardForm"),
+    compactKeepRecentInput: document.getElementById("compactKeepRecentInput"),
+    compactPreserveMilestones: document.getElementById("compactPreserveMilestones"),
+    compactSummaryInput: document.getElementById("compactSummaryInput"),
+    compactSubmitBtn: document.getElementById("compactSubmitBtn"),
+    statsRecentTurns: document.getElementById("statsRecentTurns"),
 
     // Inspector Drawer + v0.3 Control Deck
     inspectorBackdrop: document.getElementById("inspectorBackdrop"),
@@ -361,7 +384,7 @@
 
   function decorateTextSegment(escapedText) {
     let out = escapedText.replace(
-      /\[(done|stall|steer|error|quota|quota-failover)\]/gi,
+      /\[(done|stall|steer|error|quota|quota-failover|compact)\]/gi,
       function (_, tag) {
         const lower = tag.toLowerCase();
         return `<span class="status-tag-pill tag-${lower}">[${escapeHtml(tag)}]</span>`;
@@ -521,6 +544,7 @@
     const totalTasks = Object.values(counts).reduce((acc, v) => acc + Number(v || 0), 0);
     const doneTasks = Number(counts.done || 0);
     el.tasksCountBadge.textContent = `${doneTasks}/${totalTasks}`;
+    el.statsTurnsBadge.textContent = String(state.totalTurns || 0);
     if (state.dbPath) {
       el.dbPathLabel.textContent = state.dbPath;
       el.dbPathLabel.title = state.dbPath;
@@ -740,19 +764,190 @@
   }
 
   function switchOverviewTab(tab) {
-    state.overviewTab = tab === "timeline" ? "timeline" : tab === "tasks" ? "tasks" : "plan";
+    state.overviewTab =
+      tab === "timeline"
+        ? "timeline"
+        : tab === "tasks"
+        ? "tasks"
+        : tab === "stats"
+        ? "stats"
+        : "plan";
     el.overviewTabPlan.classList.toggle("active", state.overviewTab === "plan");
     el.overviewTabTasks.classList.toggle("active", state.overviewTab === "tasks");
     el.overviewTabTimeline.classList.toggle("active", state.overviewTab === "timeline");
+    el.overviewTabStats.classList.toggle("active", state.overviewTab === "stats");
     el.planContent.classList.toggle("hidden", state.overviewTab !== "plan");
     el.tasksContent.classList.toggle("hidden", state.overviewTab !== "tasks");
     el.timelineContent.classList.toggle("hidden", state.overviewTab !== "timeline");
+    el.statsContent.classList.toggle("hidden", state.overviewTab !== "stats");
     if (state.overviewTab === "timeline") {
       loadTimeline();
     } else if (state.overviewTab === "tasks") {
       syncTaskFormSelectors();
       loadTaskGraph();
+    } else if (state.overviewTab === "stats") {
+      loadTelemetryStats();
     }
+  }
+
+  /* ---------- v0.6 FTS5 Search & Telemetry / Compaction ---------- */
+
+  async function runFtsSearch(rawQuery) {
+    const q = String(rawQuery || "").trim();
+    if (!q) {
+      el.searchResultsPanel.classList.add("hidden");
+      el.searchResultsList.innerHTML = "";
+      return;
+    }
+    const chParam =
+      state.activeChannel && state.activeChannel !== "*"
+        ? `&channel=${encodeURIComponent(state.activeChannel)}`
+        : "";
+    try {
+      const data = await apiRequest(`/api/search?q=${encodeURIComponent(q)}${chParam}&limit=40`);
+      const hits = Array.isArray(data.results) ? data.results : [];
+      el.searchResultsTitle.textContent = `${hits.length} FTS5 match${hits.length === 1 ? "" : "es"} for "${q}"`;
+      el.searchResultsPanel.classList.remove("hidden");
+
+      if (hits.length === 0) {
+        el.searchResultsList.innerHTML = `<div class="doctor-check-detail">No matching messages or artifacts found.</div>`;
+        return;
+      }
+
+      el.searchResultsList.innerHTML = hits
+        .map((hit) => {
+          if (hit.kind === "artifact") {
+            const fname = basenameOf(hit.artifact_path || "artifact.md");
+            return `
+              <div class="search-hit-card">
+                <div class="search-hit-top">
+                  <span class="meta-badge badge-worktree">📄 ${escapeHtml(fname)}</span>
+                  <span class="doctor-check-detail">${escapeHtml(formatTimestamp(hit.created_at))}</span>
+                </div>
+                <div class="search-hit-snippet">${escapeHtml(hit.snippet || "")}</div>
+              </div>
+            `;
+          }
+          const seq = Number(hit.seq || 0);
+          return `
+            <div class="search-hit-card">
+              <div class="search-hit-top">
+                <div class="inspector-actions">
+                  ${seq ? `<button type="button" class="seq-ref-chip" data-seq-ref="${seq}">#${seq}</button>` : ""}
+                  <span class="meta-badge">@${escapeHtml(hit.sender || "agent")} · #${escapeHtml(hit.channel || "main")}</span>
+                </div>
+                <span class="doctor-check-detail">${escapeHtml(formatTimestamp(hit.created_at))}</span>
+              </div>
+              <div class="search-hit-snippet">${renderRichMessageText(hit.snippet || "")}</div>
+            </div>
+          `;
+        })
+        .join("");
+    } catch (err) {
+      el.searchResultsTitle.textContent = `Search error`;
+      el.searchResultsList.innerHTML = `<div class="doctor-check-detail">${escapeHtml(err.message)}</div>`;
+      el.searchResultsPanel.classList.remove("hidden");
+    }
+  }
+
+  async function loadTelemetryStats() {
+    try {
+      const data = await apiRequest("/api/stats?limit=25");
+      state.telemetry = data;
+      state.totalTurns = Number(data.total_turns || 0);
+      renderHeader();
+      renderTelemetryStats();
+    } catch (err) {
+      el.statsKpiGrid.innerHTML = `<div class="diff-empty-banner">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderTelemetryStats() {
+    const t = state.telemetry || {};
+    const total = Number(t.total_turns || 0);
+    const okCount = Number(t.ok_turns || 0);
+    const rate = total > 0 ? `${Math.round((okCount / total) * 100)}%` : "—";
+    const avgMs = Math.round(Number(t.avg_duration_ms || 0));
+    const outChars = Number(t.total_output_chars || 0);
+    const intrCount = Number(t.interrupted_turns || 0);
+    const quotaCount = Number(t.quota_events || 0);
+
+    el.statsKpiGrid.innerHTML = `
+      <div class="kpi-card">
+        <span class="kpi-label">Total Turns</span>
+        <span class="kpi-value">${total}</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Success Rate</span>
+        <span class="kpi-value">${rate}</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Avg Latency</span>
+        <span class="kpi-value">${avgMs} ms</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Output / Steers / 429</span>
+        <span class="kpi-value">${outChars > 999 ? (outChars / 1000).toFixed(1) + "k" : outChars}c · ${intrCount}i · ${quotaCount}q</span>
+      </div>
+    `;
+
+    const byWorker = t.by_worker && typeof t.by_worker === "object" ? Object.entries(t.by_worker) : [];
+    if (byWorker.length === 0) {
+      el.statsWorkersList.innerHTML = `<div class="doctor-check-detail">No worker turns recorded yet.</div>`;
+    } else {
+      const maxTurns = Math.max(1, ...byWorker.map(([, w]) => Number(w.turns || w.total_turns || 1)));
+      el.statsWorkersList.innerHTML = byWorker
+        .map(([wName, w]) => {
+          const wTurns = Number(w.turns != null ? w.turns : w.total_turns || 0);
+          const wAvg = Math.round(Number(w.avg_duration_ms || 0));
+          const pct = Math.max(6, Math.round((wTurns / maxTurns) * 100));
+          return `
+            <div class="worker-stat-row">
+              <div class="worker-stat-top">
+                <span><strong>@${escapeHtml(wName)}</strong> (${wTurns} turn${wTurns === 1 ? "" : "s"})</span>
+                <span>${wAvg} ms avg</span>
+              </div>
+              <div class="worker-stat-bar-track">
+                <div class="worker-stat-bar-fill" style="width:${pct}%"></div>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    const recent = Array.isArray(t.recent_turns) ? t.recent_turns : [];
+    el.statsRecentTurns.innerHTML = recent.length
+      ? recent
+          .slice(0, 15)
+          .map((r) => {
+            const badgeCls = r.interrupted
+              ? "check-warn"
+              : r.quota_exhausted
+              ? "check-warn"
+              : r.ok
+              ? "check-ok"
+              : "check-error";
+            const badgeLbl = r.interrupted
+              ? "steer"
+              : r.quota_exhausted
+              ? "quota"
+              : r.ok
+              ? "ok"
+              : "fail";
+            return `
+              <div class="recent-turn-row">
+                <span>
+                  <span class="check-badge ${badgeCls}">${badgeLbl}</span>
+                  <strong>@${escapeHtml(r.worker || "")}</strong>
+                  <span style="opacity:0.75">(${escapeHtml(r.driver || "")})</span>
+                </span>
+                <span>${Number(r.duration_ms || 0)}ms · #${Number(r.max_seq || 0)}</span>
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="doctor-check-detail">No recent turns.</div>`;
   }
 
   function syncTaskFormSelectors() {
@@ -1955,6 +2150,10 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     if (snap.task_counts && typeof snap.task_counts === "object") {
       state.taskCounts = snap.task_counts;
     }
+    const prevTurns = state.totalTurns;
+    if (typeof snap.total_turns === "number") {
+      state.totalTurns = snap.total_turns;
+    }
 
     renderHeader();
     renderChannels();
@@ -1965,6 +2164,9 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     }
     if (state.overviewTab === "tasks" && JSON.stringify(state.taskCounts) !== prevTaskDigest) {
       loadTaskGraph();
+    }
+    if (state.overviewTab === "stats" && state.totalTurns !== prevTurns) {
+      loadTelemetryStats();
     }
   }
 
@@ -2074,6 +2276,83 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.overviewTabPlan.addEventListener("click", () => switchOverviewTab("plan"));
     el.overviewTabTasks.addEventListener("click", () => switchOverviewTab("tasks"));
     el.overviewTabTimeline.addEventListener("click", () => switchOverviewTab("timeline"));
+    el.overviewTabStats.addEventListener("click", () => switchOverviewTab("stats"));
+
+    // v0.6 FTS5 Search & Board Compaction events
+    el.ftsSearchForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearTimeout(state.ftsTimer);
+      runFtsSearch(el.ftsSearchInput.value);
+    });
+    el.ftsSearchInput.addEventListener("input", () => {
+      clearTimeout(state.ftsTimer);
+      const val = el.ftsSearchInput.value;
+      if (!val.trim()) {
+        runFtsSearch("");
+        return;
+      }
+      state.ftsTimer = setTimeout(() => {
+        runFtsSearch(val);
+      }, 200);
+    });
+    el.closeSearchPanelBtn.addEventListener("click", () => {
+      el.ftsSearchInput.value = "";
+      runFtsSearch("");
+    });
+    el.searchResultsList.addEventListener("click", async (e) => {
+      const seqBtn = e.target.closest("[data-seq-ref]");
+      if (seqBtn) {
+        const seqNum = Number(seqBtn.dataset.seqRef);
+        if (!state.messagesBySeq.has(seqNum)) {
+          try {
+            const fetched = await apiRequest(`/api/messages?seqs=${seqNum}`);
+            for (const m of fetched.messages || []) {
+              ingestMessage(m, true);
+            }
+            renderAllMessages();
+          } catch (_) {}
+        }
+        jumpToSequence(seqNum);
+      }
+    });
+    el.compactBoardForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const keepRecent = Math.max(0, Number(el.compactKeepRecentInput.value || 20));
+      const preserveMilestones = Boolean(el.compactPreserveMilestones.checked);
+      const summary = el.compactSummaryInput.value.trim();
+      el.compactSubmitBtn.disabled = true;
+      try {
+        const res = await apiRequest("/api/compact", {
+          method: "POST",
+          body: {
+            keep_recent: keepRecent,
+            preserve_milestones: preserveMilestones,
+            summary,
+          },
+        });
+        el.compactSummaryInput.value = "";
+        const msgPayload = await apiRequest("/api/messages?since=0&channel=*&limit=500");
+        state.messages = [];
+        state.messagesBySeq.clear();
+        for (const m of msgPayload.messages || []) {
+          ingestMessage(m, true);
+        }
+        if (typeof msgPayload.head_seq === "number") {
+          state.headSeq = msgPayload.head_seq;
+          state.sseCursor = msgPayload.head_seq;
+        }
+        renderHeader();
+        renderAllMessages();
+        showToast(
+          `Compacted ${Number(res.archived_count || 0)} message(s) to .swarm/artifacts/`,
+          "ok"
+        );
+      } catch (err) {
+        showToast(`Compaction failed: ${err.message}`, "error");
+      } finally {
+        el.compactSubmitBtn.disabled = false;
+      }
+    });
 
     // v0.5 Task DAG events
     el.toggleNewTaskBtn.addEventListener("click", () => {

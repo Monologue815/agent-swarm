@@ -96,6 +96,7 @@ class TestMCPStdioServer(unittest.TestCase):
                 "swarm://board/messages",
                 "swarm://board/timeline",
                 "swarm://board/tasks",
+                "swarm://board/stats",
                 "swarm://ui/dashboard",
             }
             self.assertTrue(expected_uris.issubset(uris), f"Missing MCP resources: {uris}")
@@ -693,6 +694,60 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertTrue(apply_res["ok"])
         self.assertIsNotNone(fresh_store.get_task("t-schema"))
         self.assertIsNotNone(fresh_store.get_task("t-svc"))
+
+    def test_v060_search_stats_compact_and_export_cli_and_tools(self) -> None:
+        from agent_swarm.runner import SwarmRunner
+        from agent_swarm.store import SwarmStore
+        from agent_swarm.tools import SwarmToolHandler
+
+        self._run_cli("init", "--title", "v0.6.0 Observability Swarm")
+        self._run_cli("add", "obs-worker", "--driver", "mock", "--brief", "Index FTS5 observability_token_42")
+        self._run_cli("down")
+
+        store = SwarmStore(self.db_path)
+        runner = SwarmRunner(store, repo_root=self.root, poll_interval=0.05)
+        runner.tick_once()
+        store.post_message("coordinator", "Extra chatter message before compaction")
+
+        handler = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
+
+        # 1. read_board(query=...) & swarm(action="search") & CLI search / read --query
+        rb_q = handler.handle_tool("read_board", {"query": "observability_token_42"})
+        self.assertTrue(rb_q.get("ok", True))
+        self.assertGreaterEqual(len(rb_q["results"]), 1)
+
+        s_tool = handler.handle_tool("swarm", {"action": "search", "query": "observability_token_42"})
+        self.assertTrue(s_tool["ok"])
+        self.assertGreaterEqual(len(s_tool["results"]), 1)
+
+        r_search = self._run_cli("search", "observability_token_42")
+        self.assertEqual(r_search.returncode, 0, f"cli search failed: {r_search.stderr}\n{r_search.stdout}")
+        self.assertIn("observability_token_42", r_search.stdout)
+
+        r_read_q = self._run_cli("read", "--query", "observability_token_42")
+        self.assertEqual(r_read_q.returncode, 0, f"cli read --query failed: {r_read_q.stderr}\n{r_read_q.stdout}")
+
+        # 2. swarm(action="stats") & CLI stats
+        st_tool = handler.handle_tool("swarm", {"action": "stats"})
+        self.assertTrue(st_tool["ok"])
+        self.assertGreaterEqual(st_tool["total_turns"], 1)
+
+        r_stats = self._run_cli("stats")
+        self.assertEqual(r_stats.returncode, 0, f"cli stats failed: {r_stats.stderr}\n{r_stats.stdout}")
+        self.assertIn("obs-worker", r_stats.stdout)
+
+        # 3. swarm(action="export") & CLI export
+        html_file = self.root / "cli_report.html"
+        r_exp = self._run_cli("export", "--format", "html", "--output", str(html_file))
+        self.assertEqual(r_exp.returncode, 0, f"cli export html failed: {r_exp.stderr}\n{r_exp.stdout}")
+        self.assertTrue(html_file.exists())
+        self.assertIn("<html", html_file.read_text(encoding="utf-8").lower())
+
+        # 4. swarm(action="compact") & CLI compact
+        r_comp = self._run_cli("compact", "--keep-recent", "1", "--summary", "Compacted via CLI")
+        self.assertEqual(r_comp.returncode, 0, f"cli compact failed: {r_comp.stderr}\n{r_comp.stdout}")
+        texts = [m.text for m in store.read_messages(since=0, channel="*")]
+        self.assertTrue(any("[compact]" in t for t in texts))
 
 
 if __name__ == "__main__":

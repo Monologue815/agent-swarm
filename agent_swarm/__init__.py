@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
@@ -25,6 +25,7 @@ __all__ = [
     "dump_swarm_config_toml",
     "ensure_runner_daemon",
     "ensure_web_daemon",
+    "export_swarm_report",
     "interrupt_member_process",
     "load_swarm_config",
     "parse_mentions",
@@ -86,6 +87,7 @@ def __getattr__(name: str) -> Any:
         "CoordinatorSupervisor",
         "SwarmRunner",
         "ensure_runner_daemon",
+        "export_swarm_report",
         "interrupt_member_process",
         "read_worker_log",
         "run_environment_diagnostics",
