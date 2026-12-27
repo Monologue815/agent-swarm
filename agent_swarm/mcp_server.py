@@ -12,6 +12,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SERVER_VERSION = "0.2.0"
 
 
 class MCPServer:
@@ -182,7 +183,7 @@ class MCPServer:
                     },
                     "serverInfo": {
                         "name": "agent-swarm",
-                        "version": __version__,
+                        "version": __version__ or SERVER_VERSION,
                     },
                 },
             )

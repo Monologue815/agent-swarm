@@ -1,6 +1,27 @@
-/* Agent Swarm · Live Observability & Human Interjection Dashboard */
+/* Agent Swarm · Live Observability, Worktree Diff/Merge, Logs & Presets Console (v0.2) */
 (function () {
   "use strict";
+
+  const FALLBACK_PRESETS = [
+    {
+      name: "codex-claude-cross",
+      title: "Codex + Claude Cross-Verification",
+      description: "Codex implementer in isolated Git worktree paired with independent Claude Code verifier.",
+      workers: ["implementer (codex · worktree)", "verifier (claude · inherit)"],
+    },
+    {
+      name: "parallel-fullstack",
+      title: "Parallel Full-Stack Worktrees",
+      description: "Disjoint backend & frontend worktree authors coordinated on #dev with dedicated verifier.",
+      workers: ["backend (worktree)", "frontend (worktree)", "verifier (inherit)"],
+    },
+    {
+      name: "review-council",
+      title: "Multi-Model Review Council",
+      description: "Architecture reviewer (Codex) + Security reviewer (Claude) + Synthesizer on #review.",
+      workers: ["arch-reviewer", "security-reviewer", "synthesizer"],
+    },
+  ];
 
   const state = {
     title: "Untitled Swarm",
@@ -12,17 +33,28 @@
     stall: null,
     messages: [],
     messagesBySeq: new Map(),
-    activeChannel: "*", // "*" = all channels, or channel name e.g. "main"
+    activeChannel: "*",
     filterQuery: "",
     showKilled: true,
     drawerOpen: true,
     autoScroll: true,
-    lastReadByChannel: {},
     unreadByChannel: {},
     confirmKillAgent: null,
     confirmKillTimer: null,
     eventSource: null,
     sseCursor: 0,
+
+    // Worker Inspector State
+    inspectorOpen: false,
+    inspectorWorker: null,
+    inspectorTab: "diff", // "diff" | "logs"
+    inspectorDiffData: null,
+    logPollTimer: null,
+    logAutoScroll: true,
+
+    // Presets Modal State
+    presets: FALLBACK_PRESETS,
+    selectedPreset: "codex-claude-cross",
   };
 
   // DOM References
@@ -42,6 +74,7 @@
     countKilled: document.getElementById("countKilled"),
     stallBadge: document.getElementById("stallBadge"),
     stallBadgeText: document.getElementById("stallBadgeText"),
+    openPresetsBtn: document.getElementById("openPresetsBtn"),
     joinNameInput: document.getElementById("joinNameInput"),
     copyJoinBtn: document.getElementById("copyJoinBtn"),
     copyJoinLabel: document.getElementById("copyJoinLabel"),
@@ -73,6 +106,43 @@
     composerInput: document.getElementById("composerInput"),
     sendMsgBtn: document.getElementById("sendMsgBtn"),
     planContent: document.getElementById("planContent"),
+
+    // Inspector Drawer
+    inspectorBackdrop: document.getElementById("inspectorBackdrop"),
+    inspectorDrawer: document.getElementById("inspectorDrawer"),
+    inspectorStatusDot: document.getElementById("inspectorStatusDot"),
+    inspectorAgentName: document.getElementById("inspectorAgentName"),
+    inspectorStatusTag: document.getElementById("inspectorStatusTag"),
+    inspectorDriverBadge: document.getElementById("inspectorDriverBadge"),
+    inspectorWorkspaceBadge: document.getElementById("inspectorWorkspaceBadge"),
+    closeInspectorBtn: document.getElementById("closeInspectorBtn"),
+    tabBtnDiff: document.getElementById("tabBtnDiff"),
+    tabBtnLogs: document.getElementById("tabBtnLogs"),
+    inspectorDiffPane: document.getElementById("inspectorDiffPane"),
+    inspectorLogsPane: document.getElementById("inspectorLogsPane"),
+    diffSummaryPills: document.getElementById("diffSummaryPills"),
+    refreshDiffBtn: document.getElementById("refreshDiffBtn"),
+    requestRevisionBtn: document.getElementById("requestRevisionBtn"),
+    mergeWorktreeBtn: document.getElementById("mergeWorktreeBtn"),
+    diffInspectorBody: document.getElementById("diffInspectorBody"),
+    logsMetaInfo: document.getElementById("logsMetaInfo"),
+    liveLogPollToggle: document.getElementById("liveLogPollToggle"),
+    logLinesSelect: document.getElementById("logLinesSelect"),
+    refreshLogsBtn: document.getElementById("refreshLogsBtn"),
+    terminalLogContainer: document.getElementById("terminalLogContainer"),
+    workerLogPre: document.getElementById("workerLogPre"),
+
+    // Presets Modal
+    presetsModal: document.getElementById("presetsModal"),
+    closePresetsModalBtn: document.getElementById("closePresetsModalBtn"),
+    cancelPresetsModalBtn: document.getElementById("cancelPresetsModalBtn"),
+    presetLaunchForm: document.getElementById("presetLaunchForm"),
+    presetCardsGrid: document.getElementById("presetCardsGrid"),
+    presetTaskInput: document.getElementById("presetTaskInput"),
+    presetAuthorDriver: document.getElementById("presetAuthorDriver"),
+    presetVerifierDriver: document.getElementById("presetVerifierDriver"),
+    launchPresetBtn: document.getElementById("launchPresetBtn"),
+
     toastContainer: document.getElementById("toastContainer"),
   };
 
@@ -101,6 +171,7 @@
   function colorForSender(sender) {
     if (sender === "coordinator") return "var(--accent-indigo)";
     if (sender === "human") return "var(--accent-primary)";
+    if (sender === "monitor") return "var(--status-working)";
     let hash = 0;
     const s = String(sender || "");
     for (let i = 0; i < s.length; i++) {
@@ -127,7 +198,7 @@
     el.toastContainer.appendChild(div);
     setTimeout(() => {
       div.remove();
-    }, 2800);
+    }, 3000);
   }
 
   async function apiRequest(path, options) {
@@ -139,7 +210,7 @@
     const resp = await fetch(path, opts);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
+      throw new Error(data.error || data.summary || `HTTP ${resp.status}`);
     }
     return data;
   }
@@ -167,7 +238,6 @@
   /* ---------- Rich Message Body Formatter ---------- */
 
   function decorateTextSegment(escapedText) {
-    // 1. Status tags: [done], [stall], [error], [quota]
     let out = escapedText.replace(
       /\[(done|stall|error|quota)\]/gi,
       function (_, tag) {
@@ -176,7 +246,6 @@
       }
     );
 
-    // 2. @#channel mentions (not preceded by word char or @)
     out = out.replace(
       /(^|[^\w@])@#([a-z0-9][a-z0-9_-]{0,23})\b/g,
       function (_, prefix, ch) {
@@ -184,7 +253,6 @@
       }
     );
 
-    // 3. @name and @all mentions (ignoring emails like user@example.com)
     out = out.replace(
       /(^|[^\w@])@([a-z0-9][a-z0-9_-]{0,23})\b/g,
       function (_, prefix, name) {
@@ -195,7 +263,6 @@
       }
     );
 
-    // 4. Clickable #seq references (e.g., #1, #14; not preceded by @ or word char)
     out = out.replace(
       /(^|[^\w@#])#([1-9]\d{0,6})\b/g,
       function (_, prefix, seqStr) {
@@ -208,7 +275,6 @@
 
   function renderRichMessageText(rawText) {
     const src = String(rawText == null ? "" : rawText);
-    // Tokenize fenced code blocks and inline backticks first so code isn't mangled.
     const tokens = [];
     const codeRegex = /```([\s\S]*?)```|`([^`\n]+)`/g;
     let lastIdx = 0;
@@ -244,8 +310,14 @@
 
   /* ---------- Composer Helpers ---------- */
 
-  function insertIntoComposer(snippet) {
+  function insertIntoComposer(snippet, replaceAll) {
     const ta = el.composerInput;
+    if (replaceAll) {
+      ta.value = snippet;
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+      return;
+    }
     const start = ta.selectionStart != null ? ta.selectionStart : ta.value.length;
     const end = ta.selectionEnd != null ? ta.selectionEnd : ta.value.length;
     const before = ta.value.slice(0, start);
@@ -333,7 +405,6 @@
 
     el.channelList.innerHTML = items.join("");
 
-    // Sync composer target channel dropdown (only non-archived channels)
     const prevTarget = el.targetChannelSelect.value;
     const writable = sorted.filter((c) => !c.archived);
     el.targetChannelSelect.innerHTML = writable
@@ -348,7 +419,6 @@
       el.targetChannelSelect.value = "main";
     }
 
-    // Update center channel subheader
     if (state.activeChannel === "*") {
       el.activeChannelTitle.textContent = "* All Channels";
       el.activeChannelTopic.textContent = "Unified real-time feed across #main and all subchannels";
@@ -368,6 +438,13 @@
     return `${mode}:${driver}`;
   }
 
+  function statusDotClass(st) {
+    if (st === "working") return "dot-working";
+    if (st === "waiting") return "dot-waiting";
+    if (st === "killed") return "dot-killed";
+    return "dot-stopped";
+  }
+
   function renderRoster() {
     el.rosterCount.textContent = `(${state.members.length})`;
     const visible = state.members.filter(
@@ -378,21 +455,14 @@
       el.rosterList.innerHTML = `
         <div class="roster-empty">
           No active workers registered yet.<br/>
-          Spawn via <code>agent-swarm add</code> or join from a terminal.
+          Click <strong>Presets</strong> above or spawn via <code>agent-swarm add</code>.
         </div>
       `;
     } else {
       el.rosterList.innerHTML = visible
         .map((m) => {
           const st = m.status || "waiting";
-          const dotClass =
-            st === "working"
-              ? "dot-working"
-              : st === "waiting"
-              ? "dot-waiting"
-              : st === "killed"
-              ? "dot-killed"
-              : "dot-stopped";
+          const dotClass = statusDotClass(st);
           const driverBadge = formatDriverBadge(m);
           const wsMode = m.workspace_mode || "inherit";
           const isWorktree = wsMode !== "inherit";
@@ -407,13 +477,23 @@
                   <span class="agent-name">@${escapeHtml(m.name)}</span>
                   <span class="agent-status-label status-tag-${escapeHtml(st)}">${escapeHtml(st)}</span>
                 </div>
-                ${
-                  st !== "killed"
-                    ? `<button type="button" class="agent-kill-btn ${confirming ? "confirming" : ""}" data-kill-agent="${escapeHtml(m.name)}" title="Terminate worker">
-                        ${confirming ? "Confirm?" : "Kill"}
-                       </button>`
-                    : ""
-                }
+                <div class="agent-card-btns">
+                  <button
+                    type="button"
+                    class="agent-inspect-btn"
+                    data-inspect-agent="${escapeHtml(m.name)}"
+                    title="Inspect Git Diff, 1-Click Merge & Live Logs"
+                  >
+                    Inspect
+                  </button>
+                  ${
+                    st !== "killed"
+                      ? `<button type="button" class="agent-kill-btn ${confirming ? "confirming" : ""}" data-kill-agent="${escapeHtml(m.name)}" title="Terminate worker">
+                          ${confirming ? "Confirm?" : "Kill"}
+                         </button>`
+                      : ""
+                  }
+                </div>
               </div>
               <div class="agent-badges">
                 <span class="meta-badge badge-driver">${escapeHtml(driverBadge)}</span>
@@ -433,6 +513,9 @@
     }
 
     renderMentionQuickBar();
+    if (state.inspectorOpen && state.inspectorWorker) {
+      syncInspectorHeader();
+    }
   }
 
   function renderMentionQuickBar() {
@@ -466,17 +549,9 @@
       el.planContent.innerHTML = `
         <div class="plan-empty-card">
           <h4>No Swarm Plan Published Yet</h4>
-          <p style="margin:0">Coordinators can publish a structured goal and parallel workstream threads so everyone sees live progress:</p>
-          <pre>agent-swarm plan --json-str '{
-  "goal": {
-    "title": "Ship Multi-Agent Swarm",
-    "line": "Core store, runtime, CLI & web UI"
-  },
-  "threads": [
-    {"title": "Storage", "workers": ["core"]},
-    {"title": "Dashboard", "workers": ["web"]}
-  ]
-}'</pre>
+          <p style="margin:0">Click <strong>Presets</strong> in the header to launch a pre-wired team &amp; plan, or publish one via CLI:</p>
+          <pre>agent-swarm preset apply codex-claude-cross \\
+  --task "Implement feature & verify"</pre>
         </div>
       `;
       return;
@@ -485,7 +560,6 @@
     const memberMap = new Map(state.members.map((m) => [m.name, m]));
     const parts = [];
 
-    // Goal card
     const goal = plan.goal;
     if (goal) {
       const goalTitle = typeof goal === "string" ? goal : goal.title || "Swarm Goal";
@@ -500,7 +574,6 @@
       `);
     }
 
-    // Threads / workstreams / tasks
     const rawThreads = Array.isArray(plan.threads)
       ? plan.threads
       : Array.isArray(plan.workstreams)
@@ -527,17 +600,9 @@
             const clean = String(wName).replace(/^@/, "");
             const live = memberMap.get(clean);
             const st = live ? live.status : "waiting";
-            const dotCls =
-              st === "working"
-                ? "dot-working"
-                : st === "waiting"
-                ? "dot-waiting"
-                : st === "killed"
-                ? "dot-killed"
-                : "dot-stopped";
             return `
-              <span class="thread-worker-pill" data-insert-mention="@${escapeHtml(clean)}" title="@${escapeHtml(clean)} (${escapeHtml(st)})">
-                <span class="dot ${dotCls}"></span>
+              <span class="thread-worker-pill" data-inspect-or-mention="${escapeHtml(clean)}" title="Click to inspect @${escapeHtml(clean)} (${escapeHtml(st)})">
+                <span class="dot ${statusDotClass(st)}"></span>
                 @${escapeHtml(clean)}
               </span>
             `;
@@ -559,7 +624,6 @@
       parts.push(`<div class="threads-list">${cards.join("")}</div>`);
     }
 
-    // Optional tasks list
     if (Array.isArray(plan.tasks) && plan.tasks.length > 0) {
       const taskCards = plan.tasks.map((t, idx) => {
         const label = typeof t === "string" ? t : t.title || t.name || t.task || `Task ${idx + 1}`;
@@ -581,6 +645,351 @@
     }
 
     el.planContent.innerHTML = parts.join("");
+  }
+
+  /* ---------- Worker Inspector Drawer (Diff, Merge & Live Logs) ---------- */
+
+  function syncInspectorHeader() {
+    const member = state.members.find((m) => m.name === state.inspectorWorker);
+    const name = state.inspectorWorker || "worker";
+    const st = (member && member.status) || "waiting";
+    const wsMode = (member && member.workspace_mode) || "inherit";
+
+    el.inspectorAgentName.textContent = `@${name}`;
+    el.inspectorStatusDot.className = `dot ${statusDotClass(st)}`;
+    el.inspectorStatusTag.className = `agent-status-label status-tag-${st}`;
+    el.inspectorStatusTag.textContent = st;
+    el.inspectorDriverBadge.textContent = member ? formatDriverBadge(member) : "spawn";
+    el.inspectorWorkspaceBadge.textContent = wsMode;
+    el.inspectorWorkspaceBadge.className =
+      "meta-badge" + (wsMode !== "inherit" ? " badge-worktree" : "");
+
+    const canMerge = wsMode === "worktree" || wsMode === "branch";
+    el.mergeWorktreeBtn.disabled = !canMerge;
+    el.mergeWorktreeBtn.title = canMerge
+      ? `Merge ${member && member.branch_name ? member.branch_name : wsMode} into main repository`
+      : "Worker uses shared inherit workspace (no isolated branch to merge)";
+  }
+
+  function openInspector(workerName, preferredTab) {
+    state.inspectorWorker = workerName;
+    state.inspectorOpen = true;
+    if (preferredTab) {
+      state.inspectorTab = preferredTab;
+    }
+    el.inspectorBackdrop.classList.remove("hidden");
+    el.inspectorDrawer.classList.remove("hidden");
+    syncInspectorHeader();
+    switchInspectorTab(state.inspectorTab);
+  }
+
+  function closeInspector() {
+    state.inspectorOpen = false;
+    stopLogPolling();
+    el.inspectorBackdrop.classList.add("hidden");
+    el.inspectorDrawer.classList.add("hidden");
+  }
+
+  function switchInspectorTab(tabName) {
+    state.inspectorTab = tabName === "logs" ? "logs" : "diff";
+    const isDiff = state.inspectorTab === "diff";
+    el.tabBtnDiff.classList.toggle("active", isDiff);
+    el.tabBtnLogs.classList.toggle("active", !isDiff);
+    el.inspectorDiffPane.classList.toggle("hidden", !isDiff);
+    el.inspectorLogsPane.classList.toggle("hidden", isDiff);
+
+    if (isDiff) {
+      stopLogPolling();
+      loadWorkerDiff();
+    } else {
+      state.logAutoScroll = true;
+      loadWorkerLogs();
+      syncLogPolling();
+    }
+  }
+
+  function renderUnifiedPatchHtml(patchText) {
+    const lines = String(patchText || "").split("\n");
+    return lines
+      .map((line) => {
+        let cls = "diff-line-ctx";
+        if (
+          line.startsWith("diff --git") ||
+          line.startsWith("index ") ||
+          line.startsWith("--- ") ||
+          line.startsWith("+++ ")
+        ) {
+          cls = "diff-line-header";
+        } else if (line.startsWith("@@")) {
+          cls = "diff-line-hunk";
+        } else if (line.startsWith("+")) {
+          cls = "diff-line-add";
+        } else if (line.startsWith("-")) {
+          cls = "diff-line-del";
+        }
+        return `<div class="diff-line ${cls}">${escapeHtml(line) || " "}</div>`;
+      })
+      .join("");
+  }
+
+  async function loadWorkerDiff() {
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    el.diffSummaryPills.innerHTML = `<span class="meta-badge">Inspecting git workspace...</span>`;
+    try {
+      const data = await apiRequest(`/api/members/diff?name=${encodeURIComponent(worker)}`);
+      if (state.inspectorWorker !== worker) return;
+      state.inspectorDiffData = data;
+
+      const pills = [];
+      if (data.branch_name) {
+        pills.push(`<span class="meta-badge badge-worktree">branch: ${escapeHtml(data.branch_name)}</span>`);
+      } else {
+        pills.push(`<span class="meta-badge">mode: ${escapeHtml(data.mode || "inherit")}</span>`);
+      }
+      const ahead = Number(data.commits_ahead || 0);
+      pills.push(
+        `<span class="meta-badge ${ahead > 0 ? "badge-ahead" : ""}">${ahead} commit${ahead === 1 ? "" : "s"} ahead</span>`
+      );
+      pills.push(
+        data.dirty
+          ? `<span class="meta-badge badge-dirty">uncommitted edits</span>`
+          : `<span class="meta-badge">clean tree</span>`
+      );
+      el.diffSummaryPills.innerHTML = pills.join("");
+
+      const sections = [];
+
+      if (Array.isArray(data.commit_log) && data.commit_log.length > 0) {
+        const commitRows = data.commit_log
+          .map((c) => `<div>• ${escapeHtml(c)}</div>`)
+          .join("");
+        sections.push(`
+          <div class="diff-section-box">
+            <div class="diff-section-title">COMMITS AHEAD OF BASE (${data.commit_log.length})</div>
+            <div class="diff-commits-list">${commitRows}</div>
+          </div>
+        `);
+      }
+
+      if (Array.isArray(data.status_files) && data.status_files.length > 0) {
+        const fileRows = data.status_files
+          .map((f) => {
+            const st = String(f.status || "M").trim();
+            const bucket = st === "A" ? "A" : st === "D" ? "D" : st.includes("?") ? "U" : "M";
+            return `
+              <div class="diff-file-row">
+                <span class="file-status-pill file-st-${bucket}">${escapeHtml(st)}</span>
+                <span>${escapeHtml(f.path || "")}</span>
+              </div>
+            `;
+          })
+          .join("");
+        sections.push(`
+          <div class="diff-section-box">
+            <div class="diff-section-title">UNCOMMITTED WORKING TREE FILES (${data.status_files.length})</div>
+            <div class="diff-files-list">${fileRows}</div>
+          </div>
+        `);
+      }
+
+      if (data.patch && String(data.patch).trim()) {
+        sections.push(`
+          <div class="diff-viewer-box">${renderUnifiedPatchHtml(data.patch)}</div>
+          ${
+            data.truncated
+              ? `<div class="diff-empty-banner">Patch preview truncated to max character limit. Run <code>agent-swarm diff ${escapeHtml(worker)}</code> for full output.</div>`
+              : ""
+          }
+        `);
+      } else {
+        sections.push(`
+          <div class="diff-empty-banner">
+            No diff against base repository HEAD for <strong>@${escapeHtml(worker)}</strong>.
+          </div>
+        `);
+      }
+
+      el.diffInspectorBody.innerHTML = sections.join("");
+    } catch (err) {
+      el.diffSummaryPills.innerHTML = `<span class="meta-badge">Diff unavailable</span>`;
+      el.diffInspectorBody.innerHTML = `<div class="diff-empty-banner">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function formatLogHtml(rawContent) {
+    const escaped = escapeHtml(rawContent);
+    return escaped.replace(
+      /^(=== Turn (?:start|end).*===)$/gm,
+      '<span class="log-turn-marker">$1</span>'
+    );
+  }
+
+  async function loadWorkerLogs() {
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    const lines = Number(el.logLinesSelect.value || 200);
+    try {
+      const data = await apiRequest(
+        `/api/members/logs?name=${encodeURIComponent(worker)}&lines=${lines}`
+      );
+      if (state.inspectorWorker !== worker) return;
+
+      const lineCount = Number(data.lines || 0);
+      el.logsMetaInfo.innerHTML = `
+        <span class="meta-badge">${lineCount} line${lineCount === 1 ? "" : "s"}</span>
+        ${data.log_path ? `<span class="meta-badge" title="${escapeHtml(data.log_path)}">${escapeHtml(String(data.log_path).split("/").slice(-2).join("/"))}</span>` : ""}
+      `;
+
+      if (!data.exists || !data.content) {
+        el.workerLogPre.textContent = `No turn logs recorded for @${worker} yet.\nLogs appear automatically as soon as the worker executes a turn.`;
+      } else {
+        el.workerLogPre.innerHTML = formatLogHtml(data.content);
+        if (state.logAutoScroll) {
+          el.terminalLogContainer.scrollTop = el.terminalLogContainer.scrollHeight;
+        }
+      }
+    } catch (err) {
+      el.workerLogPre.textContent = `Failed loading logs: ${err.message}`;
+    }
+  }
+
+  function stopLogPolling() {
+    if (state.logPollTimer) {
+      clearInterval(state.logPollTimer);
+      state.logPollTimer = null;
+    }
+  }
+
+  function syncLogPolling() {
+    stopLogPolling();
+    if (
+      state.inspectorOpen &&
+      state.inspectorTab === "logs" &&
+      el.liveLogPollToggle.checked
+    ) {
+      state.logPollTimer = setInterval(() => {
+        loadWorkerLogs();
+      }, 1500);
+    }
+  }
+
+  async function handleMergeWorktree() {
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    const sender = el.senderSelect.value || "human";
+    el.mergeWorktreeBtn.disabled = true;
+    const origLabel = el.mergeWorktreeBtn.textContent;
+    el.mergeWorktreeBtn.textContent = "Merging...";
+    try {
+      const res = await apiRequest("/api/members/merge", {
+        method: "POST",
+        body: { name: worker, sender },
+      });
+      if (res.audit_message) {
+        ingestMessage(res.audit_message, false);
+      }
+      showToast(res.summary || `Merged @${worker} into main repo`, "ok");
+      await loadWorkerDiff();
+    } catch (err) {
+      showToast(`Merge failed: ${err.message}`, "error");
+    } finally {
+      el.mergeWorktreeBtn.textContent = origLabel;
+      syncInspectorHeader();
+    }
+  }
+
+  function handleRequestRevision() {
+    const worker = state.inspectorWorker;
+    if (!worker) return;
+    closeInspector();
+    insertIntoComposer(`@${worker} Please revise: `, true);
+  }
+
+  /* ---------- Quick Presets Modal ---------- */
+
+  function normalizePresetsPayload(rawPresets) {
+    if (Array.isArray(rawPresets) && rawPresets.length > 0) {
+      return rawPresets.map((p) => {
+        if (typeof p === "string") {
+          return { name: p, title: p, description: "", workers: [] };
+        }
+        const workers = Array.isArray(p.workers)
+          ? p.workers.map((w) => (typeof w === "string" ? w : w.name || ""))
+          : Array.isArray(p.members)
+          ? p.members.map((w) => (typeof w === "string" ? w : w.name || ""))
+          : [];
+        return {
+          name: p.name || p.id || "preset",
+          title: p.title || p.name || "Team Preset",
+          description: p.description || p.summary || "",
+          workers: workers.filter(Boolean),
+        };
+      });
+    }
+    if (rawPresets && typeof rawPresets === "object") {
+      const entries = Object.entries(rawPresets);
+      if (entries.length > 0) {
+        return entries.map(([key, val]) => {
+          const obj = val && typeof val === "object" ? val : {};
+          const workers = Array.isArray(obj.workers)
+            ? obj.workers.map((w) => (typeof w === "string" ? w : w.name || ""))
+            : Array.isArray(obj.members)
+            ? obj.members.map((w) => (typeof w === "string" ? w : w.name || ""))
+            : [];
+          return {
+            name: obj.name || key,
+            title: obj.title || key,
+            description: obj.description || obj.summary || "",
+            workers: workers.filter(Boolean),
+          };
+        });
+      }
+    }
+    return FALLBACK_PRESETS;
+  }
+
+  function renderPresetCards() {
+    if (!state.presets.some((p) => p.name === state.selectedPreset) && state.presets[0]) {
+      state.selectedPreset = state.presets[0].name;
+    }
+    el.presetCardsGrid.innerHTML = state.presets
+      .map((p) => {
+        const selected = p.name === state.selectedPreset;
+        const workerBadges = (p.workers || [])
+          .map((w) => `<span class="meta-badge">${escapeHtml(w)}</span>`)
+          .join("");
+        return `
+          <div class="preset-card ${selected ? "selected" : ""}" data-select-preset="${escapeHtml(p.name)}">
+            <div class="preset-card-top">
+              <span class="preset-card-name">${escapeHtml(p.name)}</span>
+              ${p.title && p.title !== p.name ? `<span class="meta-badge badge-driver">${escapeHtml(p.title)}</span>` : ""}
+            </div>
+            ${p.description ? `<div class="preset-card-desc">${escapeHtml(p.description)}</div>` : ""}
+            ${workerBadges ? `<div class="agent-badges">${workerBadges}</div>` : ""}
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async function openPresetsModal() {
+    el.presetsModal.classList.remove("hidden");
+    renderPresetCards();
+    el.presetTaskInput.focus();
+    try {
+      const data = await apiRequest("/api/presets");
+      if (data.presets) {
+        state.presets = normalizePresetsPayload(data.presets);
+        renderPresetCards();
+      }
+    } catch (_) {
+      // Keep fallback presets rendered cleanly if endpoint isn't ready yet
+    }
+  }
+
+  function closePresetsModal() {
+    el.presetsModal.classList.add("hidden");
   }
 
   /* ---------- Rendering: Message Board ---------- */
@@ -687,7 +1096,6 @@
     const targetId = `msg-${seqNum}`;
     let card = document.getElementById(targetId);
 
-    // If filtered out by active channel or query, clear filter / switch to All Channels so #seq can be revealed!
     if (!card && state.messagesBySeq.has(Number(seqNum))) {
       state.activeChannel = "*";
       state.filterQuery = "";
@@ -817,21 +1225,31 @@
     }
   }
 
+  function toggleDrawer(force) {
+    state.drawerOpen = typeof force === "boolean" ? force : !state.drawerOpen;
+    el.workspaceGrid.classList.toggle("drawer-closed", !state.drawerOpen);
+    el.togglePlanBtn.classList.toggle("active", state.drawerOpen);
+  }
+
   function bindEvents() {
-    // Theme toggle
     el.themeToggleBtn.addEventListener("click", () => {
       const next = el.html.getAttribute("data-theme") === "dark" ? "light" : "dark";
       applyTheme(next);
     });
 
-    // Overview drawer toggle
-    function toggleDrawer(force) {
-      state.drawerOpen = typeof force === "boolean" ? force : !state.drawerOpen;
-      el.workspaceGrid.classList.toggle("drawer-closed", !state.drawerOpen);
-      el.togglePlanBtn.classList.toggle("active", state.drawerOpen);
-    }
     el.togglePlanBtn.addEventListener("click", () => toggleDrawer());
     el.closeDrawerBtn.addEventListener("click", () => toggleDrawer(false));
+
+    // Global Escape handler for modal & slide-over inspector
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!el.presetsModal.classList.contains("hidden")) {
+          closePresetsModal();
+        } else if (state.inspectorOpen) {
+          closeInspector();
+        }
+      }
+    });
 
     // Editable Swarm Title
     el.titleDisplayBtn.addEventListener("click", () => {
@@ -870,14 +1288,14 @@
       }
     });
 
-    // Stall badge prefill
     el.stallBadge.addEventListener("click", () => {
       insertIntoComposer("@coordinator [stall] Board appears idle — checking worker progress.");
     });
 
     // Copy join command
     el.copyJoinBtn.addEventListener("click", async () => {
-      const rawName = (el.joinNameInput.value || "dev").trim().replace(/[^a-z0-9_-]/gi, "").toLowerCase() || "dev";
+      const rawName =
+        (el.joinNameInput.value || "dev").trim().replace(/[^a-z0-9_-]/gi, "").toLowerCase() || "dev";
       el.joinNameInput.value = rawName;
       const dbFlag = state.dbPath ? ` --db "${state.dbPath}"` : "";
       const cmd = `agent-swarm join ${rawName}${dbFlag}`;
@@ -896,6 +1314,80 @@
       setTimeout(() => {
         el.copyJoinLabel.textContent = "Copy join cmd";
       }, 1600);
+    });
+
+    // Presets modal events
+    el.openPresetsBtn.addEventListener("click", openPresetsModal);
+    el.closePresetsModalBtn.addEventListener("click", closePresetsModal);
+    el.cancelPresetsModalBtn.addEventListener("click", closePresetsModal);
+    el.presetsModal.addEventListener("click", (e) => {
+      if (e.target === el.presetsModal) closePresetsModal();
+    });
+
+    el.presetCardsGrid.addEventListener("click", (e) => {
+      const card = e.target.closest("[data-select-preset]");
+      if (card) {
+        state.selectedPreset = card.dataset.selectPreset;
+        renderPresetCards();
+      }
+    });
+
+    el.presetLaunchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const task = el.presetTaskInput.value.trim();
+      if (!task) return;
+      const payload = {
+        preset: state.selectedPreset,
+        task,
+      };
+      if (el.presetAuthorDriver.value) payload.author_driver = el.presetAuthorDriver.value;
+      if (el.presetVerifierDriver.value) payload.verifier_driver = el.presetVerifierDriver.value;
+
+      el.launchPresetBtn.disabled = true;
+      const origText = el.launchPresetBtn.textContent;
+      el.launchPresetBtn.textContent = "Launching...";
+      try {
+        await apiRequest("/api/presets/apply", {
+          method: "POST",
+          body: payload,
+        });
+        el.presetTaskInput.value = "";
+        closePresetsModal();
+        toggleDrawer(true);
+        const [snap, msgPayload] = await Promise.all([
+          apiRequest("/api/state"),
+          apiRequest(`/api/messages?since=${state.sseCursor}&channel=*&limit=300`),
+        ]);
+        applyStateSnapshot(snap);
+        for (const m of msgPayload.messages || []) {
+          ingestMessage(m, false);
+        }
+        showToast(`Launched preset '${payload.preset}'`, "ok");
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        el.launchPresetBtn.disabled = false;
+        el.launchPresetBtn.textContent = origText;
+      }
+    });
+
+    // Inspector Drawer events
+    el.closeInspectorBtn.addEventListener("click", closeInspector);
+    el.inspectorBackdrop.addEventListener("click", closeInspector);
+    el.tabBtnDiff.addEventListener("click", () => switchInspectorTab("diff"));
+    el.tabBtnLogs.addEventListener("click", () => switchInspectorTab("logs"));
+    el.refreshDiffBtn.addEventListener("click", loadWorkerDiff);
+    el.mergeWorktreeBtn.addEventListener("click", handleMergeWorktree);
+    el.requestRevisionBtn.addEventListener("click", handleRequestRevision);
+    el.refreshLogsBtn.addEventListener("click", loadWorkerLogs);
+    el.logLinesSelect.addEventListener("change", loadWorkerLogs);
+    el.liveLogPollToggle.addEventListener("change", syncLogPolling);
+    el.terminalLogContainer.addEventListener("scroll", () => {
+      const dist =
+        el.terminalLogContainer.scrollHeight -
+        el.terminalLogContainer.scrollTop -
+        el.terminalLogContainer.clientHeight;
+      state.logAutoScroll = dist < 36;
     });
 
     // New channel inline form
@@ -945,6 +1437,12 @@
     });
 
     el.rosterList.addEventListener("click", (e) => {
+      const inspectBtn = e.target.closest("[data-inspect-agent]");
+      if (inspectBtn) {
+        e.stopPropagation();
+        openInspector(inspectBtn.dataset.inspectAgent, "diff");
+        return;
+      }
       const killBtn = e.target.closest("[data-kill-agent]");
       if (killBtn) {
         e.stopPropagation();
@@ -957,10 +1455,17 @@
       }
     });
 
-    // Plan drawer worker mention clicks
+    // Plan drawer worker clicks (opens inspector if member exists, else inserts @mention)
     el.planContent.addEventListener("click", (e) => {
-      const chip = e.target.closest("[data-insert-mention]");
-      if (chip) insertIntoComposer(chip.dataset.insertMention);
+      const pill = e.target.closest("[data-inspect-or-mention]");
+      if (pill) {
+        const name = pill.dataset.inspectOrMention;
+        if (state.members.some((m) => m.name === name)) {
+          openInspector(name, "diff");
+        } else {
+          insertIntoComposer(`@${name}`);
+        }
+      }
     });
 
     // Quick mention bar
@@ -969,7 +1474,7 @@
       if (btn) insertIntoComposer(btn.dataset.insertMention);
     });
 
-    // Message stream interactive chips (#seq jump, @mention insert, #channel switch)
+    // Message stream interactive chips
     el.messageStream.addEventListener("click", (e) => {
       const seqRef = e.target.closest("[data-seq-ref]");
       if (seqRef) {
@@ -993,7 +1498,6 @@
       }
     });
 
-    // Auto-scroll detection
     el.messageStream.addEventListener("scroll", () => {
       const dist =
         el.messageStream.scrollHeight - el.messageStream.scrollTop - el.messageStream.clientHeight;
@@ -1008,13 +1512,11 @@
       scrollToBottom();
     });
 
-    // Filter search box
     el.messageFilterInput.addEventListener("input", () => {
       state.filterQuery = el.messageFilterInput.value.trim();
       renderAllMessages();
     });
 
-    // Composer Enter-to-send (Shift+Enter newline)
     el.composerInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();

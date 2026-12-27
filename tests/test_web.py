@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -11,15 +13,35 @@ from pathlib import Path
 from typing import Any, Dict, Tuple
 from urllib.parse import urlparse
 
+from agent_swarm.runner import SwarmRunner
 from agent_swarm.store import SwarmStore
 from agent_swarm.web_server import SwarmWebServer
+from agent_swarm.workspaces import WorkspaceManager
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CLI_BIN = REPO_ROOT / "bin" / "agent-swarm"
 
 
 class TestSwarmWebServer(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
-        self.db_path = Path(self.tmpdir.name) / ".swarm" / "swarm.db"
+        self.repo_dir = Path(self.tmpdir.name) / "web_repo"
+        self.repo_dir.mkdir()
+        subprocess.run(["git", "init"], cwd=str(self.repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Web Test"], cwd=str(self.repo_dir), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "web@example.com"],
+            cwd=str(self.repo_dir),
+            check=True,
+            capture_output=True,
+        )
+        (self.repo_dir / "README.md").write_text("# Web Repo\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(self.repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=str(self.repo_dir), check=True, capture_output=True)
+
+        self.db_path = self.repo_dir / ".swarm" / "swarm.db"
         self.store = SwarmStore(self.db_path)
+        self.store.set_meta("workspace_root", str(self.repo_dir))
         self.store.set_title("Web Dashboard Test Swarm")
         self.store.set_plan(
             {
@@ -27,7 +49,7 @@ class TestSwarmWebServer(unittest.TestCase):
                 "threads": [{"name": "ui", "workers": ["web"], "status": "working"}],
             }
         )
-        self.store.add_member("web-worker", brief="Build frontend", driver="mock")
+        self.store.add_member("web-worker", brief="Build frontend", driver="mock", workspace_path=str(self.repo_dir))
         self.server = SwarmWebServer(self.store, host="127.0.0.1", port=0)
         self.base_url = self.server.start_in_thread()
 
@@ -36,12 +58,14 @@ class TestSwarmWebServer(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def _get(self, path: str) -> Tuple[int, Dict[str, str], bytes]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(f"{self.base_url}{path}", method="GET")
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with opener.open(req, timeout=5) as resp:
             headers = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, headers, resp.read()
 
     def _post_json(self, path: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}{path}",
@@ -49,7 +73,7 @@ class TestSwarmWebServer(unittest.TestCase):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with opener.open(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
     def test_static_assets_and_rest_api_endpoints(self) -> None:
@@ -75,6 +99,14 @@ class TestSwarmWebServer(unittest.TestCase):
         health = json.loads(raw_health.decode("utf-8"))
         self.assertTrue(health["ok"])
         self.assertEqual(health["title"], "Web Dashboard Test Swarm")
+
+        # Verify SwarmWebServer bind never invokes blocking socket.getfqdn() (macOS CI regression guard)
+        import socket
+        from unittest.mock import patch
+
+        with patch.object(socket, "getfqdn", side_effect=AssertionError("server_bind must not call socket.getfqdn")):
+            extra_srv = SwarmWebServer(self.store, host="127.0.0.1", port=0)
+            extra_srv.stop()
 
         # POST /api/channels
         ch_status, ch_resp = self._post_json("/api/channels", {"name": "ui-feed", "topic": "UI updates"})
@@ -114,6 +146,75 @@ class TestSwarmWebServer(unittest.TestCase):
         k_status, _ = self._post_json("/api/members/kill", {"name": "web-worker"})
         self.assertIn(k_status, (200, 201))
         self.assertEqual(self.store.get_member("web-worker").status, "killed")
+
+    def test_v020_diff_logs_merge_and_presets_endpoints(self) -> None:
+        # Prepare a worktree worker, run a mock turn to generate logs, and commit a new file in the worktree
+        wm = WorkspaceManager(self.repo_dir)
+        wt_path_str, branch_name = wm.prepare("wt-ui", mode="worktree")
+        wt_path = Path(wt_path_str)
+        self.store.add_member(
+            "wt-ui",
+            brief="Create ui_widget.py",
+            mode="spawn",
+            driver="mock",
+            workspace_mode="worktree",
+            workspace_path=wt_path_str,
+            branch_name=branch_name,
+        )
+        runner = SwarmRunner(self.store, repo_root=self.repo_dir, poll_interval=0.05)
+        runner.tick_once()
+
+        (wt_path / "ui_widget.py").write_text("WIDGET = 'ready'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "ui_widget.py"], cwd=str(wt_path), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Add ui_widget.py"], cwd=str(wt_path), check=True, capture_output=True)
+
+        # 1. GET /api/members/diff?name=wt-ui
+        status, _, raw_diff = self._get("/api/members/diff?name=wt-ui")
+        self.assertEqual(status, 200)
+        diff_data = json.loads(raw_diff.decode("utf-8"))
+        self.assertTrue(diff_data["ok"])
+        self.assertGreaterEqual(diff_data["commits_ahead"], 1)
+        self.assertIn("ui_widget.py", diff_data["patch"])
+
+        # 2. GET /api/members/logs?name=wt-ui&lines=100
+        status, _, raw_logs = self._get("/api/members/logs?name=wt-ui&lines=100")
+        self.assertEqual(status, 200)
+        logs_data = json.loads(raw_logs.decode("utf-8"))
+        self.assertTrue(logs_data["ok"])
+        self.assertTrue(logs_data["exists"])
+        self.assertIn("Turn", logs_data["content"])
+
+        # 3. POST /api/members/merge -> 1-click merge into main repo + board audit message
+        self.assertFalse((self.repo_dir / "ui_widget.py").exists())
+        m_status, m_resp = self._post_json("/api/members/merge", {"name": "wt-ui", "sender": "human"})
+        self.assertEqual(m_status, 200, f"Web merge failed: {m_resp}")
+        self.assertTrue(m_resp["ok"])
+        self.assertTrue((self.repo_dir / "ui_widget.py").exists())
+        board_texts = [m.text for m in self.store.read_messages(since=0, channel="main")]
+        self.assertTrue(any("Merged branch" in t and "wt-ui" in t for t in board_texts))
+
+        # 4. GET /api/presets & POST /api/presets/apply
+        status, _, raw_presets = self._get("/api/presets")
+        self.assertEqual(status, 200)
+        presets_data = json.loads(raw_presets.decode("utf-8"))
+        self.assertTrue(presets_data["ok"])
+        self.assertTrue(presets_data["presets"])
+
+        p_status, p_resp = self._post_json(
+            "/api/presets/apply",
+            {
+                "preset": "review-council",
+                "task": "Audit architecture and security",
+                "author_driver": "mock",
+                "verifier_driver": "mock",
+                "auto_daemon": False,
+            },
+        )
+        self.assertIn(p_status, (200, 201), f"Preset apply via Web API failed: {p_resp}")
+        self.assertTrue(p_resp.get("ok", True))
+        member_names = {m.name for m in self.store.list_members(include_killed=False)}
+        self.assertIn("arch-reviewer", member_names)
+        self.assertIn("security-reviewer", member_names)
 
     def test_sse_events_streaming_wakeup(self) -> None:
         parsed = urlparse(self.base_url)

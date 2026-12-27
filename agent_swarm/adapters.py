@@ -7,9 +7,11 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Type, Union
+from typing import IO, TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 if TYPE_CHECKING:
     from agent_swarm.protocol import MemberRecord, MessageRecord
@@ -17,6 +19,26 @@ if TYPE_CHECKING:
 
 
 PACKAGE_ROOT: Path = Path(__file__).resolve().parent.parent
+
+_STANDARD_GUI_PATH_DIRS: Tuple[str, ...] = (
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "~/.local/bin",
+    "~/.cargo/bin",
+    "~/.npm-global/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+)
+
+_CODEX_APP_BUNDLE_CANDIDATES: Tuple[str, ...] = (
+    "/Applications/Codex.app/Contents/Resources/codex",
+    "/Applications/Codex.app/Contents/MacOS/codex",
+    "/Applications/Codex.app/Contents/Resources/bin/codex",
+    "~/Applications/Codex.app/Contents/Resources/codex",
+)
 
 _QUOTA_PATTERNS = (
     "quota",
@@ -63,6 +85,46 @@ class AdapterResult:
     returncode: int = 0
 
 
+def build_gui_safe_path(
+    existing_path: Optional[str] = None,
+    extra_dirs: Optional[Sequence[Union[str, Path]]] = None,
+) -> str:
+    """Builds a deduplicated PATH safe for macOS GUI-launched apps (e.g. Codex.app from Dock)."""
+    base_path = os.environ.get("PATH", "") if existing_path is None else existing_path
+    ordered: List[str] = []
+    seen = set()
+
+    def _add(entry: str) -> None:
+        cleaned = os.path.expanduser(entry.strip())
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+
+    if extra_dirs:
+        for d in extra_dirs:
+            _add(str(d))
+
+    if base_path:
+        for segment in base_path.split(os.pathsep):
+            _add(segment)
+
+    for std_dir in _STANDARD_GUI_PATH_DIRS:
+        _add(std_dir)
+
+    return os.pathsep.join(ordered)
+
+
+def get_worker_log_path(db_path: Union[str, Path], worker_name: str) -> Path:
+    resolved_db = Path(db_path).expanduser().resolve()
+    logs_dir = resolved_db.parent / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    return logs_dir / f"{worker_name}.log"
+
+
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def is_quota_error(text: str) -> bool:
     if not text:
         return False
@@ -78,7 +140,7 @@ def resolve_cli_bin(repo_root: Optional[Union[str, Path]] = None) -> Path:
     pkg_bin = PACKAGE_ROOT / "bin" / "agent-swarm"
     if pkg_bin.exists():
         return pkg_bin
-    which_bin = shutil.which("agent-swarm")
+    which_bin = shutil.which("agent-swarm", path=build_gui_safe_path())
     if which_bin:
         return Path(which_bin)
     return pkg_bin
@@ -157,13 +219,53 @@ class BaseAdapter:
     default_binary: Optional[str] = None
     env_override_var: Optional[str] = None
     default_models: Sequence[str] = ()
+    app_bundle_candidates: Sequence[str] = ()
     description: str = ""
+
+    def resolve_binary_path(self) -> Optional[str]:
+        gui_path = build_gui_safe_path()
+        if self.env_override_var:
+            override = os.environ.get(self.env_override_var, "").strip()
+            if override:
+                tokens = shlex.split(override)
+                if tokens:
+                    first = os.path.expanduser(tokens[0])
+                    if os.path.isfile(first) and os.access(first, os.X_OK):
+                        return first
+                    found = shutil.which(first, path=gui_path)
+                    if found:
+                        return found
+
+        if self.default_binary:
+            found = shutil.which(self.default_binary, path=gui_path)
+            if found:
+                return found
+
+        for raw_candidate in self.app_bundle_candidates:
+            candidate = os.path.expanduser(raw_candidate)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+
+        return None
 
     def resolve_command_prefix(self) -> List[str]:
         if self.env_override_var:
             override = os.environ.get(self.env_override_var, "").strip()
             if override:
-                return shlex.split(override)
+                tokens = shlex.split(override)
+                if tokens:
+                    first = os.path.expanduser(tokens[0])
+                    if not os.path.isabs(first):
+                        resolved = shutil.which(first, path=build_gui_safe_path())
+                        if resolved:
+                            tokens[0] = resolved
+                    else:
+                        tokens[0] = first
+                return tokens
+
+        resolved_bin = self.resolve_binary_path()
+        if resolved_bin:
+            return [resolved_bin]
         if self.default_binary:
             return [self.default_binary]
         return []
@@ -195,6 +297,18 @@ class BaseAdapter:
         ws.mkdir(parents=True, exist_ok=True)
         return ws
 
+    def resolve_db_for_logs(
+        self,
+        ws_path: Path,
+        store: Optional[SwarmStore] = None,
+    ) -> Path:
+        if store is not None:
+            return Path(store.db_path).expanduser().resolve()
+        env_db = os.environ.get("SWARM_DB", "").strip()
+        if env_db:
+            return Path(env_db).expanduser().resolve()
+        return (ws_path / ".swarm" / "swarm.db").resolve()
+
     def build_env(
         self,
         member: MemberRecord,
@@ -215,7 +329,7 @@ class BaseAdapter:
             ensure_ascii=False,
         )
 
-        # Ensure `agent-swarm` CLI and `agent_swarm` Python package are always reachable
+        # Ensure `agent-swarm` CLI, standard macOS GUI dirs (/opt/homebrew/bin, etc.), and package root are reachable
         path_entries: List[str] = []
         if repo_root is not None:
             repo_bin = Path(repo_root).expanduser().resolve() / "bin"
@@ -225,9 +339,10 @@ class BaseAdapter:
         if pkg_bin.exists() and str(pkg_bin) not in path_entries:
             path_entries.append(str(pkg_bin))
 
-        existing_path = env.get("PATH", "")
-        if path_entries:
-            env["PATH"] = os.pathsep.join([*path_entries, existing_path]) if existing_path else os.pathsep.join(path_entries)
+        env["PATH"] = build_gui_safe_path(
+            existing_path=env.get("PATH", ""),
+            extra_dirs=path_entries,
+        )
 
         existing_py = env.get("PYTHONPATH", "")
         pkg_root_str = str(PACKAGE_ROOT)
@@ -237,6 +352,134 @@ class BaseAdapter:
             env["PYTHONPATH"] = f"{pkg_root_str}{os.pathsep}{existing_py}"
 
         return env
+
+    def _run_subprocess_streaming(
+        self,
+        cmd: List[str],
+        *,
+        cwd: Path,
+        env: Dict[str, str],
+        log_path: Path,
+        max_unread_seq: int,
+        timeout: Optional[float],
+        stdin_text: Optional[str] = None,
+        write_turn_header: bool = True,
+        write_turn_footer: bool = True,
+    ) -> Tuple[int, str, str]:
+        """Executes a worker subprocess while streaming stdout & stderr lines live to log_path."""
+        log_lock = threading.Lock()
+        stdout_chunks: List[str] = []
+        stderr_chunks: List[str] = []
+
+        with open(log_path, "a", encoding="utf-8") as log_fh:
+            if write_turn_header:
+                log_fh.write(f"=== Turn start {_utc_iso_now()} (seq #{max_unread_seq}) ===\n")
+                log_fh.flush()
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+            except FileNotFoundError as exc:
+                msg = f"Executable not found ({cmd[0]}): {exc}\n"
+                log_fh.write(f"[stderr] {msg}")
+                if write_turn_footer:
+                    log_fh.write("=== Turn end (rc=127) ===\n")
+                log_fh.flush()
+                raise
+            except OSError as exc:
+                msg = f"Failed to start command ({cmd[0]}): {exc}\n"
+                log_fh.write(f"[stderr] {msg}")
+                if write_turn_footer:
+                    log_fh.write("=== Turn end (rc=127) ===\n")
+                log_fh.flush()
+                raise
+
+            def _feed_stdin() -> None:
+                if proc.stdin is None:
+                    return
+                try:
+                    if stdin_text:
+                        proc.stdin.write(stdin_text)
+                        proc.stdin.flush()
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+            def _drain(pipe: Optional[IO[str]], sink: List[str], prefix: str) -> None:
+                if pipe is None:
+                    return
+                try:
+                    for line in iter(pipe.readline, ""):
+                        sink.append(line)
+                        with log_lock:
+                            out_line = f"{prefix}{line}" if prefix else line
+                            if not out_line.endswith("\n"):
+                                out_line += "\n"
+                            log_fh.write(out_line)
+                            log_fh.flush()
+                finally:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+            stdin_thread: Optional[threading.Thread] = None
+            if stdin_text is not None:
+                stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+                stdin_thread.start()
+
+            out_thread = threading.Thread(
+                target=_drain,
+                args=(proc.stdout, stdout_chunks, ""),
+                daemon=True,
+            )
+            err_thread = threading.Thread(
+                target=_drain,
+                args=(proc.stderr, stderr_chunks, "[stderr] "),
+                daemon=True,
+            )
+            out_thread.start()
+            err_thread.start()
+
+            try:
+                returncode = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                out_thread.join(timeout=2.0)
+                err_thread.join(timeout=2.0)
+                if stdin_thread is not None:
+                    stdin_thread.join(timeout=1.0)
+                with log_lock:
+                    log_fh.write(f"[stderr] Worker timed out after {timeout}s\n")
+                    if write_turn_footer:
+                        log_fh.write("=== Turn end (rc=124) ===\n")
+                    log_fh.flush()
+                raise
+
+            out_thread.join(timeout=5.0)
+            err_thread.join(timeout=5.0)
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=1.0)
+
+            if write_turn_footer:
+                with log_lock:
+                    log_fh.write(f"=== Turn end (rc={returncode}) ===\n")
+                    log_fh.flush()
+
+        return returncode, "".join(stdout_chunks), "".join(stderr_chunks)
 
     def run(
         self,
@@ -255,7 +498,8 @@ class CodexAdapter(BaseAdapter):
     default_binary = "codex"
     env_override_var = "SWARM_CODEX_CMD"
     default_models = ("gpt-5-codex", "gpt-5", "o3")
-    description = "OpenAI Codex CLI headless exec / resume driver"
+    app_bundle_candidates = _CODEX_APP_BUNDLE_CANDIDATES
+    description = "OpenAI Codex CLI / Codex.app headless exec & resume driver"
 
     def build_command(
         self,
@@ -337,7 +581,6 @@ class CodexAdapter(BaseAdapter):
                     plain_lines.append(raw_line)
                     continue
 
-                # Session / thread identifier extraction
                 for key in ("thread_id", "session_id", "conversation_id"):
                     val = obj.get(key)
                     if isinstance(val, str) and val.strip():
@@ -348,7 +591,6 @@ class CodexAdapter(BaseAdapter):
 
                 ev_type = str(obj.get("type") or "")
 
-                # Error extraction
                 if ev_type in ("error", "turn.failed"):
                     err_val = obj.get("error") or obj.get("message")
                     if isinstance(err_val, dict):
@@ -358,7 +600,6 @@ class CodexAdapter(BaseAdapter):
                         errors.append(str(err_val))
                     continue
 
-                # Message / item completion extraction
                 if "item" in obj:
                     messages.extend(self._extract_text_from_item(obj["item"]))
                 elif ev_type in ("item.completed", "agent_message", "assistant_message", "message", "result"):
@@ -420,7 +661,9 @@ class CodexAdapter(BaseAdapter):
         timeout: Optional[float] = None,
     ) -> AdapterResult:
         ws_path = self.resolve_workspace(member, repo_root)
-        db_path = store.db_path if store is not None else (ws_path / ".swarm" / "swarm.db")
+        db_path = self.resolve_db_for_logs(ws_path, store)
+        log_path = get_worker_log_path(db_path, member.name)
+        max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
         prompt = build_worker_prompt(member, unread, db_path, cli_bin)
         env = self.build_env(member, unread, db_path, repo_root)
@@ -429,14 +672,13 @@ class CodexAdapter(BaseAdapter):
         use_resume = bool(member.session_id)
         cmd = self.build_command(member, prompt, ws_path, resume=use_resume)
         try:
-            proc = subprocess.run(
+            rc, out_str, err_str = self._run_subprocess_streaming(
                 cmd,
-                cwd=str(ws_path),
+                cwd=ws_path,
                 env=env,
-                capture_output=True,
-                text=True,
+                log_path=log_path,
+                max_unread_seq=max_seq,
                 timeout=eff_timeout,
-                check=False,
             )
         except FileNotFoundError as exc:
             return AdapterResult(
@@ -455,24 +697,23 @@ class CodexAdapter(BaseAdapter):
                 returncode=124,
             )
 
-        result = self.parse_output(proc.stdout, proc.stderr, proc.returncode, member.session_id)
+        result = self.parse_output(out_str, err_str, rc, member.session_id)
 
         # Smooth fallback if `codex exec resume` failed due to CLI flag differences or expired session
         if not result.ok and use_resume and not result.quota_exhausted:
-            diag_lower = f"{proc.stderr}\n{proc.stdout}\n{result.error or ''}".lower()
+            diag_lower = f"{err_str}\n{out_str}\n{result.error or ''}".lower()
             if any(hint in diag_lower for hint in _RESUME_ERROR_HINTS):
                 fallback_cmd = self.build_command(member, prompt, ws_path, resume=False)
                 try:
-                    proc2 = subprocess.run(
+                    rc2, out2, err2 = self._run_subprocess_streaming(
                         fallback_cmd,
-                        cwd=str(ws_path),
+                        cwd=ws_path,
                         env=env,
-                        capture_output=True,
-                        text=True,
+                        log_path=log_path,
+                        max_unread_seq=max_seq,
                         timeout=eff_timeout,
-                        check=False,
                     )
-                    return self.parse_output(proc2.stdout, proc2.stderr, proc2.returncode, None)
+                    return self.parse_output(out2, err2, rc2, None)
                 except (FileNotFoundError, subprocess.TimeoutExpired):
                     pass
 
@@ -590,7 +831,9 @@ class ClaudeAdapter(BaseAdapter):
         timeout: Optional[float] = None,
     ) -> AdapterResult:
         ws_path = self.resolve_workspace(member, repo_root)
-        db_path = store.db_path if store is not None else (ws_path / ".swarm" / "swarm.db")
+        db_path = self.resolve_db_for_logs(ws_path, store)
+        log_path = get_worker_log_path(db_path, member.name)
+        max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
         prompt = build_worker_prompt(member, unread, db_path, cli_bin)
         env = self.build_env(member, unread, db_path, repo_root)
@@ -598,14 +841,13 @@ class ClaudeAdapter(BaseAdapter):
 
         cmd = self.build_command(member, prompt, resume=bool(member.session_id))
         try:
-            proc = subprocess.run(
+            rc, out_str, err_str = self._run_subprocess_streaming(
                 cmd,
-                cwd=str(ws_path),
+                cwd=ws_path,
                 env=env,
-                capture_output=True,
-                text=True,
+                log_path=log_path,
+                max_unread_seq=max_seq,
                 timeout=eff_timeout,
-                check=False,
             )
         except FileNotFoundError as exc:
             return AdapterResult(
@@ -624,7 +866,7 @@ class ClaudeAdapter(BaseAdapter):
                 returncode=124,
             )
 
-        return self.parse_output(proc.stdout, proc.stderr, proc.returncode, member.session_id)
+        return self.parse_output(out_str, err_str, rc, member.session_id)
 
 
 class GeminiAdapter(BaseAdapter):
@@ -651,7 +893,9 @@ class GeminiAdapter(BaseAdapter):
         timeout: Optional[float] = None,
     ) -> AdapterResult:
         ws_path = self.resolve_workspace(member, repo_root)
-        db_path = store.db_path if store is not None else (ws_path / ".swarm" / "swarm.db")
+        db_path = self.resolve_db_for_logs(ws_path, store)
+        log_path = get_worker_log_path(db_path, member.name)
+        max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
         prompt = build_worker_prompt(member, unread, db_path, cli_bin)
         env = self.build_env(member, unread, db_path, repo_root)
@@ -659,14 +903,13 @@ class GeminiAdapter(BaseAdapter):
 
         cmd = self.build_command(member, prompt)
         try:
-            proc = subprocess.run(
+            rc, out_str, err_str = self._run_subprocess_streaming(
                 cmd,
-                cwd=str(ws_path),
+                cwd=ws_path,
                 env=env,
-                capture_output=True,
-                text=True,
+                log_path=log_path,
+                max_unread_seq=max_seq,
                 timeout=eff_timeout,
-                check=False,
             )
         except FileNotFoundError as exc:
             return AdapterResult(
@@ -685,17 +928,17 @@ class GeminiAdapter(BaseAdapter):
                 returncode=124,
             )
 
-        out = (proc.stdout or "").strip()
-        err = (proc.stderr or "").strip()
+        out = (out_str or "").strip()
+        err = (err_str or "").strip()
         quota = is_quota_error(f"{err}\n{out}")
-        if proc.returncode != 0:
+        if rc != 0:
             return AdapterResult(
                 ok=False,
                 output=out,
                 session_id=member.session_id,
-                error=err or out or f"gemini exited with status {proc.returncode}",
+                error=err or out or f"gemini exited with status {rc}",
                 quota_exhausted=quota,
-                returncode=proc.returncode,
+                returncode=rc,
             )
         return AdapterResult(
             ok=True,
@@ -713,6 +956,23 @@ class CommandAdapter(BaseAdapter):
     env_override_var = "SWARM_CUSTOM_CMD"
     default_models = ()
     description = "Custom shell/script driver reading prompt on stdin with SWARM_* env vars"
+
+    def resolve_binary_path(self) -> Optional[str]:
+        custom_cmd = os.environ.get("SWARM_CUSTOM_CMD", "").strip()
+        gui_path = build_gui_safe_path()
+        if custom_cmd:
+            try:
+                tokens = shlex.split(custom_cmd)
+            except ValueError:
+                tokens = custom_cmd.split()
+            if tokens:
+                first = os.path.expanduser(tokens[0])
+                if os.path.isfile(first) and os.access(first, os.X_OK):
+                    return first
+                found = shutil.which(first, path=gui_path)
+                if found:
+                    return found
+        return shutil.which("sh", path=gui_path) or "/bin/sh"
 
     def resolve_custom_command(self, member: MemberRecord) -> str:
         if member.model and member.model.startswith("cmd:"):
@@ -744,33 +1004,40 @@ class CommandAdapter(BaseAdapter):
         repo_root: Optional[Union[str, Path]] = None,
         timeout: Optional[float] = None,
     ) -> AdapterResult:
+        ws_path = self.resolve_workspace(member, repo_root)
+        db_path = self.resolve_db_for_logs(ws_path, store)
+        log_path = get_worker_log_path(db_path, member.name)
+        max_seq = unread[-1].seq if unread else member.last_seen_seq
+
         cmd_str = self.resolve_custom_command(member)
         if not cmd_str:
+            err_msg = "CommandAdapter requires SWARM_CUSTOM_CMD or model='cmd:<command>'"
+            with open(log_path, "a", encoding="utf-8") as log_fh:
+                log_fh.write(f"=== Turn start {_utc_iso_now()} (seq #{max_seq}) ===\n")
+                log_fh.write(f"[stderr] {err_msg}\n")
+                log_fh.write("=== Turn end (rc=1) ===\n")
             return AdapterResult(
                 ok=False,
                 output="",
                 session_id=member.session_id,
-                error="CommandAdapter requires SWARM_CUSTOM_CMD or model='cmd:<command>'",
+                error=err_msg,
                 returncode=1,
             )
 
-        ws_path = self.resolve_workspace(member, repo_root)
-        db_path = store.db_path if store is not None else (ws_path / ".swarm" / "swarm.db")
         cli_bin = resolve_cli_bin(repo_root)
         prompt = build_worker_prompt(member, unread, db_path, cli_bin)
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
         try:
-            proc = subprocess.run(
+            rc, out_str, err_str = self._run_subprocess_streaming(
                 self.build_exec_argv(cmd_str),
-                input=prompt,
-                cwd=str(ws_path),
+                cwd=ws_path,
                 env=env,
-                capture_output=True,
-                text=True,
+                log_path=log_path,
+                max_unread_seq=max_seq,
                 timeout=eff_timeout,
-                check=False,
+                stdin_text=prompt,
             )
         except subprocess.TimeoutExpired:
             return AdapterResult(
@@ -789,17 +1056,17 @@ class CommandAdapter(BaseAdapter):
                 returncode=127,
             )
 
-        out = (proc.stdout or "").strip()
-        err = (proc.stderr or "").strip()
+        out = (out_str or "").strip()
+        err = (err_str or "").strip()
         quota = is_quota_error(f"{err}\n{out}")
-        if proc.returncode != 0:
+        if rc != 0:
             return AdapterResult(
                 ok=False,
                 output=out,
                 session_id=member.session_id,
-                error=err or out or f"custom command exited with status {proc.returncode}",
+                error=err or out or f"custom command exited with status {rc}",
                 quota_exhausted=quota,
-                returncode=proc.returncode,
+                returncode=rc,
             )
         return AdapterResult(
             ok=True,
@@ -817,6 +1084,24 @@ class MockAdapter(BaseAdapter):
     env_override_var = None
     default_models = ("mock-v1",)
     description = "Deterministic built-in Python worker for offline E2E tests and demos"
+
+    def resolve_binary_path(self) -> Optional[str]:
+        return "builtin:mock"
+
+    @staticmethod
+    def _write_mock_turn_log(
+        log_path: Path,
+        max_unread_seq: int,
+        body: str,
+        returncode: int,
+    ) -> None:
+        with open(log_path, "a", encoding="utf-8") as log_fh:
+            log_fh.write(f"=== Turn start {_utc_iso_now()} (seq #{max_unread_seq}) ===\n")
+            if body:
+                text = body if body.endswith("\n") else f"{body}\n"
+                log_fh.write(text)
+            log_fh.write(f"=== Turn end (rc={returncode}) ===\n")
+            log_fh.flush()
 
     @staticmethod
     def _auto_commit_if_isolated(member: MemberRecord, ws_path: Path, written_files: List[str]) -> None:
@@ -857,19 +1142,16 @@ class MockAdapter(BaseAdapter):
         unread: List[MessageRecord],
         store: Optional[SwarmStore],
     ) -> str:
-        # 1. Explicit directive: reply:@target / handoff:@target / notify:@target
         for match in _TARGET_DIRECTIVE_RE.finditer(combined_text):
             candidate = match.group(1).lower()
             if candidate not in (member.name, "all"):
                 return candidate
 
-        # 2. Natural instruction: "report to @verifier" / "post @coordinator [done]"
         for match in _NATURAL_TARGET_RE.finditer(combined_text):
             candidate = match.group(1).lower()
             if candidate not in (member.name, "all"):
                 return candidate
 
-        # 3. Role-aware default routing without ping-pong loops
         is_verifier = member.name == "verifier" or member.name.startswith("verifier-")
         if is_verifier:
             return "coordinator"
@@ -893,6 +1175,9 @@ class MockAdapter(BaseAdapter):
     ) -> AdapterResult:
         del timeout
         ws_path = self.resolve_workspace(member, repo_root)
+        db_path = self.resolve_db_for_logs(ws_path, store)
+        log_path = get_worker_log_path(db_path, member.name)
+        max_seq = unread[-1].seq if unread else member.last_seen_seq
         session_id = f"mock-{member.name}"
 
         text_chunks: List[str] = []
@@ -902,11 +1187,11 @@ class MockAdapter(BaseAdapter):
             text_chunks.append(msg.text)
         combined = "\n".join(text_chunks)
 
-        # Simulated failure directives for testing
         for line in combined.splitlines():
             stripped = line.strip()
             if stripped.startswith("quota_fail:"):
                 reason = stripped.split(":", 1)[1].strip() or "429 insufficient_quota"
+                self._write_mock_turn_log(log_path, max_seq, f"[stderr] {reason}", 1)
                 return AdapterResult(
                     ok=False,
                     output="",
@@ -917,6 +1202,7 @@ class MockAdapter(BaseAdapter):
                 )
             if stripped.startswith("fail:"):
                 reason = stripped.split(":", 1)[1].strip() or "simulated mock failure"
+                self._write_mock_turn_log(log_path, max_seq, f"[stderr] {reason}", 1)
                 return AdapterResult(
                     ok=False,
                     output="",
@@ -963,7 +1249,6 @@ class MockAdapter(BaseAdapter):
             actions.append(f"verified deliverables from {senders} ({seq_refs})")
         else:
             snippet_src = unread[-1].text if unread else (member.brief or "task")
-            # Strip leading @mentions so summary body never wakes unintended agents
             clean_snippet = re.sub(r"@[a-zA-Z0-9_#-]+", "", snippet_src).strip()
             clean_snippet = " ".join(clean_snippet.split())
             if len(clean_snippet) > 80:
@@ -988,6 +1273,8 @@ class MockAdapter(BaseAdapter):
                 if member.channels[0] in active_channels:
                     reply_channel = member.channels[0]
             store.post_message(member.name, reply_text, channel=reply_channel)
+
+        self._write_mock_turn_log(log_path, max_seq, reply_text, 0)
 
         return AdapterResult(
             ok=True,
@@ -1021,30 +1308,24 @@ def list_available_drivers() -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     for name in ("codex", "claude", "gemini", "command", "mock"):
         adapter = _ADAPTER_CLASSES[name]()
-        executable: Optional[str] = None
-        available = False
-
+        binary_path: Optional[str] = adapter.resolve_binary_path()
         if name == "mock":
             available = True
-            executable = "builtin:mock"
+            executable: Optional[str] = binary_path or "builtin:mock"
         elif name == "command":
             custom_cmd = os.environ.get("SWARM_CUSTOM_CMD", "").strip()
             available = True
-            executable = custom_cmd or "cmd:<custom>"
+            executable = custom_cmd or binary_path or "cmd:<custom>"
         else:
-            prefix = adapter.resolve_command_prefix()
-            if prefix:
-                first = prefix[0]
-                resolved = first if os.path.isfile(first) and os.access(first, os.X_OK) else shutil.which(first)
-                if resolved:
-                    available = True
-                    executable = resolved
+            available = binary_path is not None
+            executable = binary_path
 
         results.append(
             {
                 "driver": name,
                 "name": name,
                 "available": available,
+                "binary_path": binary_path,
                 "executable": executable,
                 "env_var": adapter.env_override_var,
                 "models": list(adapter.default_models),

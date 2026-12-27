@@ -12,7 +12,7 @@
     <!-- Top Header -->
     <header class="topbar">
       <div class="topbar-left">
-        <div class="brand-mark" title="Agent Swarm Observability & Control">
+        <div class="brand-mark" title="Agent Swarm Observability & Control v0.2">
           <span class="brand-glyph"></span>
           <span class="brand-label">SWARM</span>
         </div>
@@ -71,6 +71,13 @@
       </div>
 
       <div class="topbar-right">
+        <button class="btn btn-sm btn-preset" id="openPresetsBtn" type="button" title="Launch a heterogeneous multi-agent team preset">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M9 1.5L3.5 9H8l-1 5.5L12.5 7H8l1-5.5z" stroke-linejoin="round"/>
+          </svg>
+          <span>Presets</span>
+        </button>
+
         <div class="join-copy-group">
           <input
             type="text"
@@ -266,6 +273,155 @@
 
         <div class="drawer-body" id="planContent"></div>
       </aside>
+    </div>
+  </div>
+
+  <!-- Worker Inspector Slide-Over Drawer (Git Diff & Merge + Live Worker Logs) -->
+  <div class="slideover-backdrop hidden" id="inspectorBackdrop"></div>
+  <aside class="inspector-drawer hidden" id="inspectorDrawer" aria-label="Worker Inspector">
+    <div class="inspector-header">
+      <div class="inspector-title-row">
+        <div class="inspector-agent-meta">
+          <span class="dot dot-waiting" id="inspectorStatusDot"></span>
+          <span class="inspector-agent-name" id="inspectorAgentName">@worker</span>
+          <span class="agent-status-label status-tag-waiting" id="inspectorStatusTag">waiting</span>
+          <span class="meta-badge badge-driver" id="inspectorDriverBadge">spawn:codex</span>
+          <span class="meta-badge" id="inspectorWorkspaceBadge">worktree</span>
+        </div>
+        <button class="btn-mini" id="closeInspectorBtn" type="button" title="Close Inspector (Esc)">✕</button>
+      </div>
+
+      <div class="inspector-tabs" role="tablist">
+        <button
+          type="button"
+          class="inspector-tab active"
+          id="tabBtnDiff"
+          data-inspector-tab="diff"
+          role="tab"
+        >
+          Git Diff &amp; Merge
+        </button>
+        <button
+          type="button"
+          class="inspector-tab"
+          id="tabBtnLogs"
+          data-inspector-tab="logs"
+          role="tab"
+        >
+          Live Logs
+        </button>
+      </div>
+    </div>
+
+    <!-- Tab 1: Git Diff & 1-Click Merge -->
+    <div class="inspector-pane" id="inspectorDiffPane">
+      <div class="inspector-toolbar">
+        <div class="diff-summary-pills" id="diffSummaryPills">
+          <span class="meta-badge">Loading workspace...</span>
+        </div>
+        <div class="inspector-actions">
+          <button type="button" class="btn btn-xs btn-subtle" id="refreshDiffBtn" title="Reload Git status & patch">
+            Refresh
+          </button>
+          <button type="button" class="btn btn-xs btn-subtle" id="requestRevisionBtn" title="Prefill @worker revision request in board composer">
+            Request Revision
+          </button>
+          <button type="button" class="btn btn-xs btn-merge" id="mergeWorktreeBtn" title="Merge isolated worktree/branch into main repo">
+            Merge Worktree
+          </button>
+        </div>
+      </div>
+
+      <div class="inspector-scroll" id="diffInspectorBody"></div>
+    </div>
+
+    <!-- Tab 2: Live Worker Stdout/Stderr Logs -->
+    <div class="inspector-pane hidden" id="inspectorLogsPane">
+      <div class="inspector-toolbar">
+        <div class="logs-meta-info" id="logsMetaInfo">
+          <span class="meta-badge">0 lines</span>
+        </div>
+        <div class="inspector-actions">
+          <label class="live-poll-label" title="Poll worker turn logs every 1.5s while open">
+            <input type="checkbox" id="liveLogPollToggle" checked />
+            <span>Live Poll (1.5s)</span>
+          </label>
+          <select id="logLinesSelect" class="log-lines-select" title="Tail line count">
+            <option value="200">200 lines</option>
+            <option value="500">500 lines</option>
+            <option value="1000">1000 lines</option>
+          </select>
+          <button type="button" class="btn btn-xs btn-subtle" id="refreshLogsBtn">Refresh</button>
+        </div>
+      </div>
+
+      <div class="terminal-log-container" id="terminalLogContainer">
+        <pre class="terminal-log-pre" id="workerLogPre">Loading logs...</pre>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Quick Team Presets Modal -->
+  <div class="modal-backdrop hidden" id="presetsModal">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="presetsModalTitle">
+      <div class="modal-header">
+        <div>
+          <h3 class="modal-title" id="presetsModalTitle">Launch Heterogeneous Swarm Preset</h3>
+          <p class="modal-subtitle">1-click multi-agent team with channels, structured plan &amp; isolated Git worktrees</p>
+        </div>
+        <button class="btn-mini" id="closePresetsModalBtn" type="button" title="Close (Esc)">✕</button>
+      </div>
+
+      <form class="modal-body" id="presetLaunchForm">
+        <div class="form-field">
+          <span class="form-label">1. Select Team Architecture</span>
+          <div class="preset-cards-grid" id="presetCardsGrid"></div>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="presetTaskInput">2. Mission / Feature Task</label>
+          <textarea
+            id="presetTaskInput"
+            class="preset-task-textarea"
+            rows="3"
+            placeholder="Describe what the swarm should build, review, or verify..."
+            required
+          ></textarea>
+        </div>
+
+        <div class="preset-drivers-row">
+          <label class="form-field">
+            <span class="form-label">Author Driver Override (optional)</span>
+            <select id="presetAuthorDriver" class="preset-select">
+              <option value="">Preset Default (codex)</option>
+              <option value="codex">codex</option>
+              <option value="claude">claude</option>
+              <option value="gemini">gemini</option>
+              <option value="command">command</option>
+              <option value="mock">mock (offline test)</option>
+            </select>
+          </label>
+
+          <label class="form-field">
+            <span class="form-label">Verifier Driver Override (optional)</span>
+            <select id="presetVerifierDriver" class="preset-select">
+              <option value="">Preset Default (claude)</option>
+              <option value="claude">claude</option>
+              <option value="codex">codex</option>
+              <option value="gemini">gemini</option>
+              <option value="command">command</option>
+              <option value="mock">mock (offline test)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-sm btn-ghost" id="cancelPresetsModalBtn">Cancel</button>
+          <button type="submit" class="btn btn-sm btn-primary" id="launchPresetBtn">
+            Launch Swarm Team
+          </button>
+        </div>
+      </form>
     </div>
   </div>
 

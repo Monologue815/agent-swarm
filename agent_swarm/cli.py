@@ -11,11 +11,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence, Union
 
 from agent_swarm import __version__
 from agent_swarm.mcp_server import MCPServer
 from agent_swarm.tools import (
+    PRESETS,
     VALID_CHANNEL_OPS,
     VALID_DRIVERS,
     SwarmToolHandler,
@@ -42,6 +43,50 @@ def _resolve_launcher_command() -> tuple[str, list[str]]:
     if which_bin:
         return which_bin, ["mcp"]
     return sys.executable, ["-m", "agent_swarm.mcp_server"]
+
+
+def _resolve_gui_safe_path(extra_dirs: Optional[Sequence[Union[str, Path]]] = None) -> str:
+    home = _home_dir()
+    standard_dirs = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        str(home / ".local" / "bin"),
+        str(home / ".cargo" / "bin"),
+        str(home / ".npm-global" / "bin"),
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    raw_path = ""
+    try:
+        from agent_swarm.adapters import build_gui_safe_path
+
+        raw_path = build_gui_safe_path(extra_dirs=extra_dirs)
+    except Exception:
+        entries: list[str] = []
+        if extra_dirs:
+            entries.extend(str(p) for p in extra_dirs if str(p).strip())
+        existing = os.environ.get("PATH", "")
+        if existing:
+            entries.extend(p for p in existing.split(os.pathsep) if p.strip())
+        entries.extend(standard_dirs)
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in entries:
+            if item not in seen:
+                seen.add(item)
+                deduped.append(item)
+        raw_path = os.pathsep.join(deduped)
+
+    parts = [p for p in raw_path.split(os.pathsep) if p.strip()]
+    seen_parts = set(parts)
+    for req_dir in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+        if req_dir not in seen_parts:
+            parts.append(req_dir)
+            seen_parts.add(req_dir)
+    return os.pathsep.join(parts)
 
 
 # ----------------------------------------------------------------------
@@ -124,41 +169,74 @@ def _terminate_pid(pid: int, timeout: float = 2.0) -> bool:
 # ----------------------------------------------------------------------
 
 
+def _is_target_toml_section(header_name: str, section_name: str) -> bool:
+    cleaned = header_name.strip()
+    candidates = (
+        section_name,
+        'mcp_servers."agent_swarm"',
+        "mcp_servers.'agent_swarm'",
+    )
+    for base in candidates:
+        if cleaned == base or cleaned.startswith(base + "."):
+            return True
+    return False
+
+
 def _merge_toml_mcp_section(
     existing_text: str,
     section_name: str,
     command: str,
     args: list[str],
+    env: Optional[dict[str, str]] = None,
 ) -> str:
     args_literal = "[" + ", ".join(json.dumps(a) for a in args) + "]"
-    new_block = (
-        f"[{section_name}]\n"
-        f"command = {json.dumps(command)}\n"
-        f"args = {args_literal}\n"
-    )
+    lines = [
+        f"[{section_name}]",
+        f"command = {json.dumps(command)}",
+        f"args = {args_literal}",
+    ]
+    if env:
+        lines.append("")
+        lines.append(f"[{section_name}.env]")
+        for k, v in env.items():
+            key_str = k if re.match(r"^[A-Za-z0-9_-]+$", k) else json.dumps(k)
+            lines.append(f"{key_str} = {json.dumps(str(v))}")
+    new_block = "\n".join(lines) + "\n"
+
     if not existing_text.strip():
         return new_block
 
-    header_re = re.compile(
-        r"(?m)^\[(?:"
-        + re.escape(section_name)
-        + r'|mcp_servers\."agent_swarm")\]\s*$'
-    )
-    any_section_re = re.compile(r"(?m)^\[[^\[\]\r\n]+\]\s*$")
-
-    match = header_re.search(existing_text)
-    if not match:
+    section_re = re.compile(r"(?m)^\[([^\[\]\r\n]+)\]\s*$")
+    matches = list(section_re.finditer(existing_text))
+    if not matches:
         trimmed = existing_text.rstrip()
         return f"{trimmed}\n\n{new_block}"
 
-    next_match = any_section_re.search(existing_text, match.end())
-    end_idx = next_match.start() if next_match else len(existing_text)
-    before = existing_text[: match.start()]
-    after = existing_text[end_idx:]
-    if before and not before.endswith("\n"):
-        before += "\n"
-    replacement = new_block + ("\n" if after and not after.startswith("\n") else "")
-    return before + replacement + after
+    preamble = existing_text[: matches[0].start()]
+    blocks: list[tuple[str, str]] = []
+    for idx, match in enumerate(matches):
+        header_name = match.group(1)
+        end_pos = matches[idx + 1].start() if idx + 1 < len(matches) else len(existing_text)
+        blocks.append((header_name, existing_text[match.start() : end_pos]))
+
+    out_chunks: list[str] = []
+    if preamble.strip():
+        out_chunks.append(preamble.rstrip() + "\n")
+
+    inserted = False
+    for header_name, block_text in blocks:
+        if _is_target_toml_section(header_name, section_name):
+            if not inserted:
+                out_chunks.append(new_block.rstrip() + "\n")
+                inserted = True
+            # Skip duplicate or sub-sections like [mcp_servers.agent_swarm.env]
+            continue
+        out_chunks.append(block_text.rstrip() + "\n")
+
+    if not inserted:
+        out_chunks.append(new_block.rstrip() + "\n")
+
+    return "\n".join(chunk.rstrip("\n") for chunk in out_chunks) + "\n"
 
 
 def _merge_json_mcp_config(
@@ -217,10 +295,24 @@ def _plan_install(
         resolved_scope = scope or "user"
         if resolved_scope == "user":
             config_path = home / ".codex" / "config.toml"
-            skills_base = home / ".codex" / "skills"
+            skills_bases = [
+                home / ".codex" / "skills",
+                home / ".agents" / "skills",
+            ]
         else:
             config_path = project_root / ".codex" / "config.toml"
-            skills_base = project_root / ".agents" / "skills"
+            skills_bases = [
+                project_root / ".agents" / "skills",
+                project_root / ".codex" / "skills",
+            ]
+
+        pkg_bin = _package_root() / "bin"
+        extra_dirs = [str(pkg_bin.resolve())] if pkg_bin.exists() else []
+        gui_path = _resolve_gui_safe_path(extra_dirs=extra_dirs)
+        codex_env = {
+            "PATH": gui_path,
+            "PYTHONUNBUFFERED": "1",
+        }
 
         existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
         merged_config = _merge_toml_mcp_section(
@@ -228,21 +320,33 @@ def _plan_install(
             "mcp_servers.agent_swarm",
             cmd,
             cmd_args,
+            env=codex_env,
         )
-        snippet = _merge_toml_mcp_section("", "mcp_servers.agent_swarm", cmd, cmd_args)
-        files = [
+        snippet = _merge_toml_mcp_section(
+            "",
+            "mcp_servers.agent_swarm",
+            cmd,
+            cmd_args,
+            env=codex_env,
+        )
+        files: list[dict[str, Any]] = [
             {"path": config_path, "content": merged_config, "kind": "mcp_config"},
-            {
-                "path": skills_base / "swarm" / "SKILL.md",
-                "content": coord_skill,
-                "kind": "skill",
-            },
-            {
-                "path": skills_base / "swarm-worker" / "SKILL.md",
-                "content": worker_skill,
-                "kind": "skill",
-            },
         ]
+        for skills_base in skills_bases:
+            files.append(
+                {
+                    "path": skills_base / "swarm" / "SKILL.md",
+                    "content": coord_skill,
+                    "kind": "skill",
+                }
+            )
+            files.append(
+                {
+                    "path": skills_base / "swarm-worker" / "SKILL.md",
+                    "content": worker_skill,
+                    "kind": "skill",
+                }
+            )
         cli_hint = f"codex mcp add agent_swarm -- {shlex.quote(cmd)} " + " ".join(
             shlex.quote(a) for a in cmd_args
         )
@@ -638,6 +742,77 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_merge.add_argument("name", help="Worker name.")
 
+    # diff
+    p_diff = sub.add_parser(
+        "diff",
+        parents=[common],
+        help="Inspect a worker's git worktree status, commits ahead, and unified patch.",
+    )
+    p_diff.add_argument("name", help="Worker name.")
+    p_diff.add_argument(
+        "--stat-only",
+        action="store_true",
+        help="Show only changed files, commit log, and diff stat without the full unified patch.",
+    )
+
+    # logs
+    p_logs = sub.add_parser(
+        "logs",
+        parents=[common],
+        help="Read or stream live stdout/stderr turn logs for a worker.",
+    )
+    p_logs.add_argument("name", help="Worker name.")
+    p_logs.add_argument(
+        "--lines",
+        "-n",
+        type=int,
+        default=200,
+        help="Number of tail lines to display (default: 200).",
+    )
+    p_logs.add_argument(
+        "--follow",
+        "-f",
+        action="store_true",
+        help="Follow live log updates until Ctrl-C.",
+    )
+
+    # preset
+    p_preset = sub.add_parser(
+        "preset",
+        parents=[common],
+        help="List or apply heterogeneous multi-agent team presets.",
+    )
+    p_preset.add_argument(
+        "op",
+        nargs="?",
+        default="list",
+        help="Preset subcommand: 'list' or 'apply' (or preset name directly).",
+    )
+    p_preset.add_argument(
+        "preset_name",
+        nargs="?",
+        default=None,
+        help="Preset name when op='apply' (e.g. codex-claude-cross, parallel-fullstack, review-council).",
+    )
+    p_preset.add_argument(
+        "--task",
+        "-t",
+        default=None,
+        help="Task goal description when applying a preset.",
+    )
+    p_preset.add_argument(
+        "--author-driver",
+        choices=list(VALID_DRIVERS),
+        default=None,
+        help="Optional driver override for author/reviewer workers.",
+    )
+    p_preset.add_argument(
+        "--verifier-driver",
+        choices=list(VALID_DRIVERS),
+        default=None,
+        help="Optional driver override for verifier/synthesizer worker.",
+    )
+
     # channel
     p_chan = sub.add_parser(
         "channel",
@@ -925,7 +1100,7 @@ def _cmd_models(args: argparse.Namespace) -> int:
         [
             str(d.get("driver") or ""),
             "yes" if d.get("available") else "no",
-            str(d.get("binary") or d.get("command") or "-"),
+            str(d.get("binary_path") or d.get("binary") or d.get("command") or "-"),
         ]
         for d in res.get("drivers", [])
     ]
@@ -1063,8 +1238,7 @@ def _cmd_join(args: argparse.Namespace) -> int:
     if repo_bin.is_dir() and str(repo_bin.resolve()) not in bin_dirs:
         bin_dirs.append(str(repo_bin.resolve()))
 
-    current_path = os.environ.get("PATH", "")
-    new_path = os.pathsep.join(bin_dirs + ([current_path] if current_path else []))
+    new_path = _resolve_gui_safe_path(extra_dirs=bin_dirs)
 
     env_exports = {
         "SWARM_DB": db_abs,
@@ -1218,6 +1392,146 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         status = "Merged" if res.get("ok") else "Merge failed"
         print(f"{status} ({res['member']}): {res.get('summary', '')}")
     return 0 if res.get("ok") else 1
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool("swarm", {"action": "diff", "name": args.name})
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    print(
+        f"Worker:   @{res.get('worker', args.name)} "
+        f"(mode={res.get('mode', 'inherit')}, branch={res.get('branch_name') or '-'})"
+    )
+    print(f"Path:     {res.get('workspace_path', '-')}")
+    print(
+        f"State:    {'dirty' if res.get('dirty') else 'clean'}, "
+        f"commits_ahead={res.get('commits_ahead', 0)}"
+    )
+
+    commit_log = res.get("commit_log") or []
+    if commit_log:
+        print("\nCommits Ahead:")
+        for entry in commit_log:
+            print(f"  {entry}")
+
+    status_files = res.get("status_files") or []
+    if status_files:
+        print("\nUncommitted Files:")
+        for item in status_files:
+            print(f"  {str(item.get('status') or '?').ljust(3)} {item.get('path', '')}")
+
+    diff_stat = str(res.get("diff_stat") or "").strip()
+    if diff_stat:
+        print("\nDiff Stat:")
+        print(diff_stat)
+
+    if not args.stat_only:
+        patch = str(res.get("patch") or "").rstrip()
+        if patch:
+            print("\nPatch:")
+            print(patch)
+            if res.get("truncated"):
+                print("\n... [patch truncated] ...")
+        elif not commit_log and not status_files:
+            print("\n(no changes detected)")
+    return 0
+
+
+def _cmd_logs(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool(
+        "swarm",
+        {"action": "logs", "name": args.name, "lines": args.lines},
+    )
+    if args.json_output and not args.follow:
+        _print_json(res)
+        return 0
+
+    log_path = Path(str(res.get("log_path") or ""))
+    content = str(res.get("content") or "")
+    if content:
+        sys.stdout.write(content if content.endswith("\n") else content + "\n")
+        sys.stdout.flush()
+    elif not args.follow:
+        print(f"(no logs yet for @{args.name} at {log_path})")
+        return 0
+
+    if not args.follow:
+        return 0
+
+    offset = log_path.stat().st_size if log_path.is_file() else 0
+    try:
+        while True:
+            if log_path.is_file():
+                current_size = log_path.stat().st_size
+                if current_size < offset:
+                    offset = 0
+                if current_size > offset:
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(offset)
+                        chunk = fh.read()
+                        offset = fh.tell()
+                    if chunk:
+                        sys.stdout.write(chunk)
+                        sys.stdout.flush()
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        return 0
+
+
+def _cmd_preset(args: argparse.Namespace) -> int:
+    op = str(args.op or "list").strip().lower()
+    target_preset: Optional[str] = args.preset_name
+
+    if op == "list" and target_preset is None:
+        _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+        res = handler.handle_tool("swarm", {"action": "preset"})
+        if args.json_output:
+            _print_json(res)
+            return 0
+        rows: list[list[str]] = []
+        for p in res.get("presets", []):
+            workers_desc = ", ".join(
+                f"{w['name']}({w['driver']}:{w['workspace']})" for w in p.get("workers", [])
+            )
+            rows.append([str(p["name"]), workers_desc, str(p["description"])])
+        print(_format_table(["PRESET", "TEAM", "DESCRIPTION"], rows))
+        return 0
+
+    if op in PRESETS and target_preset is None:
+        target_preset = op
+        op = "apply"
+
+    if op != "apply" or not target_preset:
+        raise ValueError(
+            "Usage: agent-swarm preset list  OR  agent-swarm preset apply <preset_name> --task \"...\""
+        )
+
+    _, handler, _ = _build_context(args)
+    tool_args: dict[str, Any] = {
+        "action": "preset",
+        "preset": target_preset,
+        "task": args.task or "",
+    }
+    if args.author_driver:
+        tool_args["author_driver"] = args.author_driver
+    if args.verifier_driver:
+        tool_args["verifier_driver"] = args.verifier_driver
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+    else:
+        names = ", ".join(
+            f"{m['name']} ({m['driver']}:{m['workspace_mode']})" for m in res.get("added", [])
+        )
+        print(f"Applied preset '{res['preset']}': {res['title']}")
+        print(f"Spawned {res['count']} worker(s): {names}")
+        print(f"Board: {res['open_board']}")
+    return 0
 
 
 def _cmd_channel(args: argparse.Namespace) -> int:
@@ -1422,6 +1736,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "model": _cmd_model,
         "kill": _cmd_kill,
         "merge": _cmd_merge,
+        "diff": _cmd_diff,
+        "logs": _cmd_logs,
+        "preset": _cmd_preset,
         "channel": _cmd_channel,
         "plan": _cmd_plan,
         "mcp": _cmd_mcp,

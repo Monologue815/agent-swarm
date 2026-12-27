@@ -368,12 +368,35 @@ class SwarmStore:
         if bool(row["archived"]):
             raise ValueError(f"Channel {channel!r} is archived")
 
+    def save_artifact(self, name_hint: str, content: str) -> str:
+        """Persist large content under <db_dir>/artifacts/ and return its absolute path."""
+        if not isinstance(content, str):
+            raise ValueError("content must be a string")
+        artifacts_dir = (self.db_path.parent / "artifacts").resolve()
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+        raw_hint = name_hint if isinstance(name_hint, str) else "artifact"
+        sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_hint).strip("._-")[:64]
+        if not sanitized:
+            sanitized = "artifact"
+
+        ts_ms = int(time.time() * 1000)
+        candidate = artifacts_dir / f"{sanitized}_{ts_ms}.md"
+        while candidate.exists():
+            ts_ms += 1
+            candidate = artifacts_dir / f"{sanitized}_{ts_ms}.md"
+
+        candidate.write_text(content, encoding="utf-8")
+        return str(candidate.resolve())
+
     def _insert_message_in_tx(
         self,
         conn: sqlite3.Connection,
         sender: str,
         text: str,
         channel: str = "main",
+        *,
+        offload_threshold: int = 8000,
     ) -> MessageRecord:
         clean_sender = sender.strip() if isinstance(sender, str) else ""
         if not clean_sender:
@@ -388,6 +411,15 @@ class SwarmStore:
 
         self._ensure_channel_usable_in_tx(conn, norm_channel, auto_create=False)
 
+        stored_text = text
+        if offload_threshold > 0 and len(text) > offload_threshold:
+            artifact_path = self.save_artifact(f"msg_{clean_sender}", text)
+            stored_text = (
+                f"{text[:2500]}\n\n"
+                f"... [offloaded {len(text)} chars to {artifact_path}] ...\n\n"
+                f"{text[-1000:]}"
+            )
+
         now_iso, now_epoch = _now_utc()
         cur = conn.execute(
             """
@@ -400,7 +432,7 @@ class SwarmStore:
             (
                 clean_sender,
                 norm_channel,
-                text,
+                stored_text,
                 json.dumps(mentions),
                 json.dumps(channel_mentions),
                 1 if mention_all else 0,
@@ -413,7 +445,7 @@ class SwarmStore:
             seq=seq,
             sender=clean_sender,
             channel=norm_channel,
-            text=text,
+            text=stored_text,
             mentions=mentions,
             channel_mentions=channel_mentions,
             mention_all=mention_all,
@@ -850,9 +882,17 @@ class SwarmStore:
         sender: str,
         text: str,
         channel: str = "main",
+        *,
+        offload_threshold: int = 8000,
     ) -> MessageRecord:
         with self._write_tx() as conn:
-            record = self._insert_message_in_tx(conn, sender, text, channel=channel)
+            record = self._insert_message_in_tx(
+                conn,
+                sender,
+                text,
+                channel=channel,
+                offload_threshold=offload_threshold,
+            )
         self._notify_waiters()
         return record
 
@@ -997,10 +1037,20 @@ class SwarmStore:
             last_epoch = float(last_epoch)
 
         member_rows = conn.execute(
-            "SELECT name, status FROM members WHERE status IN ('working', 'waiting') ORDER BY rowid ASC"
+            "SELECT name, status FROM members WHERE status != 'killed' ORDER BY rowid ASC"
         ).fetchall()
+        non_killed_count = len(member_rows)
         working_members = [str(r["name"]) for r in member_rows if str(r["status"]) == "working"]
         waiting_members = [str(r["name"]) for r in member_rows if str(r["status"]) == "waiting"]
+
+        latest_msg = conn.execute(
+            "SELECT sender, text FROM messages ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        coordinator_done = (
+            latest_msg is not None
+            and str(latest_msg["sender"]) == "coordinator"
+            and "[done]" in str(latest_msg["text"])
+        )
 
         elapsed = max(0.0, time.time() - last_epoch)
         stalled = (
@@ -1008,10 +1058,35 @@ class SwarmStore:
             and len(waiting_members) > 0
             and elapsed >= float(idle_seconds)
         )
+        unfinished_work = (
+            bool(stalled)
+            and non_killed_count > 0
+            and len(working_members) == 0
+            and not coordinator_done
+        )
         return {
             "stalled": stalled,
+            "unfinished_work": unfinished_work,
             "idle_seconds": round(elapsed, 3),
             "head_seq": head,
             "working_members": working_members,
             "waiting_members": waiting_members,
         }
+
+    def record_stall_alert(self, seq: int) -> bool:
+        """Record a stall alert at head seq; return False if already alerted for this seq."""
+        seq_str = str(int(seq))
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'last_stall_alert_seq'"
+            ).fetchone()
+            if row is not None and str(row["value"]) == seq_str:
+                return False
+            conn.execute(
+                """
+                INSERT INTO meta (key, value) VALUES ('last_stall_alert_seq', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (seq_str,),
+            )
+            return True

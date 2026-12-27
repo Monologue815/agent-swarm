@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -10,6 +10,7 @@ __all__ = [
     "MCPServer",
     "MemberRecord",
     "MessageRecord",
+    "PRESETS",
     "SwarmPermissionError",
     "SwarmRunner",
     "SwarmStore",
@@ -17,9 +18,11 @@ __all__ = [
     "SwarmWebServer",
     "TOOL_SCHEMAS",
     "WorkspaceManager",
+    "build_gui_safe_path",
     "ensure_runner_daemon",
     "ensure_web_daemon",
     "parse_mentions",
+    "read_worker_log",
     "resolve_db_path",
     "validate_member_name",
 ]
@@ -41,7 +44,7 @@ def __getattr__(name: str) -> Any:
         from agent_swarm.store import SwarmStore
 
         return SwarmStore
-    if name in ("SwarmPermissionError", "SwarmToolHandler", "TOOL_SCHEMAS"):
+    if name in ("PRESETS", "SwarmPermissionError", "SwarmToolHandler", "TOOL_SCHEMAS"):
         from agent_swarm import tools
 
         return getattr(tools, name)
@@ -53,7 +56,11 @@ def __getattr__(name: str) -> Any:
         from agent_swarm.workspaces import WorkspaceManager
 
         return WorkspaceManager
-    if name in ("SwarmRunner", "ensure_runner_daemon"):
+    if name == "build_gui_safe_path":
+        from agent_swarm.adapters import build_gui_safe_path
+
+        return build_gui_safe_path
+    if name in ("SwarmRunner", "ensure_runner_daemon", "read_worker_log"):
         from agent_swarm import runner
 
         return getattr(runner, name)

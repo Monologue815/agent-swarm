@@ -7,10 +7,9 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from agent_swarm.adapters import (
     PACKAGE_ROOT,
@@ -48,6 +47,58 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _resolve_stall_timeout(stall_timeout: float) -> float:
+    if stall_timeout and float(stall_timeout) > 0:
+        return float(stall_timeout)
+    raw = os.environ.get("SWARM_STALL_TIMEOUT", "0").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return 0.0
+
+
+def read_worker_log(
+    db_path: Union[str, Path],
+    worker_name: str,
+    tail_lines: int = 200,
+) -> Dict[str, Any]:
+    resolved_db = Path(db_path).expanduser().resolve()
+    log_path = resolved_db.parent / "logs" / f"{worker_name}.log"
+    if not log_path.exists():
+        return {
+            "ok": True,
+            "worker": worker_name,
+            "log_path": str(log_path),
+            "exists": False,
+            "lines": 0,
+            "content": "",
+        }
+
+    raw = log_path.read_text(encoding="utf-8", errors="replace")
+    all_lines = raw.splitlines()
+    if tail_lines and tail_lines > 0 and len(all_lines) > tail_lines:
+        selected = all_lines[-tail_lines:]
+    else:
+        selected = all_lines
+
+    content = "\n".join(selected)
+    if selected and raw.endswith("\n"):
+        content += "\n"
+
+    return {
+        "ok": True,
+        "worker": worker_name,
+        "log_path": str(log_path),
+        "exists": True,
+        "lines": len(selected),
+        "content": content,
+    }
+
+
 class SwarmRunner:
     """Polls SwarmStore for unread @mentions and dispatches spawned CLI worker turns."""
 
@@ -67,7 +118,7 @@ class SwarmRunner:
         )
         self.max_workers: int = max(1, int(max_workers))
         self.poll_interval: float = max(0.02, float(poll_interval))
-        self.stall_timeout: float = max(0.0, float(stall_timeout))
+        self.stall_timeout: float = _resolve_stall_timeout(stall_timeout)
 
         self._lock = threading.Lock()
         self._executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
@@ -77,8 +128,6 @@ class SwarmRunner:
         self._active_futures: Dict[str, Future[None]] = {}
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._last_stall_alert_seq: int = -1
-        self._last_stall_alert_ts: float = 0.0
 
     def _ensure_executor(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -143,8 +192,6 @@ class SwarmRunner:
         )
 
         if result.ok:
-            # Safety net: if worker exited 0 with non-empty output without posting on the board,
-            # auto-post its output so no CLI response ever vanishes silently.
             recent_posts = self.store.read_messages(since=pre_head_seq, channel="*", limit=1000)
             worker_posted = any(msg.sender == member.name for msg in recent_posts)
             out_text = (result.output or "").strip()
@@ -167,8 +214,6 @@ class SwarmRunner:
             )
             return
 
-        # Failure handling: advance last_seen_seq to prevent infinite error loops,
-        # record last_error, reset status to waiting, and notify @coordinator.
         raw_err = result.error or result.output or f"exit status {result.returncode}"
         short_err = " ".join(raw_err.strip().split())
         if len(short_err) > 240:
@@ -189,22 +234,45 @@ class SwarmRunner:
             )
             self.store.post_message(member.name, err_notice, channel="main")
 
-    def _check_stall(self) -> None:
+    def _record_stall_seq(self, seq: int) -> bool:
+        if hasattr(self.store, "record_stall_alert"):
+            return bool(self.store.record_stall_alert(seq))
+        prev = self.store.get_meta("last_stall_alert_seq")
+        if prev == str(seq):
+            return False
+        self.store.set_meta("last_stall_alert_seq", str(seq))
+        return True
+
+    def check_stall_once(self) -> Optional[MessageRecord]:
         if self.stall_timeout <= 0:
-            return
+            return None
+
         info = self.store.detect_stall(self.stall_timeout)
-        if not info.get("stalled"):
-            return
+        if "unfinished_work" in info:
+            should_alert = bool(info.get("unfinished_work"))
+        else:
+            should_alert = bool(info.get("stalled")) and not info.get("working_members")
+
+        if not should_alert:
+            return None
+
         head_seq = int(info.get("head_seq") or 0)
-        now = time.monotonic()
-        if head_seq == self._last_stall_alert_seq and (now - self._last_stall_alert_ts) < self.stall_timeout:
-            return
-        self._last_stall_alert_seq = head_seq
-        self._last_stall_alert_ts = now
-        idle_s = int(float(info.get("idle_seconds") or self.stall_timeout))
-        self.store.post_message(
+
+        # Do not self-trigger a cascading stall alert on monitor's own [stall] post
+        if head_seq > 0:
+            tail_msgs = self.store.read_messages(since=max(0, head_seq - 1), channel="*", limit=5)
+            if tail_msgs and tail_msgs[-1].sender == "monitor" and "[stall]" in tail_msgs[-1].text:
+                return None
+
+        if not self._record_stall_seq(head_seq):
+            return None
+
+        idle_s = float(info.get("idle_seconds") or self.stall_timeout)
+        waiting = info.get("waiting_members") or []
+        waiting_str = ", ".join(str(n) for n in waiting) if waiting else "none"
+        return self.store.post_message(
             "monitor",
-            f"@coordinator [stall] Board idle for {idle_s}s at #{head_seq} with no working agents.",
+            f"@coordinator [stall] Board idle for {idle_s:.1f}s at #{head_seq} with unfinished work (waiting: {waiting_str}).",
             channel="main",
         )
 
@@ -212,7 +280,6 @@ class SwarmRunner:
         self._prune_completed_futures()
         executor = self._ensure_executor()
         dispatched = 0
-        launched_futures: List[Future[None]] = []
 
         members = self.store.list_members(include_killed=False)
         for member in members:
@@ -237,11 +304,10 @@ class SwarmRunner:
                 updated_member = self.store.update_member(member.name, status="working")
                 fut = executor.submit(self._execute_worker_turn, updated_member, unread)
                 self._active_futures[member.name] = fut
-                launched_futures.append(fut)
                 dispatched += 1
 
-        if dispatched == 0:
-            self._check_stall()
+        if dispatched == 0 and self.stall_timeout > 0:
+            self.check_stall_once()
 
         if wait:
             with self._lock:

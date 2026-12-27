@@ -192,20 +192,28 @@ class TestEndToEndSwarmPipeline(unittest.TestCase):
 
             def external_reviewer_loop() -> None:
                 ext_store = SwarmStore(self.db_path)
-                woken = ext_store.wait_for_messages(
-                    since=reviewer_start_seq,
-                    viewer="ext-reviewer",
-                    mentions_only=True,
-                    timeout=8.0,
-                    poll_interval=0.05,
-                )
-                if woken and any("feature_mod.py" in m.text for m in woken):
-                    ext_store.post_message(
-                        "ext-reviewer",
-                        "@coordinator [done] Verified wt-author worktree commit on #feature!",
-                        channel="main",
+                cursor = reviewer_start_seq
+                loop_deadline = time.monotonic() + 15.0
+                while time.monotonic() < loop_deadline:
+                    remaining = max(0.2, loop_deadline - time.monotonic())
+                    woken = ext_store.wait_for_messages(
+                        since=cursor,
+                        viewer="ext-reviewer",
+                        mentions_only=True,
+                        timeout=min(3.0, remaining),
+                        poll_interval=0.05,
                     )
-                    ext_verified.set()
+                    if not woken:
+                        continue
+                    cursor = max(cursor, woken[-1].seq)
+                    if any(m.sender == "wt-author" and "feature_mod.py" in m.text for m in woken):
+                        ext_store.post_message(
+                            "ext-reviewer",
+                            "@coordinator [done] Verified wt-author worktree commit on #feature!",
+                            channel="main",
+                        )
+                        ext_verified.set()
+                        return
 
             ext_thread = threading.Thread(target=external_reviewer_loop, daemon=True)
             ext_thread.start()
@@ -236,7 +244,7 @@ class TestEndToEndSwarmPipeline(unittest.TestCase):
             )
 
             # Wait for external reviewer to wake up and post @coordinator [done]
-            ext_thread.join(timeout=10.0)
+            ext_thread.join(timeout=16.0)
             self.assertTrue(ext_verified.is_set(), "External reviewer did not receive @ext-reviewer handoff in time")
 
             # Wait briefly for doc-helper mock turn to complete too

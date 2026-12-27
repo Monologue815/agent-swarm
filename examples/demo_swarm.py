@@ -14,7 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from agent_swarm.protocol import MessageRecord, resolve_db_path
-from agent_swarm.runner import SwarmRunner
+from agent_swarm.runner import SwarmRunner, read_worker_log
 from agent_swarm.store import SwarmStore
 from agent_swarm.web_server import SwarmWebServer
 
@@ -99,13 +99,13 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
     try:
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm Live Demo — Spawned + External Collaboration")
+        store.set_title("Agent Swarm v0.2.0 Live Demo — Spawned + External Collaboration")
         plan = {
             "goal": {
                 "title": "Modular Service & Docs Release",
                 "line": (
                     "Demonstrate auto-spawned background workers, external terminal join, "
-                    "multi-channel routing (#core + #main), and live Web Dashboard."
+                    "multi-channel routing (#core + #main), live turn logs, and Web Dashboard."
                 ),
             },
             "threads": [
@@ -135,7 +135,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             creator="coordinator",
         )
 
-        # 3. Start Live Local Web Dashboard (SSE + REST)
+        # 3. Start Live Local Web Dashboard (SSE + REST + Diff/Logs/Presets)
         try:
             web_server = SwarmWebServer(store, host="127.0.0.1", port=0)
             web_url = web_server.start_in_thread()
@@ -144,7 +144,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             web_url = f"(localhost bind skipped: {exc})"
 
         print("=" * 76)
-        print("AGENT SWARM — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v0.2.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -170,7 +170,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         store.add_member(
             "docs",
             brief=(
-                "write:RELEASE_NOTES.md:# Agent Swarm Demo v0.1.0\\n\n"
+                "write:RELEASE_NOTES.md:# Agent Swarm Demo v0.2.0\\n\n"
                 "Draft release notes in RELEASE_NOTES.md."
             ),
             mode="spawn",
@@ -280,7 +280,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             channel="main",
         )
 
-        # 8. Render Plan, Channels, Roster, and Full Board Transcript
+        # 8. Render Plan, Channels, Roster, Full Board Transcript, and Live Worker Log Snippet
         channels = store.list_channels(include_archived=False)
         print("\nPLAN OVERVIEW:")
         print(f"  Goal: {plan['goal']['title']} — {plan['goal']['line']}")
@@ -309,10 +309,18 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             compact_text = " ".join(msg.text.splitlines())
             print(f"  #{msg.seq:<3} [{msg.channel:<4}] {msg.sender:<12}: {compact_text}")
 
+        print("\nWORKER LIVE LOG PREVIEW (v0.2.0 read_worker_log):")
+        backend_log = read_worker_log(db_path, "backend", tail_lines=20)
+        if not backend_log.get("exists") or not str(backend_log.get("content", "")).strip():
+            raise RuntimeError(f"Expected captured turn log for 'backend', got: {backend_log}")
+        print(f"  Log File : {backend_log['log_path']} ({backend_log['lines']} line(s))")
+        for log_line in str(backend_log["content"]).strip().splitlines()[:8]:
+            print(f"    {log_line}")
+
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages across "
-            f"{len(channels)} channels, 0 errors)."
+            f"{len(channels)} channels, live worker logs captured, 0 errors)."
         )
 
         if keep_web and web_server is not None:
@@ -335,7 +343,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run a self-contained Agent Swarm showcase (spawned + external join + live web UI)."
+        description="Run a self-contained Agent Swarm v0.2.0 showcase (spawned + external join + live logs + web UI)."
     )
     parser.add_argument(
         "--dir",

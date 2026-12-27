@@ -160,6 +160,194 @@ class WorkspaceManager:
         )
         return str(clone_path), branch_name
 
+    @staticmethod
+    def _parse_porcelain_status(
+        porcelain_stdout: str,
+        ignore_swarm_dir: bool = False,
+    ) -> List[Dict[str, str]]:
+        entries: List[Dict[str, str]] = []
+        for line in (porcelain_stdout or "").splitlines():
+            if len(line) < 4:
+                continue
+            xy = line[:2]
+            raw_path = line[3:].strip()
+            if " -> " in raw_path:
+                raw_path = raw_path.split(" -> ", 1)[1].strip()
+            if len(raw_path) >= 2 and raw_path.startswith('"') and raw_path.endswith('"'):
+                raw_path = raw_path[1:-1]
+            if ignore_swarm_dir and (raw_path == ".swarm" or raw_path.startswith(".swarm/")):
+                continue
+
+            if xy == "??":
+                code = "??"
+            elif "D" in xy:
+                code = "D"
+            elif "A" in xy:
+                code = "A"
+            elif "M" in xy:
+                code = "M"
+            else:
+                code = xy.strip() or "?"
+
+            entries.append({"status": code, "path": raw_path})
+        return entries
+
+    def _build_untracked_patch(
+        self,
+        ws_path: Path,
+        status_files: List[Dict[str, str]],
+    ) -> str:
+        chunks: List[str] = []
+        for item in status_files:
+            if item.get("status") != "??":
+                continue
+            rel = item.get("path", "")
+            if not rel or rel == ".swarm" or rel.startswith(".swarm/"):
+                continue
+            target = ws_path / rel
+            if target.is_file():
+                res = self._run_git(
+                    ["diff", "--no-index", "--", "/dev/null", rel],
+                    cwd=ws_path,
+                    check=False,
+                )
+                if res.stdout:
+                    chunks.append(res.stdout.rstrip("\n"))
+        return "\n".join(chunks)
+
+    def inspect_workspace(
+        self,
+        worker_name: str,
+        mode: str = "inherit",
+        workspace_path: Optional[str] = None,
+        branch_name: Optional[str] = None,
+        max_patch_chars: int = 40000,
+    ) -> Dict[str, Any]:
+        norm_mode = (mode or "inherit").strip().lower()
+        if workspace_path:
+            ws_path = Path(workspace_path).expanduser().resolve()
+        elif norm_mode == "worktree":
+            ws_path = (self.repo_root / ".swarm" / "worktrees" / worker_name).resolve()
+        elif norm_mode == "branch":
+            ws_path = (self.repo_root / ".swarm" / "clones" / worker_name).resolve()
+        else:
+            ws_path = self.repo_root
+
+        if not ws_path.exists():
+            return {
+                "ok": False,
+                "worker": worker_name,
+                "mode": norm_mode,
+                "workspace_path": str(ws_path),
+                "branch_name": branch_name,
+                "dirty": False,
+                "status_files": [],
+                "commits_ahead": 0,
+                "commit_log": [],
+                "diff_stat": "",
+                "patch": "",
+                "truncated": False,
+                "error": f"Workspace path {ws_path} does not exist.",
+            }
+
+        is_inherit = norm_mode == "inherit" or ws_path == self.repo_root
+        status_res = self._run_git(["status", "--porcelain"], cwd=ws_path, check=False)
+        status_files = (
+            self._parse_porcelain_status(status_res.stdout, ignore_swarm_dir=is_inherit)
+            if status_res.returncode == 0
+            else []
+        )
+        dirty = len(status_files) > 0
+
+        commits_ahead = 0
+        commit_log: List[str] = []
+        diff_stat = ""
+        patch_parts: List[str] = []
+
+        base_head = self._head_commit(self.repo_root)
+
+        if not is_inherit and base_head is not None:
+            # For isolated clone mode, ensure base_head commit object is available inside ws_path
+            if (ws_path / ".git").is_dir():
+                has_base = self._run_git(
+                    ["cat-file", "-e", f"{base_head}^{{commit}}"],
+                    cwd=ws_path,
+                    check=False,
+                )
+                if has_base.returncode != 0:
+                    self._run_git(
+                        ["fetch", "--quiet", str(self.repo_root), "HEAD"],
+                        cwd=ws_path,
+                        check=False,
+                    )
+
+            log_res = self._run_git(
+                ["log", "--oneline", f"{base_head}..HEAD"],
+                cwd=ws_path,
+                check=False,
+            )
+            if log_res.returncode == 0 and log_res.stdout:
+                commit_log = [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
+                commits_ahead = len(commit_log)
+
+            stat_res = self._run_git(["diff", "--stat", base_head], cwd=ws_path, check=False)
+            if stat_res.returncode == 0 and stat_res.stdout:
+                diff_stat = stat_res.stdout.strip()
+
+            diff_res = self._run_git(["diff", base_head], cwd=ws_path, check=False)
+            if diff_res.returncode == 0 and diff_res.stdout:
+                patch_parts.append(diff_res.stdout.rstrip("\n"))
+
+            untracked_diff = self._build_untracked_patch(ws_path, status_files)
+            if untracked_diff:
+                patch_parts.append(untracked_diff)
+        else:
+            ws_head = self._head_commit(ws_path)
+            if ws_head is not None:
+                stat_res = self._run_git(
+                    ["diff", "--stat", "HEAD", "--", ".", ":(exclude).swarm"],
+                    cwd=ws_path,
+                    check=False,
+                )
+                if stat_res.returncode == 0 and stat_res.stdout:
+                    diff_stat = stat_res.stdout.strip()
+
+                diff_res = self._run_git(
+                    ["diff", "HEAD", "--", ".", ":(exclude).swarm"],
+                    cwd=ws_path,
+                    check=False,
+                )
+                if diff_res.returncode == 0 and diff_res.stdout:
+                    patch_parts.append(diff_res.stdout.rstrip("\n"))
+
+            untracked_diff = self._build_untracked_patch(ws_path, status_files)
+            if untracked_diff:
+                patch_parts.append(untracked_diff)
+
+        patch = "\n".join(part for part in patch_parts if part)
+        if patch and not patch.endswith("\n"):
+            patch += "\n"
+
+        truncated = False
+        if max_patch_chars > 0 and len(patch) > max_patch_chars:
+            patch = patch[:max_patch_chars]
+            truncated = True
+
+        return {
+            "ok": True,
+            "worker": worker_name,
+            "mode": norm_mode,
+            "workspace_path": str(ws_path),
+            "branch_name": branch_name,
+            "dirty": dirty,
+            "status_files": status_files,
+            "commits_ahead": commits_ahead,
+            "commit_log": commit_log,
+            "diff_stat": diff_stat,
+            "patch": patch,
+            "truncated": truncated,
+        }
+
     def merge_workspace(
         self,
         worker_name: str,

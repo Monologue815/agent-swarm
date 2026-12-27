@@ -314,6 +314,60 @@ class TestSwarmStore(unittest.TestCase):
         self.assertIsInstance(stalled_check["stalled"], bool)
         self.assertIn("worker1", stalled_check["waiting_members"])
 
+    def test_large_message_artifact_offloading_preserves_mentions(self) -> None:
+        self.store.add_member("mid-worker", post_brief=False)
+        self.store.add_member("tail-worker", post_brief=False)
+
+        saved_path = Path(self.store.save_artifact("design_doc", "# Full Spec\nDetails here.\n"))
+        self.assertTrue(saved_path.exists())
+        self.assertEqual(saved_path.parent.name, "artifacts")
+        self.assertIn("# Full Spec", saved_path.read_text(encoding="utf-8"))
+
+        # Construct a >8000-char payload with @mid-worker in the middle stripped region and @tail-worker at the end
+        head_chunk = "HEADER " + ("A" * 2600)
+        middle_chunk = " please check this @mid-worker in middle " + ("B" * 4500)
+        tail_chunk = ("C" * 1100) + " and final handoff to @tail-worker!"
+        huge_text = head_chunk + middle_chunk + tail_chunk
+        self.assertGreater(len(huge_text), 8000)
+
+        msg = self.store.post_message("coordinator", huge_text, channel="main")
+        # Stored DB text is compacted
+        self.assertLess(len(msg.text), len(huge_text))
+        self.assertIn("offloaded", msg.text)
+
+        # Artifact file on disk contains full original huge_text
+        artifacts_dir = self.db_path.parent / "artifacts"
+        self.assertTrue(artifacts_dir.exists())
+        msg_artifacts = sorted(artifacts_dir.glob("*msg_coordinator*.md"))
+        self.assertGreaterEqual(len(msg_artifacts), 1)
+        self.assertEqual(msg_artifacts[-1].read_text(encoding="utf-8"), huge_text)
+
+        # Both @mid-worker and @tail-worker mentions from full original text must still be parsed and wake them!
+        self.assertIn("mid-worker", msg.mentions)
+        self.assertIn("tail-worker", msg.mentions)
+        self.assertEqual(len(self.store.get_unread_for_worker("mid-worker")), 1)
+        self.assertEqual(len(self.store.get_unread_for_worker("tail-worker")), 1)
+
+    def test_detect_stall_unfinished_work_and_record_stall_alert_dedup(self) -> None:
+        self.store.add_member("worker-a", post_brief=False, status="waiting")
+        m1 = self.store.post_message("worker-a", "Still working on edge cases")
+        time.sleep(0.05)
+
+        info = self.store.detect_stall(idle_seconds=0.01)
+        self.assertTrue(info["stalled"])
+        self.assertTrue(info["unfinished_work"])
+
+        # record_stall_alert deduplicates at the same head_seq
+        self.assertTrue(self.store.record_stall_alert(m1.seq))
+        self.assertFalse(self.store.record_stall_alert(m1.seq))
+
+        # Once coordinator posts [done], unfinished_work becomes False even when idle
+        m2 = self.store.post_message("coordinator", "[done] All tasks finished")
+        self.assertTrue(self.store.record_stall_alert(m2.seq))
+        time.sleep(0.05)
+        done_info = self.store.detect_stall(idle_seconds=0.01)
+        self.assertFalse(done_info["unfinished_work"])
+
 
 if __name__ == "__main__":
     unittest.main()

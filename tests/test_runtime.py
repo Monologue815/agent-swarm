@@ -16,11 +16,12 @@ from agent_swarm.adapters import (
     CodexAdapter,
     CommandAdapter,
     MockAdapter,
+    build_gui_safe_path,
     build_worker_prompt,
     get_adapter,
     list_available_drivers,
 )
-from agent_swarm.runner import SwarmRunner
+from agent_swarm.runner import SwarmRunner, read_worker_log
 from agent_swarm.store import SwarmStore
 from agent_swarm.workspaces import WorkspaceManager
 
@@ -123,6 +124,43 @@ class TestWorkspaceManager(unittest.TestCase):
             self.assertFalse(clone_path.exists())
             self.assertTrue(repo_dir.exists())
 
+    def test_inspect_workspace_worktree_diff_and_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "inspect_repo"
+            repo_dir.mkdir()
+            _init_git_repo(repo_dir, with_commit=True)
+
+            wm = WorkspaceManager(repo_dir)
+            wt_path_str, branch_name = wm.prepare("inspector", mode="worktree")
+            wt_path = Path(wt_path_str)
+
+            # Committed change in worktree
+            (wt_path / "committed.py").write_text("def answer() -> int:\n    return 42\n", encoding="utf-8")
+            subprocess.run(["git", "add", "committed.py"], cwd=str(wt_path), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "Add committed.py"], cwd=str(wt_path), check=True, capture_output=True)
+
+            # Uncommitted dirty change in worktree
+            (wt_path / "README.md").write_text("# Base Repo\nModified in worktree\n", encoding="utf-8")
+
+            info = wm.inspect_workspace("inspector", "worktree", wt_path_str, branch_name)
+            self.assertTrue(info["ok"])
+            self.assertEqual(info["worker"], "inspector")
+            self.assertEqual(info["branch_name"], branch_name)
+            self.assertTrue(info["dirty"])
+            self.assertGreaterEqual(info["commits_ahead"], 1)
+            self.assertGreaterEqual(len(info["commit_log"]), 1)
+            status_paths = {entry["path"] for entry in info["status_files"]}
+            self.assertIn("README.md", status_paths)
+            self.assertIn("committed.py", info["patch"])
+            self.assertIn("+def answer()", info["patch"])
+            self.assertFalse(info["truncated"])
+
+            trunc_info = wm.inspect_workspace("inspector", "worktree", wt_path_str, branch_name, max_patch_chars=25)
+            self.assertTrue(trunc_info["truncated"])
+            self.assertLessEqual(len(trunc_info["patch"]), 200)
+
+            wm.cleanup("inspector", "worktree", wt_path_str, branch_name)
+
 
 class TestAdaptersAndRunner(unittest.TestCase):
     def setUp(self) -> None:
@@ -190,6 +228,87 @@ class TestAdaptersAndRunner(unittest.TestCase):
             cmd_res = cmd_adapter.run(cmd_member, cmd_unread, store=self.store, repo_root=self.root)
             self.assertTrue(cmd_res.ok, f"CommandAdapter failed: {cmd_res}")
             self.assertIn("@coordinator [done] custom handled 1 msgs as custom", cmd_res.output)
+        finally:
+            if old_cmd is None:
+                os.environ.pop("SWARM_CUSTOM_CMD", None)
+            else:
+                os.environ["SWARM_CUSTOM_CMD"] = old_cmd
+
+    def test_gui_safe_path_binary_discovery_live_logs_and_stall_watchdog(self) -> None:
+        # 1. build_gui_safe_path injects /opt/homebrew/bin without duplicates
+        custom_dir = str(self.root / "custom_bin")
+        gui_path = build_gui_safe_path(
+            existing_path="/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin",
+            extra_dirs=[custom_dir],
+        )
+        parts = gui_path.split(os.pathsep)
+        self.assertEqual(parts[0], custom_dir)
+        self.assertIn("/opt/homebrew/bin", parts)
+        self.assertEqual(parts.count("/opt/homebrew/bin"), 1)
+
+        # 2. CodexAdapter.resolve_binary_path & list_available_drivers binary_path
+        codex_adapter = CodexAdapter()
+        resolved_bin = codex_adapter.resolve_binary_path()
+        self.assertTrue(resolved_bin is None or isinstance(resolved_bin, str))
+
+        drivers = list_available_drivers()
+        for entry in drivers:
+            self.assertIn("binary_path", entry)
+            self.assertIn("available", entry)
+
+        # 3. Live worker logs for both MockAdapter and CommandAdapter
+        self.store.add_member(
+            "log-mock",
+            brief="Generate mock turn log",
+            mode="spawn",
+            driver="mock",
+            workspace_path=str(self.root),
+        )
+        cmd_py = "import sys; _ = sys.stdin.read(); print('@coordinator [done] logged command line 123')"
+        old_cmd = os.environ.get("SWARM_CUSTOM_CMD")
+        try:
+            os.environ["SWARM_CUSTOM_CMD"] = f"{sys.executable} -c {repr(cmd_py)}"
+            self.store.add_member(
+                "log-cmd",
+                brief="Generate command turn log",
+                mode="spawn",
+                driver="command",
+                workspace_path=str(self.root),
+            )
+            runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05, stall_timeout=0.03)
+            runner.tick_once()
+
+            mock_log = read_worker_log(self.db_path, "log-mock", tail_lines=100)
+            self.assertTrue(mock_log["ok"])
+            self.assertTrue(mock_log["exists"])
+            self.assertTrue(Path(mock_log["log_path"]).exists())
+            self.assertGreater(mock_log["lines"], 0)
+            self.assertIn("Turn start", mock_log["content"])
+            self.assertIn("Turn end", mock_log["content"])
+
+            cmd_log = read_worker_log(self.db_path, "log-cmd", tail_lines=100)
+            self.assertTrue(cmd_log["ok"])
+            self.assertTrue(cmd_log["exists"])
+            self.assertIn("logged command line 123", cmd_log["content"])
+
+            # 4. SwarmRunner.check_stall_once() posts [stall] once and deduplicates at same head_seq
+            self.store.post_message("log-cmd", "Waiting for next instruction without closing swarm")
+            stall_head = self.store.head_seq()
+            time.sleep(0.06)
+
+            alert1 = runner.check_stall_once()
+            self.assertIsNotNone(alert1, "Expected check_stall_once() to emit a [stall] alert")
+            assert alert1 is not None
+            self.assertEqual(alert1.sender, "monitor")
+            self.assertIn("[stall]", alert1.text)
+            self.assertIn("@coordinator", alert1.text)
+            self.assertFalse(self.store.record_stall_alert(stall_head))
+
+            # Pre-record current head_seq and confirm second check does not duplicate
+            self.store.record_stall_alert(self.store.head_seq())
+            time.sleep(0.06)
+            alert2 = runner.check_stall_once()
+            self.assertIsNone(alert2)
         finally:
             if old_cmd is None:
                 os.environ.pop("SWARM_CUSTOM_CMD", None)

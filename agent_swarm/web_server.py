@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import signal
+import socketserver
 import subprocess
 import sys
 import threading
@@ -14,7 +15,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from typing import Any, Dict, List, Optional, Set, Type, Union
 
 from agent_swarm.protocol import resolve_db_path
 from agent_swarm.store import SwarmStore
@@ -37,16 +38,30 @@ def _to_dict(obj: Any) -> Dict[str, Any]:
     return dict(vars(obj))
 
 
-def _infer_repo_root(store: SwarmStore) -> Path:
-    meta_root = store.get_meta("repo_root")
-    if meta_root:
-        candidate = Path(meta_root)
+def _resolve_repo_root(store: SwarmStore, member: Optional[Any] = None) -> Path:
+    """Resolve git workspace root for worktree inspection, merges, and tool handlers."""
+    ws_meta = store.get_meta("workspace_root") or store.get_meta("repo_root")
+    if ws_meta:
+        candidate = Path(ws_meta).expanduser().resolve()
         if candidate.exists():
             return candidate
-    db_path = Path(store.db_path).resolve()
+
+    db_path = Path(store.db_path).expanduser().resolve()
     if db_path.parent.name == ".swarm":
         return db_path.parent.parent
-    return db_path.parent
+
+    if member is not None:
+        ws_path_raw = getattr(member, "workspace_path", None)
+        if ws_path_raw:
+            ws_path = Path(ws_path_raw).expanduser().resolve()
+            # e.g. <repo>/.swarm/worktrees/<worker> or <repo>/.swarm/clones/<worker>
+            if ws_path.parent.parent.name == ".swarm":
+                return ws_path.parent.parent.parent
+
+    if (db_path.parent / ".git").exists():
+        return db_path.parent
+
+    return Path.cwd().resolve()
 
 
 def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
@@ -75,6 +90,7 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
         "members": snapshot.get("members"),
         "channels": snapshot.get("channels"),
         "stalled": bool(stall.get("stalled")),
+        "unfinished_work": bool(stall.get("unfinished_work")),
         "working_members": stall.get("working_members"),
         "waiting_members": stall.get("waiting_members"),
     }
@@ -85,6 +101,14 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
 class _SwarmThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        # Bypass HTTPServer.server_bind()'s socket.getfqdn() reverse-DNS lookup,
+        # which can stall 30s on macOS mDNS / CI runners when binding 127.0.0.1.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 class SwarmWebServer:
@@ -104,6 +128,8 @@ class SwarmWebServer:
         self._lock = threading.Lock()
         self._serving = False
         self._closed = False
+        self._in_thread_mode = False
+        self._spawned_runner_pids: Set[int] = set()
         self._thread: Optional[threading.Thread] = None
 
         self._httpd = _SwarmThreadingHTTPServer(
@@ -144,6 +170,7 @@ class SwarmWebServer:
     def start_in_thread(self) -> str:
         self._persist_meta()
         with self._lock:
+            self._in_thread_mode = True
             if self._thread is not None and self._thread.is_alive():
                 return self._url
             self._stop_event.clear()
@@ -175,6 +202,9 @@ class SwarmWebServer:
         with self._lock:
             was_serving = self._serving
             already_closed = self._closed
+            in_thread_mode = self._in_thread_mode
+            runner_pids = list(self._spawned_runner_pids)
+            self._spawned_runner_pids.clear()
             self._closed = True
 
         if was_serving:
@@ -191,6 +221,16 @@ class SwarmWebServer:
 
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+
+        # If running embedded via start_in_thread() (e.g. unit tests) and /api/presets/apply
+        # spawned a detached runner daemon for this DB, terminate it cleanly on stop().
+        if in_thread_mode and runner_pids:
+            for rpid in runner_pids:
+                if rpid and rpid != os.getpid():
+                    try:
+                        os.kill(rpid, signal.SIGTERM)
+                    except OSError:
+                        pass
 
     def _build_handler_class(self) -> Type[BaseHTTPRequestHandler]:
         server_owner = self
@@ -282,6 +322,18 @@ class SwarmWebServer:
                     self._handle_messages(query)
                     return
 
+                if route == "/api/members/diff":
+                    self._handle_member_diff(query)
+                    return
+
+                if route == "/api/members/logs":
+                    self._handle_member_logs(query)
+                    return
+
+                if route == "/api/presets":
+                    self._handle_get_presets()
+                    return
+
                 if route == "/api/events":
                     self._handle_events(query)
                     return
@@ -306,6 +358,14 @@ class SwarmWebServer:
 
                 if route == "/api/members/kill":
                     self._handle_kill_member()
+                    return
+
+                if route == "/api/members/merge":
+                    self._handle_merge_member()
+                    return
+
+                if route == "/api/presets/apply":
+                    self._handle_apply_preset()
                     return
 
                 if route == "/api/title":
@@ -353,6 +413,212 @@ class SwarmWebServer:
                             "head_seq": store.head_seq(),
                         },
                     )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_member_diff(self, query: Dict[str, List[str]]) -> None:
+                name = ((query.get("name") or [""])[0] or "").strip().lstrip("@")
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "Query parameter 'name' is required"})
+                    return
+
+                try:
+                    max_patch_chars = int((query.get("max_patch_chars") or ["40000"])[0] or "40000")
+                    max_patch_chars = max(1000, min(500000, max_patch_chars))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "max_patch_chars must be an integer"})
+                    return
+
+                store = server_owner.store
+                member = store.get_member(name)
+                if member is None:
+                    self._send_json(404, {"ok": False, "error": f"Member not found: {name}"})
+                    return
+
+                try:
+                    from agent_swarm.workspaces import WorkspaceManager
+
+                    repo_root = _resolve_repo_root(store, member)
+                    wm = WorkspaceManager(repo_root)
+                    ws_mode = member.workspace_mode or "inherit"
+                    ws_path = member.workspace_path or str(repo_root)
+                    inspect_fn = getattr(wm, "inspect_workspace", None)
+                    if not callable(inspect_fn):
+                        self._send_json(
+                            501,
+                            {"ok": False, "error": "WorkspaceManager.inspect_workspace is unavailable"},
+                        )
+                        return
+                    res = dict(
+                        inspect_fn(
+                            member.name,
+                            ws_mode,
+                            ws_path,
+                            member.branch_name,
+                            max_patch_chars=max_patch_chars,
+                        )
+                    )
+                    res.setdefault("workspace_mode", ws_mode)
+                    res.setdefault("member_status", member.status)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_member_logs(self, query: Dict[str, List[str]]) -> None:
+                name = ((query.get("name") or [""])[0] or "").strip().lstrip("@")
+                if not name or "/" in name or "\\" in name or ".." in name:
+                    self._send_json(400, {"ok": False, "error": "Valid query parameter 'name' is required"})
+                    return
+
+                try:
+                    lines = int((query.get("lines") or ["200"])[0] or "200")
+                    lines = max(1, min(5000, lines))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "lines must be an integer"})
+                    return
+
+                store = server_owner.store
+                try:
+                    from agent_swarm.runner import read_worker_log
+
+                    res = dict(read_worker_log(store.db_path, name, tail_lines=lines))
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_merge_member(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+                name = str(body.get("name") or "").strip().lstrip("@")
+                sender = str(body.get("sender") or "human").strip() or "human"
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "Member name is required"})
+                    return
+
+                store = server_owner.store
+                member = store.get_member(name)
+                if member is None:
+                    self._send_json(404, {"ok": False, "error": f"Member not found: {name}"})
+                    return
+
+                try:
+                    from agent_swarm.workspaces import WorkspaceManager
+
+                    repo_root = _resolve_repo_root(store, member)
+                    wm = WorkspaceManager(repo_root)
+                    res = dict(
+                        wm.merge_workspace(
+                            member.name,
+                            member.branch_name,
+                            member.workspace_path,
+                        )
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+
+                if res.get("ok"):
+                    audit_text = (
+                        f"Merged branch {member.branch_name or member.name} "
+                        f"from {member.name}: {res.get('summary', '')}"
+                    ).strip()
+                    try:
+                        audit_msg = store.post_message(sender, audit_text, "main")
+                        res["audit_message"] = _to_dict(audit_msg)
+                    except Exception:
+                        pass
+                    self._send_json(200, res)
+                else:
+                    res.setdefault("error", str(res.get("summary") or "Workspace merge failed"))
+                    self._send_json(409, res)
+
+            def _handle_get_presets(self) -> None:
+                store = server_owner.store
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    res = dict(handler.handle_tool("swarm", {"action": "preset"}))
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_apply_preset(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                preset_name = str(body.get("preset") or "").strip()
+                task_text = str(body.get("task") or "").strip()
+                if not preset_name or preset_name == "list":
+                    self._send_json(400, {"ok": False, "error": "Field 'preset' is required"})
+                    return
+                if not task_text:
+                    self._send_json(400, {"ok": False, "error": "Field 'task' is required"})
+                    return
+
+                tool_args: Dict[str, Any] = {
+                    "action": "preset",
+                    "preset": preset_name,
+                    "task": task_text,
+                }
+                author_driver = body.get("author_driver")
+                if isinstance(author_driver, str) and author_driver.strip():
+                    tool_args["author_driver"] = author_driver.strip()
+                verifier_driver = body.get("verifier_driver")
+                if isinstance(verifier_driver, str) and verifier_driver.strip():
+                    tool_args["verifier_driver"] = verifier_driver.strip()
+
+                auto_daemon = bool(body.get("auto_daemon", True))
+                store = server_owner.store
+                before_runner_pid = store.get_meta("runner_pid")
+
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    repo_root = _resolve_repo_root(store)
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=auto_daemon,
+                        auto_web=False,
+                    )
+                    res = dict(handler.handle_tool("swarm", tool_args))
+                    res.setdefault("ok", True)
+
+                    after_runner_pid = store.get_meta("runner_pid")
+                    if (
+                        server_owner._in_thread_mode
+                        and after_runner_pid
+                        and after_runner_pid != before_runner_pid
+                        and after_runner_pid.isdigit()
+                    ):
+                        with server_owner._lock:
+                            server_owner._spawned_runner_pids.add(int(after_runner_pid))
+
+                    self._send_json(200, res)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 except Exception as exc:
@@ -449,7 +715,6 @@ class SwarmWebServer:
                                 last_state_time = now
                                 last_write_time = now
                         else:
-                            # Also check mid-second roster/title/plan mutations every ~0.3s
                             snapshot = _build_state_snapshot(store)
                             digest = _compute_state_digest(snapshot)
                             if digest != last_digest:
@@ -541,13 +806,13 @@ class SwarmWebServer:
                 try:
                     from agent_swarm.workspaces import WorkspaceManager
 
-                    wm = WorkspaceManager(_infer_repo_root(store))
                     for member in killed:
                         ws_mode = getattr(member, "workspace_mode", "inherit")
                         ws_path = getattr(member, "workspace_path", None)
                         branch_name = getattr(member, "branch_name", None)
                         if ws_mode and ws_mode != "inherit" and ws_path:
                             try:
+                                wm = WorkspaceManager(_resolve_repo_root(store, member))
                                 wm.cleanup(member.name, ws_mode, ws_path, branch_name)
                             except Exception:
                                 pass

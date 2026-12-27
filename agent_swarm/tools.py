@@ -22,6 +22,9 @@ VALID_ACTIONS = (
     "join",
     "leave",
     "merge",
+    "diff",
+    "logs",
+    "preset",
     "model",
     "kill",
     "title",
@@ -34,18 +37,202 @@ VALID_WORKSPACES = ("inherit", "worktree", "branch")
 VALID_CHANNEL_OPS = ("create", "list", "subscribe", "unsubscribe", "archive")
 
 
+PRESETS: dict[str, dict[str, Any]] = {
+    "codex-claude-cross": {
+        "title": "Codex + Claude Cross-Verification",
+        "description": (
+            "Heterogeneous cross-model engineering: Codex implements in an isolated Git worktree "
+            "while Claude Code independently verifies tests and worktree diff before merge."
+        ),
+        "channels": [],
+        "threads": [
+            {
+                "name": "cross-verified-delivery",
+                "channel": "main",
+                "workers": ["implementer", "verifier"],
+            }
+        ],
+        "workers": [
+            {
+                "name": "implementer",
+                "role": "author",
+                "default_driver": "codex",
+                "workspace": "worktree",
+                "channels": ["main"],
+                "task_title": "Implement requested changes in isolated Git worktree",
+                "brief_template": (
+                    "You own implementation for: {task}\n\n"
+                    "Work inside your isolated Git worktree, run local syntax/unit checks, "
+                    "commit your changes cleanly on your swarm branch, and post "
+                    "'@{verifier} [done] <concise summary of files changed and checks run>'."
+                ),
+            },
+            {
+                "name": "verifier",
+                "role": "verifier",
+                "default_driver": "claude",
+                "workspace": "inherit",
+                "channels": ["main"],
+                "task_title": "Independently verify worktree diff and test suite",
+                "brief_template": (
+                    "You are the independent cross-model verifier for: {task}\n\n"
+                    "Inspect @{implementer}'s worktree diff and run tests once @{implementer} posts [done]. "
+                    "If defects exist, tag @{implementer} with exact file:line repro steps; "
+                    "once verified clean, post '@coordinator [done] <verification summary, ready to merge @{implementer}>'."
+                ),
+            },
+        ],
+    },
+    "parallel-fullstack": {
+        "title": "Parallel Full-Stack + Verifier",
+        "description": (
+            "Parallel isolated Git worktrees for backend and frontend authors coordinated on #dev "
+            "with an independent integration verifier."
+        ),
+        "channels": [
+            {
+                "name": "dev",
+                "topic": "Full-stack implementation, API contracts, and verification",
+            }
+        ],
+        "threads": [
+            {
+                "name": "backend-worktree",
+                "channel": "dev",
+                "workers": ["backend"],
+            },
+            {
+                "name": "frontend-worktree",
+                "channel": "dev",
+                "workers": ["frontend"],
+            },
+            {
+                "name": "fullstack-verification",
+                "channel": "dev",
+                "workers": ["verifier"],
+            },
+        ],
+        "workers": [
+            {
+                "name": "backend",
+                "role": "author",
+                "default_driver": "codex",
+                "workspace": "worktree",
+                "channels": ["dev"],
+                "task_title": "Backend / core API / storage slice",
+                "brief_template": (
+                    "You own the backend/API/core slice on #dev for: {task}\n\n"
+                    "Coordinate interface contracts on #dev if needed, commit only backend changes "
+                    "inside your isolated Git worktree, and hand off '@{verifier} [done] <backend summary>' on #dev."
+                ),
+            },
+            {
+                "name": "frontend",
+                "role": "author",
+                "default_driver": "codex",
+                "workspace": "worktree",
+                "channels": ["dev"],
+                "task_title": "Frontend / UI / CLI client slice",
+                "brief_template": (
+                    "You own the frontend/UI/CLI slice on #dev for: {task}\n\n"
+                    "Align on API contracts with @{backend} on #dev, commit only frontend/UI changes "
+                    "inside your isolated Git worktree, and hand off '@{verifier} [done] <frontend summary>' on #dev."
+                ),
+            },
+            {
+                "name": "verifier",
+                "role": "verifier",
+                "default_driver": "claude",
+                "workspace": "inherit",
+                "channels": ["dev"],
+                "task_title": "Cross-layer contract & test verification",
+                "brief_template": (
+                    "You are the integration verifier on #dev for: {task}\n\n"
+                    "Review worktree diffs from @{backend} and @{frontend}, verify API/UI compatibility and tests, "
+                    "route any bug back to the owning author, and post '@coordinator [done] <integration verification summary>' when both branches are ready to merge."
+                ),
+            },
+        ],
+    },
+    "review-council": {
+        "title": "Multi-Model Review Council",
+        "description": (
+            "Heterogeneous code & architecture review council pairing a Codex architecture reviewer, "
+            "a Claude security/correctness reviewer, and a lead synthesizer on #review."
+        ),
+        "channels": [
+            {
+                "name": "review",
+                "topic": "Multi-model architecture, security, and correctness review council",
+            }
+        ],
+        "threads": [
+            {
+                "name": "review-council",
+                "channel": "review",
+                "workers": ["arch-reviewer", "security-reviewer", "synthesizer"],
+            }
+        ],
+        "workers": [
+            {
+                "name": "arch-reviewer",
+                "role": "author",
+                "default_driver": "codex",
+                "workspace": "inherit",
+                "channels": ["review"],
+                "task_title": "Architecture, design & performance review",
+                "brief_template": (
+                    "You are the Architecture & Performance Reviewer on #review for: {task}\n\n"
+                    "Do NOT modify files. Audit module boundaries, edge cases, complexity, and performance, "
+                    "citing exact file:line evidence, and post '@{synthesizer} [done] <architecture findings>' on #review."
+                ),
+            },
+            {
+                "name": "security-reviewer",
+                "role": "author",
+                "default_driver": "claude",
+                "workspace": "inherit",
+                "channels": ["review"],
+                "task_title": "Security, concurrency & regression review",
+                "brief_template": (
+                    "You are the Security, Concurrency & Reliability Reviewer on #review for: {task}\n\n"
+                    "Do NOT modify files. Audit input validation, race conditions, error handling, and regressions, "
+                    "citing exact file:line evidence, and post '@{synthesizer} [done] <security & reliability findings>' on #review."
+                ),
+            },
+            {
+                "name": "synthesizer",
+                "role": "verifier",
+                "default_driver": "claude",
+                "workspace": "inherit",
+                "channels": ["review"],
+                "task_title": "Cross-check findings & deliver prioritized synthesis",
+                "brief_template": (
+                    "You are the Review Council Synthesizer on #review for: {task}\n\n"
+                    "Cross-check findings posted by @{arch-reviewer} and @{security-reviewer} against the actual source files, "
+                    "filter false positives, and post '@coordinator [done] <prioritized P0/P1/P2 review report>'."
+                ),
+            },
+        ],
+    },
+}
+
+
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "swarm",
         "description": (
-            "Manage the multi-agent swarm roster, workspaces, channels, title, and plan. "
+            "Manage the multi-agent swarm roster, workspaces, diffs, logs, presets, channels, title, and plan. "
             "Actions: 'status' lists roster, channels, board head, and dashboard URL; "
             "'models' lists available CLI agent drivers and configured models; "
             "'add' spawns one or more headless CLI workers (single, homogeneous n>1, or sharded tasks) "
             "and posts their brief as an @mention on the shared board; "
             "'join' registers an external terminal agent on the shared board; "
             "'leave' marks an external member stopped; "
+            "'diff' inspects a worker's uncommitted files, commits ahead, diff stat, and unified git patch; "
+            "'logs' reads the live tail of a worker's turn stdout/stderr log; "
             "'merge' merges a worker's isolated git worktree/branch into the main repository; "
+            "'preset' lists or launches a heterogeneous multi-agent team preset (e.g. 'codex-claude-cross'); "
             "'model' switches a member's model while preserving its conversation/history; "
             "'kill' permanently stops a worker (or numbered group) and cleans up its isolated workspace; "
             "'title' gets or sets the swarm title; "
@@ -59,8 +246,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": list(VALID_ACTIONS),
                     "description": (
-                        "Operation to run: status, models, add, join, leave, merge, "
-                        "model, kill, title, channel, or plan."
+                        "Operation to run: status, models, add, join, leave, diff, logs, "
+                        "merge, preset, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -110,6 +297,33 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "Per-worker task slices for sharded 'add' (<name>-1 .. <name>-<k>), "
                         "each combined with the shared 'brief'."
                     ),
+                },
+                "lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 200,
+                    "description": "Number of tail log lines to read when action='logs' (default 200).",
+                },
+                "preset": {
+                    "type": "string",
+                    "description": (
+                        "Team preset name for action='preset' ('codex-claude-cross', 'parallel-fullstack', "
+                        "'review-council', or 'list' to list available presets)."
+                    ),
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Task or objective description when applying a team preset (action='preset').",
+                },
+                "author_driver": {
+                    "type": "string",
+                    "enum": list(VALID_DRIVERS),
+                    "description": "Optional driver override for author/reviewer workers when applying a preset.",
+                },
+                "verifier_driver": {
+                    "type": "string",
+                    "enum": list(VALID_DRIVERS),
+                    "description": "Optional driver override for verifier/synthesizer worker when applying a preset.",
                 },
                 "channels": {
                     "type": "array",
@@ -283,6 +497,35 @@ def _infer_repo_root(db_path: Union[str, Path]) -> Path:
     return Path.cwd().resolve()
 
 
+def _fallback_read_worker_log(
+    db_path: Union[str, Path],
+    worker_name: str,
+    tail_lines: int = 200,
+) -> dict[str, Any]:
+    log_path = Path(db_path).expanduser().resolve().parent / "logs" / f"{worker_name}.log"
+    if not log_path.is_file():
+        return {
+            "ok": True,
+            "worker": worker_name,
+            "log_path": str(log_path),
+            "exists": False,
+            "lines": 0,
+            "content": "",
+        }
+    all_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    limit = max(1, int(tail_lines))
+    selected = all_lines[-limit:]
+    content = "\n".join(selected) + ("\n" if selected else "")
+    return {
+        "ok": True,
+        "worker": worker_name,
+        "log_path": str(log_path),
+        "exists": True,
+        "lines": len(selected),
+        "content": content,
+    }
+
+
 class SwarmToolHandler:
     """Unified tool dispatcher backing both the MCP server and the agent-swarm CLI."""
 
@@ -300,6 +543,12 @@ class SwarmToolHandler:
             if repo_root is not None
             else _infer_repo_root(store.db_path)
         )
+        if repo_root is not None:
+            try:
+                if not self.store.get_meta("workspace_root"):
+                    self.store.set_meta("workspace_root", str(self.repo_root))
+            except Exception:
+                pass
         resolved_caller = (caller or "").strip() or os.environ.get("SWARM_AGENT_NAME", "").strip()
         self.caller = resolved_caller or "coordinator"
         self.auto_daemon = bool(auto_daemon) and not _env_flag_disabled("SWARM_NO_DAEMON")
@@ -417,6 +666,12 @@ class SwarmToolHandler:
             return self._action_kill(args)
         if action == "merge":
             return self._action_merge(args)
+        if action == "diff":
+            return self._action_diff(args)
+        if action == "logs":
+            return self._action_logs(args)
+        if action == "preset":
+            return self._action_preset(args)
         if action == "model":
             return self._action_model(args)
         if action == "title":
@@ -847,6 +1102,213 @@ class SwarmToolHandler:
             "branch": member.branch_name,
             "summary": merge_result.get("summary", ""),
             "commit": merge_result.get("commit"),
+        }
+
+    def _action_diff(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("Parameter 'name' is required for swarm action='diff'")
+
+        member = self.store.get_member(name)
+        if member is None:
+            raise ValueError(f"Unknown member: {name}")
+
+        from agent_swarm.workspaces import WorkspaceManager
+
+        wm = WorkspaceManager(self.repo_root)
+        info = wm.inspect_workspace(
+            member.name,
+            member.workspace_mode,
+            member.workspace_path or str(self.repo_root),
+            member.branch_name,
+        )
+        resp = dict(info)
+        resp.setdefault("ok", True)
+        resp["action"] = "diff"
+        return resp
+
+    def _action_logs(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("Parameter 'name' is required for swarm action='logs'")
+        raw_lines = args.get("lines", 200)
+        lines = max(1, int(200 if raw_lines is None else raw_lines))
+
+        try:
+            from agent_swarm.runner import read_worker_log
+
+            info = read_worker_log(self.store.db_path, name, tail_lines=lines)
+        except ImportError:
+            info = _fallback_read_worker_log(self.store.db_path, name, tail_lines=lines)
+
+        resp = dict(info)
+        resp.setdefault("ok", True)
+        resp["action"] = "logs"
+        return resp
+
+    def _unique_member_name(self, base_name: str) -> str:
+        if self.store.get_member(base_name) is None:
+            return base_name
+        idx = 2
+        while True:
+            candidate = f"{base_name}-{idx}"
+            if self.store.get_member(candidate) is None:
+                return candidate
+            idx += 1
+
+    def _action_preset(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_preset = str(args.get("preset") or args.get("name") or "").strip().lower()
+        op_override = str(args.get("op") or "").strip().lower()
+
+        if not raw_preset or raw_preset == "list" or op_override == "list":
+            presets_list: list[dict[str, Any]] = []
+            for key, spec in PRESETS.items():
+                presets_list.append(
+                    {
+                        "name": key,
+                        "id": key,
+                        "title": spec["title"],
+                        "description": spec["description"],
+                        "channels": list(spec["channels"]),
+                        "workers": [
+                            {
+                                "name": w["name"],
+                                "role": w["role"],
+                                "driver": w["default_driver"],
+                                "workspace": w["workspace"],
+                                "channels": list(w["channels"]),
+                                "task_title": w["task_title"],
+                            }
+                            for w in spec["workers"]
+                        ],
+                    }
+                )
+            return {
+                "ok": True,
+                "action": "preset",
+                "op": "list",
+                "presets": presets_list,
+            }
+
+        if raw_preset not in PRESETS:
+            raise ValueError(
+                f"Unknown preset {raw_preset!r}; available presets: {', '.join(PRESETS.keys())}"
+            )
+
+        task = str(args.get("task") or args.get("brief") or "").strip()
+        if not task:
+            raise ValueError(f"Parameter 'task' is required when applying preset {raw_preset!r}")
+
+        author_driver = str(args.get("author_driver") or "").strip().lower() or None
+        verifier_driver = str(args.get("verifier_driver") or "").strip().lower() or None
+        single_driver = str(args.get("driver") or "").strip().lower() or None
+
+        for drv_label, drv_val in (
+            ("author_driver", author_driver),
+            ("verifier_driver", verifier_driver),
+            ("driver", single_driver),
+        ):
+            if drv_val is not None and drv_val not in VALID_DRIVERS:
+                raise ValueError(
+                    f"Invalid {drv_label} {drv_val!r}; expected one of {', '.join(VALID_DRIVERS)}"
+                )
+
+        spec = PRESETS[raw_preset]
+
+        if not self.store.get_title().strip():
+            short_task = task if len(task) <= 64 else (task[:61] + "...")
+            self.store.set_title(f"{spec['title']} — {short_task}")
+
+        existing_channels = {c.name: c for c in self.store.list_channels(include_archived=True)}
+        created_channels: list[dict[str, Any]] = []
+        for ch_spec in spec["channels"]:
+            ch_name = ch_spec["name"]
+            if ch_name not in existing_channels:
+                rec = self.store.create_channel(
+                    ch_name,
+                    topic=ch_spec.get("topic", ""),
+                    creator=self.caller,
+                )
+                existing_channels[ch_name] = rec
+                created_channels.append(rec.to_dict())
+            else:
+                created_channels.append(existing_channels[ch_name].to_dict())
+
+        name_map: dict[str, str] = {}
+        resolved_specs: list[tuple[dict[str, Any], str, str]] = []
+        for w_spec in spec["workers"]:
+            actual_name = self._unique_member_name(w_spec["name"])
+            name_map[w_spec["name"]] = actual_name
+            if w_spec["role"] == "verifier":
+                chosen_driver = verifier_driver or single_driver or w_spec["default_driver"]
+            else:
+                chosen_driver = author_driver or single_driver or w_spec["default_driver"]
+            resolved_specs.append((w_spec, actual_name, chosen_driver))
+
+        plan_obj: dict[str, Any] = {
+            "preset": raw_preset,
+            "goal": {
+                "title": spec["title"],
+                "line": task,
+            },
+            "tasks": [
+                {
+                    "id": f"task-{idx}",
+                    "title": w_spec["task_title"],
+                    "owner": actual_name,
+                    "role": w_spec["role"],
+                    "driver": chosen_driver,
+                    "workspace": w_spec["workspace"],
+                    "status": "working",
+                }
+                for idx, (w_spec, actual_name, chosen_driver) in enumerate(resolved_specs, start=1)
+            ],
+            "threads": [
+                {
+                    "name": t_spec["name"],
+                    "channel": t_spec["channel"],
+                    "workers": [name_map.get(w, w) for w in t_spec["workers"]],
+                    "status": "working",
+                }
+                for t_spec in spec["threads"]
+            ],
+        }
+        self.store.set_plan(plan_obj)
+
+        fmt_vars: dict[str, str] = {"task": task}
+        fmt_vars.update(name_map)
+
+        added_members: list[dict[str, Any]] = []
+        for w_spec, actual_name, chosen_driver in resolved_specs:
+            rendered_brief = w_spec["brief_template"].format(**fmt_vars)
+            non_main_channels = [ch for ch in w_spec["channels"] if ch != "main"]
+            add_res = self._action_add(
+                {
+                    "name": actual_name,
+                    "driver": chosen_driver,
+                    "workspace": w_spec["workspace"],
+                    "channels": non_main_channels,
+                    "brief": rendered_brief,
+                }
+            )
+            added_members.extend(add_res.get("added", []))
+
+        svc = self._ensure_services()
+        return {
+            "ok": True,
+            "action": "preset",
+            "op": "apply",
+            "preset": raw_preset,
+            "title": self.store.get_title(),
+            "channels": created_channels,
+            "plan": plan_obj,
+            "added": added_members,
+            "members": added_members,
+            "count": len(added_members),
+            "head_seq": self.store.head_seq(),
+            "runner_pid": svc["runner_pid"],
+            "web_url": svc["web_url"],
+            "open_board": svc["open_board"],
         }
 
     def _action_model(self, args: dict[str, Any]) -> dict[str, Any]:

@@ -374,10 +374,14 @@ class TestCLISubcommands(unittest.TestCase):
         cfg_text = codex_cfg.read_text(encoding="utf-8")
         self.assertIn("mcp_servers", cfg_text)
         self.assertIn("agent_swarm", cfg_text)
+        self.assertIn("[mcp_servers.agent_swarm.env]", cfg_text)
+        self.assertIn("/opt/homebrew/bin", cfg_text)
 
-        # Check skill file copied under fake_home/.codex/skills or project/.agents/skills
-        skill_files = list(self.fake_home.rglob("SKILL.md")) + list(self.root.rglob("SKILL.md"))
-        self.assertGreaterEqual(len(skill_files), 1, "Expected SKILL.md to be installed by install codex --write")
+        # Dual skills directories for Codex App & Codex CLI (~/.codex/skills AND ~/.agents/skills)
+        self.assertTrue((self.fake_home / ".codex" / "skills" / "swarm" / "SKILL.md").exists())
+        self.assertTrue((self.fake_home / ".codex" / "skills" / "swarm-worker" / "SKILL.md").exists())
+        self.assertTrue((self.fake_home / ".agents" / "skills" / "swarm" / "SKILL.md").exists())
+        self.assertTrue((self.fake_home / ".agents" / "skills" / "swarm-worker" / "SKILL.md").exists())
 
         # Clean stop of any started daemons
         r = self._run_cli("down")
@@ -417,6 +421,70 @@ class TestCLISubcommands(unittest.TestCase):
         coord.handle_tool("swarm", {"action": "kill", "name": "slice"})
         self.assertEqual(store.get_member("slice-1").status, "killed")
         self.assertEqual(store.get_member("slice-2").status, "killed")
+
+    def test_diff_logs_and_preset_cli_and_tool_actions(self) -> None:
+        from agent_swarm.runner import SwarmRunner
+        from agent_swarm.store import SwarmStore
+        from agent_swarm.tools import PRESETS, SwarmToolHandler
+
+        (self.root / "base.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "base.txt"], cwd=str(self.root), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Base commit"], cwd=str(self.root), check=True, capture_output=True)
+
+        self.assertIn("codex-claude-cross", PRESETS)
+        self.assertIn("parallel-fullstack", PRESETS)
+        self.assertIn("review-council", PRESETS)
+
+        # CLI preset list & preset apply with mock driver overrides
+        r_list = self._run_cli("preset", "list")
+        self.assertEqual(r_list.returncode, 0, f"preset list failed: {r_list.stderr}\n{r_list.stdout}")
+        self.assertIn("codex-claude-cross", r_list.stdout)
+
+        r_apply = self._run_cli(
+            "preset",
+            "apply",
+            "codex-claude-cross",
+            "--task",
+            "write:preset_out.txt:hello preset",
+            "--author-driver",
+            "mock",
+            "--verifier-driver",
+            "mock",
+        )
+        self.assertEqual(r_apply.returncode, 0, f"preset apply failed: {r_apply.stderr}\n{r_apply.stdout}")
+
+        # Stop any background daemon so we can run a deterministic tick_once and inspect diff & logs
+        self._run_cli("down")
+
+        store = SwarmStore(self.db_path)
+        self.assertIsNotNone(store.get_plan())
+        members = store.list_members(include_killed=False)
+        self.assertGreaterEqual(len(members), 2)
+
+        runner = SwarmRunner(store, repo_root=self.root, poll_interval=0.05)
+        runner.tick_once()
+
+        wt_workers = [m for m in store.list_members(include_killed=False) if m.workspace_mode == "worktree"]
+        self.assertGreaterEqual(len(wt_workers), 1)
+        target_worker = wt_workers[0].name
+
+        # Tool handler diff & logs
+        handler = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
+        diff_res = handler.handle_tool("swarm", {"action": "diff", "name": target_worker})
+        self.assertTrue(diff_res.get("ok", True))
+        self.assertEqual(diff_res.get("worker"), target_worker)
+
+        logs_res = handler.handle_tool("swarm", {"action": "logs", "name": target_worker, "lines": 50})
+        self.assertTrue(logs_res.get("ok", True))
+        self.assertTrue(logs_res.get("exists"))
+
+        # CLI diff & logs subcommands
+        r_diff = self._run_cli("diff", target_worker)
+        self.assertEqual(r_diff.returncode, 0, f"cli diff failed: {r_diff.stderr}\n{r_diff.stdout}")
+
+        r_logs = self._run_cli("logs", target_worker, "--lines", "50")
+        self.assertEqual(r_logs.returncode, 0, f"cli logs failed: {r_logs.stderr}\n{r_logs.stdout}")
+        self.assertIn("Turn", r_logs.stdout)
 
 
 if __name__ == "__main__":
