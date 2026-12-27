@@ -1,0 +1,1456 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from agent_swarm import __version__
+from agent_swarm.mcp_server import MCPServer
+from agent_swarm.tools import (
+    VALID_CHANNEL_OPS,
+    VALID_DRIVERS,
+    SwarmToolHandler,
+)
+
+
+def _home_dir() -> Path:
+    env_home = os.environ.get("HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    return Path.home().resolve()
+
+
+def _package_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_launcher_command() -> tuple[str, list[str]]:
+    pkg_root = _package_root()
+    repo_bin = pkg_root / "bin" / "agent-swarm"
+    if repo_bin.exists():
+        return str(repo_bin.resolve()), ["mcp"]
+    which_bin = shutil.which("agent-swarm")
+    if which_bin:
+        return which_bin, ["mcp"]
+    return sys.executable, ["-m", "agent_swarm.mcp_server"]
+
+
+# ----------------------------------------------------------------------
+# Formatting helpers
+# ----------------------------------------------------------------------
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _format_table(headers: list[str], rows: list[list[str]]) -> str:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            if len(cell) > widths[idx]:
+                widths[idx] = len(cell)
+    header_line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))
+    sep_line = "  ".join("-" * widths[i] for i in range(len(headers)))
+    body_lines = [
+        "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)) for row in rows
+    ]
+    return "\n".join([header_line, sep_line] + body_lines)
+
+
+def _format_message_line(msg: dict[str, Any]) -> str:
+    seq = msg.get("seq", "?")
+    channel = msg.get("channel") or "main"
+    sender = msg.get("sender") or "?"
+    text = msg.get("text") or ""
+    return f"#{seq} [{channel}] {sender}: {text}"
+
+
+# ----------------------------------------------------------------------
+# Daemon process helpers
+# ----------------------------------------------------------------------
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pid(pid: int, timeout: float = 2.0) -> bool:
+    if pid <= 1 or pid == os.getpid():
+        return False
+    if not _pid_is_alive(pid):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_is_alive(pid):
+            return True
+        time.sleep(0.05)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    return True
+
+
+# ----------------------------------------------------------------------
+# Config installer helpers (Codex TOML + Claude/Cursor/Generic JSON)
+# ----------------------------------------------------------------------
+
+
+def _merge_toml_mcp_section(
+    existing_text: str,
+    section_name: str,
+    command: str,
+    args: list[str],
+) -> str:
+    args_literal = "[" + ", ".join(json.dumps(a) for a in args) + "]"
+    new_block = (
+        f"[{section_name}]\n"
+        f"command = {json.dumps(command)}\n"
+        f"args = {args_literal}\n"
+    )
+    if not existing_text.strip():
+        return new_block
+
+    header_re = re.compile(
+        r"(?m)^\[(?:"
+        + re.escape(section_name)
+        + r'|mcp_servers\."agent_swarm")\]\s*$'
+    )
+    any_section_re = re.compile(r"(?m)^\[[^\[\]\r\n]+\]\s*$")
+
+    match = header_re.search(existing_text)
+    if not match:
+        trimmed = existing_text.rstrip()
+        return f"{trimmed}\n\n{new_block}"
+
+    next_match = any_section_re.search(existing_text, match.end())
+    end_idx = next_match.start() if next_match else len(existing_text)
+    before = existing_text[: match.start()]
+    after = existing_text[end_idx:]
+    if before and not before.endswith("\n"):
+        before += "\n"
+    replacement = new_block + ("\n" if after and not after.startswith("\n") else "")
+    return before + replacement + after
+
+
+def _merge_json_mcp_config(
+    existing_text: str,
+    server_key: str,
+    command: str,
+    args: list[str],
+) -> str:
+    data: dict[str, Any] = {}
+    if existing_text.strip():
+        parsed = json.loads(existing_text)
+        if isinstance(parsed, dict):
+            data = parsed
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+    servers[server_key] = {
+        "command": command,
+        "args": args,
+    }
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def _load_skill_source(rel_path: str, fallback_name: str, fallback_desc: str) -> str:
+    src = _package_root() / rel_path
+    if src.exists():
+        return src.read_text(encoding="utf-8")
+    return (
+        f"---\nname: {fallback_name}\ndescription: {fallback_desc}\n---\n\n"
+        f"# {fallback_name}\n\n"
+        "Use `swarm`, `post_message`, `read_board`, and `swarm_wait` MCP tools "
+        "(or `agent-swarm` shell CLI commands) to collaborate on the shared swarm board.\n"
+    )
+
+
+def _plan_install(
+    target: str,
+    scope: Optional[str],
+    project_root: Path,
+) -> dict[str, Any]:
+    home = _home_dir()
+    cmd, cmd_args = _resolve_launcher_command()
+    coord_skill = _load_skill_source(
+        "skills/swarm-coordinator/SKILL.md",
+        "swarm",
+        "Multi-agent swarm coordinator playbook for MCP and CLI agents.",
+    )
+    worker_skill = _load_skill_source(
+        "skills/swarm-worker/SKILL.md",
+        "swarm-worker",
+        "Multi-agent swarm worker and external terminal join playbook.",
+    )
+
+    if target == "codex":
+        resolved_scope = scope or "user"
+        if resolved_scope == "user":
+            config_path = home / ".codex" / "config.toml"
+            skills_base = home / ".codex" / "skills"
+        else:
+            config_path = project_root / ".codex" / "config.toml"
+            skills_base = project_root / ".agents" / "skills"
+
+        existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        merged_config = _merge_toml_mcp_section(
+            existing,
+            "mcp_servers.agent_swarm",
+            cmd,
+            cmd_args,
+        )
+        snippet = _merge_toml_mcp_section("", "mcp_servers.agent_swarm", cmd, cmd_args)
+        files = [
+            {"path": config_path, "content": merged_config, "kind": "mcp_config"},
+            {
+                "path": skills_base / "swarm" / "SKILL.md",
+                "content": coord_skill,
+                "kind": "skill",
+            },
+            {
+                "path": skills_base / "swarm-worker" / "SKILL.md",
+                "content": worker_skill,
+                "kind": "skill",
+            },
+        ]
+        cli_hint = f"codex mcp add agent_swarm -- {shlex.quote(cmd)} " + " ".join(
+            shlex.quote(a) for a in cmd_args
+        )
+        return {
+            "target": target,
+            "scope": resolved_scope,
+            "command": cmd,
+            "args": cmd_args,
+            "snippet": snippet,
+            "cli_hint": cli_hint,
+            "files": files,
+        }
+
+    if target == "claude":
+        resolved_scope = scope or "project"
+        if resolved_scope == "user":
+            config_path = home / ".claude.json"
+            skills_base = home / ".claude" / "skills"
+        else:
+            config_path = project_root / ".mcp.json"
+            skills_base = project_root / ".claude" / "skills"
+
+        existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        merged_config = _merge_json_mcp_config(existing, "agent-swarm", cmd, cmd_args)
+        snippet = _merge_json_mcp_config("", "agent-swarm", cmd, cmd_args)
+        files = [
+            {"path": config_path, "content": merged_config, "kind": "mcp_config"},
+            {
+                "path": skills_base / "swarm" / "SKILL.md",
+                "content": coord_skill,
+                "kind": "skill",
+            },
+            {
+                "path": skills_base / "swarm-worker" / "SKILL.md",
+                "content": worker_skill,
+                "kind": "skill",
+            },
+        ]
+        cli_hint = f"claude mcp add agent-swarm -- {shlex.quote(cmd)} " + " ".join(
+            shlex.quote(a) for a in cmd_args
+        )
+        return {
+            "target": target,
+            "scope": resolved_scope,
+            "command": cmd,
+            "args": cmd_args,
+            "snippet": snippet,
+            "cli_hint": cli_hint,
+            "files": files,
+        }
+
+    if target == "cursor":
+        resolved_scope = scope or "project"
+        base_dir = home if resolved_scope == "user" else project_root
+        config_path = base_dir / ".cursor" / "mcp.json"
+        skills_base = base_dir / ".cursor" / "skills"
+
+        existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        merged_config = _merge_json_mcp_config(existing, "agent-swarm", cmd, cmd_args)
+        snippet = _merge_json_mcp_config("", "agent-swarm", cmd, cmd_args)
+        files = [
+            {"path": config_path, "content": merged_config, "kind": "mcp_config"},
+            {
+                "path": skills_base / "swarm" / "SKILL.md",
+                "content": coord_skill,
+                "kind": "skill",
+            },
+            {
+                "path": skills_base / "swarm-worker" / "SKILL.md",
+                "content": worker_skill,
+                "kind": "skill",
+            },
+        ]
+        return {
+            "target": target,
+            "scope": resolved_scope,
+            "command": cmd,
+            "args": cmd_args,
+            "snippet": snippet,
+            "cli_hint": None,
+            "files": files,
+        }
+
+    # generic
+    resolved_scope = scope or "project"
+    base_dir = home if resolved_scope == "user" else project_root
+    config_path = base_dir / ".agents" / "mcp.json"
+    skills_base = base_dir / ".agents" / "skills"
+
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    merged_config = _merge_json_mcp_config(existing, "agent-swarm", cmd, cmd_args)
+    snippet = _merge_json_mcp_config("", "agent-swarm", cmd, cmd_args)
+    files = [
+        {"path": config_path, "content": merged_config, "kind": "mcp_config"},
+        {
+            "path": skills_base / "swarm" / "SKILL.md",
+            "content": coord_skill,
+            "kind": "skill",
+        },
+        {
+            "path": skills_base / "swarm-worker" / "SKILL.md",
+            "content": worker_skill,
+            "kind": "skill",
+        },
+    ]
+    return {
+        "target": target,
+        "scope": resolved_scope,
+        "command": cmd,
+        "args": cmd_args,
+        "snippet": snippet,
+        "cli_hint": None,
+        "files": files,
+    }
+
+
+# ----------------------------------------------------------------------
+# Argument parser construction
+# ----------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agent-swarm",
+        description="Universal multi-agent Swarm CLI & MCP server.",
+    )
+    parser.add_argument("--version", action="version", version=f"agent-swarm {__version__}")
+    parser.add_argument("--db", default=None, help="Path to swarm SQLite database.")
+    parser.add_argument("--repo", default=None, help="Repository root directory.")
+    parser.add_argument(
+        "--as",
+        dest="caller",
+        default=None,
+        help="Agent identity (defaults to SWARM_AGENT_NAME or 'coordinator').",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON output.",
+    )
+    parser.add_argument(
+        "--no-daemon",
+        action="store_true",
+        default=False,
+        help="Disable automatic background runner daemon startup.",
+    )
+    parser.add_argument(
+        "--no-web",
+        action="store_true",
+        default=False,
+        help="Disable automatic web dashboard daemon startup.",
+    )
+
+    # Allow global flags AFTER subcommand too without overwriting top-level values
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--db", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common.add_argument("--repo", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common.add_argument(
+        "--as",
+        dest="caller",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    common.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    common.add_argument(
+        "--no-daemon",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    common.add_argument(
+        "--no-web",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+
+    sub = parser.add_subparsers(dest="subcommand")
+
+    # init
+    p_init = sub.add_parser("init", parents=[common], help="Initialize .swarm/swarm.db.")
+    p_init.add_argument("--title", default=None, help="Initial swarm title.")
+    p_init.add_argument(
+        "--up",
+        dest="start_daemons",
+        action="store_true",
+        help="Also start background runner and web dashboard daemons.",
+    )
+
+    # up
+    p_up = sub.add_parser(
+        "up",
+        parents=[common],
+        help="Ensure runner and web dashboard daemons are running.",
+    )
+    p_up.add_argument("--host", default="127.0.0.1", help="Web dashboard bind host.")
+    p_up.add_argument("--port", type=int, default=0, help="Web dashboard port (0 = auto).")
+
+    # down
+    sub.add_parser(
+        "down",
+        parents=[common],
+        help="Stop background runner and web dashboard daemons.",
+    )
+
+    # status
+    sub.add_parser(
+        "status",
+        parents=[common],
+        help="Show formatted swarm roster, channels, board head, and web URL.",
+    )
+
+    # models
+    sub.add_parser(
+        "models",
+        parents=[common],
+        help="List available CLI agent drivers and configured models.",
+    )
+
+    # watch
+    p_watch = sub.add_parser(
+        "watch",
+        parents=[common],
+        help="Live terminal stream of roster transitions and incoming board messages.",
+    )
+    p_watch.add_argument("--since", type=int, default=0, help="Start reading after sequence N.")
+    p_watch.add_argument("--channel", default="*", help="Channel filter (default '*' = all).")
+    p_watch.add_argument(
+        "--interval",
+        type=float,
+        default=0.25,
+        help="Poll interval in seconds (default 0.25).",
+    )
+    p_watch.add_argument(
+        "--once",
+        action="store_true",
+        help="Print current snapshot and exit instead of streaming.",
+    )
+
+    # title
+    p_title = sub.add_parser("title", parents=[common], help="Get or set the swarm title.")
+    p_title.add_argument("title", nargs="?", default=None, help="New swarm title.")
+
+    # add
+    p_add = sub.add_parser("add", parents=[common], help="Add one or more swarm workers.")
+    p_add.add_argument("name", help="Worker name (or base name when --n > 1 or --task is set).")
+    p_add.add_argument("--brief", "-b", default="", help="Worker assignment brief.")
+    p_add.add_argument(
+        "--driver",
+        choices=list(VALID_DRIVERS),
+        default=None,
+        help="CLI agent driver (codex, claude, gemini, command, mock, external).",
+    )
+    p_add.add_argument("--model", "-m", default=None, help="Model identifier.")
+    p_add.add_argument(
+        "--workspace",
+        "-w",
+        choices=["inherit", "worktree", "branch", "share"],
+        default="inherit",
+        help="Workspace mode (inherit, worktree, branch).",
+    )
+    p_add.add_argument("--n", type=int, default=None, help="Number of homogeneous workers.")
+    p_add.add_argument(
+        "--task",
+        dest="tasks",
+        action="append",
+        default=None,
+        help="Sharded task slice (repeatable: --task 'slice A' --task 'slice B').",
+    )
+    p_add.add_argument(
+        "--channel",
+        "-c",
+        dest="channels",
+        action="append",
+        default=None,
+        help="Subscribe worker to channel (repeatable).",
+    )
+
+    # join
+    p_join = sub.add_parser(
+        "join",
+        parents=[common],
+        help="Join the swarm board as an external terminal agent.",
+    )
+    p_join.add_argument("name", help="Roster name for this external agent.")
+    p_join.add_argument(
+        "--driver",
+        choices=list(VALID_DRIVERS),
+        default="external",
+        help="Driver tag to record (default: external).",
+    )
+    p_join.add_argument("--model", "-m", default=None, help="Optional model label.")
+    p_join.add_argument(
+        "--workspace",
+        "-w",
+        choices=["inherit", "worktree", "branch", "share"],
+        default="inherit",
+        help="Workspace isolation mode (default: inherit).",
+    )
+    p_join.add_argument(
+        "--channel",
+        "-c",
+        dest="channels",
+        action="append",
+        default=None,
+        help="Channel to subscribe to (repeatable).",
+    )
+    p_join.add_argument("--brief", "-b", default="", help="Optional join message/brief.")
+    p_join.add_argument(
+        "--print-env",
+        action="store_true",
+        help="Print shell `export ...` lines suitable for `eval \"$(agent-swarm join <name> --print-env)\"`.",
+    )
+    p_join.add_argument(
+        "extra_action",
+        nargs="?",
+        choices=["print-env"],
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+
+    # leave
+    p_leave = sub.add_parser("leave", parents=[common], help="Mark an external member stopped.")
+    p_leave.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="Member name (defaults to --as / SWARM_AGENT_NAME).",
+    )
+
+    # post
+    p_post = sub.add_parser("post", parents=[common], help="Post a message to the swarm board.")
+    p_post.add_argument("text", help="Message text (use @name, @all, or @#channel to wake peers).")
+    p_post.add_argument("--channel", "-c", default="main", help="Target channel (default: main).")
+
+    # read
+    p_read = sub.add_parser("read", parents=[common], help="Read messages from the swarm board.")
+    p_read.add_argument("--since", type=int, default=0, help="Read messages with seq > since.")
+    p_read.add_argument("--channel", "-c", default=None, help="Channel filter ('*' for all).")
+    p_read.add_argument(
+        "--mentions-only",
+        action="store_true",
+        help="Only return messages that wake/mention the caller.",
+    )
+    p_read.add_argument("--limit", type=int, default=200, help="Max messages to return.")
+
+    # wait
+    p_wait = sub.add_parser(
+        "wait",
+        parents=[common],
+        help="Block until new board messages arrive.",
+    )
+    p_wait.add_argument("--since", type=int, default=0, help="Wait for messages with seq > since.")
+    p_wait.add_argument(
+        "--all-messages",
+        action="store_true",
+        help="Wake on any board message (default wakes on @mentions only).",
+    )
+    p_wait.add_argument("--channel", "-c", default=None, help="Optional channel filter.")
+    p_wait.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Wait timeout in seconds (default: 300).",
+    )
+
+    # model
+    p_model = sub.add_parser("model", parents=[common], help="Switch a member's model.")
+    p_model.add_argument("name", help="Member name, group prefix, or 'all'.")
+    p_model.add_argument("model", help="New model identifier.")
+
+    # kill
+    p_kill = sub.add_parser(
+        "kill",
+        parents=[common],
+        help="Permanently stop a worker (or numbered group) and clean its workspace.",
+    )
+    p_kill.add_argument("name", help="Worker name or group base prefix.")
+
+    # merge
+    p_merge = sub.add_parser(
+        "merge",
+        parents=[common],
+        help="Merge a worker's isolated git worktree/branch into the main repository.",
+    )
+    p_merge.add_argument("name", help="Worker name.")
+
+    # channel
+    p_chan = sub.add_parser(
+        "channel",
+        parents=[common],
+        help="Create, list, subscribe, unsubscribe, or archive board channels.",
+    )
+    p_chan.add_argument(
+        "op",
+        nargs="?",
+        choices=list(VALID_CHANNEL_OPS),
+        default="list",
+        help="Channel operation (create, list, subscribe, unsubscribe, archive).",
+    )
+    p_chan.add_argument("channel_name", nargs="?", default=None, help="Channel name.")
+    p_chan.add_argument(
+        "member_arg",
+        nargs="?",
+        default=None,
+        help="Optional member name for subscribe/unsubscribe.",
+    )
+    p_chan.add_argument("--topic", default="", help="Topic description for channel create.")
+    p_chan.add_argument("--member", default=None, help="Target member for subscribe/unsubscribe.")
+
+    # plan
+    p_plan = sub.add_parser(
+        "plan",
+        parents=[common],
+        help="Set or show the structured swarm overview plan.",
+    )
+    p_plan.add_argument("--file", default=None, help="Path to JSON file containing plan object.")
+    p_plan.add_argument("--json-str", default=None, help="Inline JSON string for plan object.")
+    p_plan.add_argument("--show", action="store_true", help="Display current plan.")
+
+    # mcp
+    sub.add_parser("mcp", parents=[common], help="Launch the MCP JSON-RPC 2.0 stdio server.")
+
+    # web
+    p_web = sub.add_parser(
+        "web",
+        parents=[common],
+        help="Start or print the live local web dashboard URL.",
+    )
+    p_web.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_web.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    p_web.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Run the HTTP/SSE web server in the foreground.",
+    )
+
+    # install
+    p_install = sub.add_parser(
+        "install",
+        parents=[common],
+        help="Preview or write MCP server config + SKILL.md files for Codex, Claude, Cursor, or generic agents.",
+    )
+    p_install.add_argument(
+        "target",
+        choices=["codex", "claude", "cursor", "generic"],
+        help="Target agent host.",
+    )
+    p_install.add_argument(
+        "--write",
+        action="store_true",
+        help="Write/merge config and SKILL.md files on disk (default is safe dry-run preview).",
+    )
+    p_install.add_argument(
+        "--scope",
+        choices=["user", "project"],
+        default=None,
+        help="Configuration scope ('user' or 'project').",
+    )
+
+    return parser
+
+
+# ----------------------------------------------------------------------
+# Subcommand handlers
+# ----------------------------------------------------------------------
+
+
+def _build_context(
+    args: argparse.Namespace,
+    *,
+    auto_daemon: Optional[bool] = None,
+    auto_web: Optional[bool] = None,
+) -> tuple[Any, SwarmToolHandler, Path]:
+    from agent_swarm.protocol import resolve_db_path
+    from agent_swarm.store import SwarmStore
+
+    repo_root = (
+        Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    )
+    db_path = resolve_db_path(args.db, repo_root if args.repo else None)
+    store = SwarmStore(db_path)
+    if not args.repo and Path(db_path).resolve().parent.name == ".swarm":
+        repo_root = Path(db_path).resolve().parent.parent
+
+    use_daemon = (not args.no_daemon) if auto_daemon is None else (auto_daemon and not args.no_daemon)
+    use_web = (not args.no_web) if auto_web is None else (auto_web and not args.no_web)
+
+    handler = SwarmToolHandler(
+        store=store,
+        repo_root=repo_root,
+        caller=args.caller,
+        auto_daemon=use_daemon,
+        auto_web=use_web,
+    )
+    return store, handler, repo_root
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    store, handler, _ = _build_context(
+        args,
+        auto_daemon=bool(args.start_daemons),
+        auto_web=bool(args.start_daemons),
+    )
+    if args.title is not None:
+        store.set_title(str(args.title))
+    svc: dict[str, Any] = {"runner_pid": None, "web_url": None}
+    if args.start_daemons:
+        svc = handler._ensure_services()
+
+    payload = {
+        "ok": True,
+        "db_path": str(store.db_path),
+        "title": store.get_title(),
+        "head_seq": store.head_seq(),
+        "runner_pid": svc.get("runner_pid"),
+        "web_url": svc.get("web_url"),
+    }
+    if args.json_output:
+        _print_json(payload)
+    else:
+        print(f"Initialized swarm database: {store.db_path}")
+        print(f"Title: {payload['title'] or '(untitled)'}")
+        if payload["web_url"]:
+            print(f"Web Dashboard: {payload['web_url']}")
+    return 0
+
+
+def _cmd_up(args: argparse.Namespace) -> int:
+    store, _, repo_root = _build_context(args, auto_daemon=False, auto_web=False)
+    runner_pid: Optional[int] = None
+    web_url: Optional[str] = None
+    warnings: list[str] = []
+
+    if not args.no_daemon:
+        try:
+            from agent_swarm.runner import ensure_runner_daemon
+
+            runner_pid = ensure_runner_daemon(store.db_path, repo_root)
+        except Exception as exc:
+            warnings.append(f"runner: {exc}")
+
+    if not args.no_web:
+        try:
+            from agent_swarm.web_server import ensure_web_daemon
+
+            web_url = ensure_web_daemon(store.db_path, host=args.host, port=args.port)
+        except Exception as exc:
+            warnings.append(f"web: {exc}")
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "db_path": str(store.db_path),
+        "title": store.get_title(),
+        "runner_pid": runner_pid,
+        "web_url": web_url,
+        "open_board": web_url or f"agent-swarm watch --db {store.db_path}",
+    }
+    if warnings:
+        payload["warnings"] = warnings
+
+    if args.json_output:
+        _print_json(payload)
+    else:
+        print(f"Swarm DB:       {store.db_path}")
+        print(f"Runner PID:     {runner_pid or '(not running)'}")
+        print(f"Web Dashboard:  {web_url or '(disabled or unavailable)'}")
+        print(f"Terminal Watch: agent-swarm watch --db {shlex.quote(str(store.db_path))}")
+        print(f"External Join:  agent-swarm join <agent-name> --db {shlex.quote(str(store.db_path))}")
+        for w in warnings:
+            print(f"Warning: {w}", file=sys.stderr)
+    return 0
+
+
+def _cmd_down(args: argparse.Namespace) -> int:
+    from agent_swarm.protocol import resolve_db_path
+    from agent_swarm.store import SwarmStore
+
+    repo_root = Path(args.repo).expanduser().resolve() if args.repo else None
+    db_path = resolve_db_path(args.db, repo_root)
+    if not Path(db_path).exists():
+        payload = {"ok": True, "stopped": {}, "note": "No swarm database found."}
+        if args.json_output:
+            _print_json(payload)
+        else:
+            print("No active swarm database found.")
+        return 0
+
+    store = SwarmStore(db_path)
+    stopped: dict[str, Any] = {}
+    for key, label in (("runner_pid", "runner"), ("web_pid", "web")):
+        raw = store.get_meta(key)
+        if raw:
+            try:
+                pid = int(raw)
+                was_stopped = _terminate_pid(pid)
+                stopped[label] = {"pid": pid, "terminated": was_stopped}
+            except ValueError:
+                stopped[label] = {"pid": raw, "terminated": False}
+            store.set_meta(key, "")
+    if store.get_meta("web_url"):
+        store.set_meta("web_url", "")
+
+    payload = {"ok": True, "db_path": str(store.db_path), "stopped": stopped}
+    if args.json_output:
+        _print_json(payload)
+    else:
+        if not stopped:
+            print("No running swarm daemons recorded.")
+        else:
+            for name, info in stopped.items():
+                state = "stopped" if info["terminated"] else "not running"
+                print(f"{name.capitalize()} daemon (PID {info['pid']}): {state}")
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args)
+    res = handler.handle_tool("swarm", {"action": "status"})
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    print(f"Swarm:      {res['title'] or '(untitled)'}")
+    print(f"Database:   {res['db_path']}")
+    print(f"Board Head: #{res['head_seq']}")
+    print(f"Dashboard:  {res['web_url'] or res['open_board']}")
+    channels = [f"#{c['name']}" for c in res.get("channels", [])]
+    print(f"Channels:   {', '.join(channels) if channels else '#main'}")
+    print()
+
+    members = res.get("members", [])
+    if not members:
+        print("Roster: (no members yet)")
+        return 0
+
+    rows: list[list[str]] = []
+    for m in members:
+        ch_list = ",".join(m.get("channels") or ["main"])
+        rows.append(
+            [
+                str(m.get("name") or ""),
+                str(m.get("status") or ""),
+                str(m.get("mode") or ""),
+                str(m.get("driver") or ""),
+                str(m.get("model") or "-"),
+                str(m.get("workspace_mode") or "inherit"),
+                ch_list,
+                str(m.get("last_seen_seq", 0)),
+            ]
+        )
+    print(
+        _format_table(
+            ["NAME", "STATUS", "MODE", "DRIVER", "MODEL", "WORKSPACE", "CHANNELS", "LAST_SEQ"],
+            rows,
+        )
+    )
+    return 0
+
+
+def _cmd_models(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool("swarm", {"action": "models"})
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    print(f"Default driver: {res['default_driver']}")
+    print(f"Default model:  {res['default_model'] or '(driver default)'}")
+    print()
+    rows = [
+        [
+            str(d.get("driver") or ""),
+            "yes" if d.get("available") else "no",
+            str(d.get("binary") or d.get("command") or "-"),
+        ]
+        for d in res.get("drivers", [])
+    ]
+    if rows:
+        print(_format_table(["DRIVER", "AVAILABLE", "COMMAND"], rows))
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    store, _, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    cursor = max(0, int(args.since))
+    channel_filter: Optional[str] = args.channel if args.channel else "*"
+
+    print(
+        f"Watching swarm '{store.get_title() or '(untitled)'}' ({store.db_path}) — press Ctrl-C to stop",
+        flush=True,
+    )
+    last_states: dict[str, str] = {}
+    for m in store.list_members(include_killed=True):
+        last_states[m.name] = m.status
+    if last_states:
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(last_states.items()))
+        print(f"[roster] {summary}", flush=True)
+
+    try:
+        while True:
+            current_members = store.list_members(include_killed=True)
+            for m in current_members:
+                prev = last_states.get(m.name)
+                if prev is None:
+                    print(
+                        f"[roster] +{m.name} joined ({m.mode}:{m.driver}, status={m.status})",
+                        flush=True,
+                    )
+                    last_states[m.name] = m.status
+                elif prev != m.status:
+                    print(f"[roster] {m.name}: {prev} -> {m.status}", flush=True)
+                    last_states[m.name] = m.status
+
+            msgs = store.read_messages(
+                since=cursor,
+                channel=channel_filter,
+                viewer="coordinator",
+                mentions_only=False,
+                limit=200,
+            )
+            for msg in msgs:
+                d = msg.to_dict()
+                print(_format_message_line(d), flush=True)
+                cursor = msg.seq
+
+            if args.once:
+                return 0
+            time.sleep(max(0.05, float(args.interval)))
+    except KeyboardInterrupt:
+        return 0
+
+
+def _cmd_title(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {"action": "title"}
+    if args.title is not None:
+        tool_args["title"] = args.title
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+    else:
+        print(res["title"] or "(untitled)")
+    return 0
+
+
+def _cmd_add(args: argparse.Namespace) -> int:
+    if not args.brief and not args.tasks:
+        raise ValueError("Provide --brief <assignment> (or --task <slice>) when adding a worker")
+    _, handler, _ = _build_context(args)
+    tool_args: dict[str, Any] = {
+        "action": "add",
+        "name": args.name,
+        "brief": args.brief,
+        "workspace": args.workspace,
+    }
+    if args.driver:
+        tool_args["driver"] = args.driver
+    if args.model:
+        tool_args["model"] = args.model
+    if args.n is not None:
+        tool_args["n"] = args.n
+    if args.tasks:
+        tool_args["tasks"] = args.tasks
+    if args.channels:
+        tool_args["channels"] = args.channels
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+    else:
+        names = ", ".join(m["name"] for m in res["added"])
+        print(f"Added {res['count']} worker(s): {names}")
+        print(f"Board: {res['open_board']}")
+    return 0
+
+
+def _cmd_join(args: argparse.Namespace) -> int:
+    remainder = list(getattr(args, "_passthrough_cmd", None) or [])
+    if remainder and remainder[0] == "--":
+        remainder = remainder[1:]
+
+    print_env_only = bool(args.print_env) or getattr(args, "extra_action", None) == "print-env"
+    if remainder == ["print-env"]:
+        print_env_only = True
+        remainder = []
+
+    store, handler, repo_root = _build_context(args)
+    tool_args: dict[str, Any] = {
+        "action": "join",
+        "name": args.name,
+        "driver": args.driver,
+        "workspace": args.workspace,
+        "brief": args.brief or "",
+    }
+    if args.model:
+        tool_args["model"] = args.model
+    if args.channels:
+        tool_args["channels"] = args.channels
+
+    res = handler.handle_tool("swarm", tool_args)
+    member = res["member"]
+    db_abs = str(Path(store.db_path).resolve())
+
+    bin_dirs: list[str] = []
+    pkg_bin = _package_root() / "bin"
+    if pkg_bin.is_dir():
+        bin_dirs.append(str(pkg_bin.resolve()))
+    repo_bin = repo_root / "bin"
+    if repo_bin.is_dir() and str(repo_bin.resolve()) not in bin_dirs:
+        bin_dirs.append(str(repo_bin.resolve()))
+
+    current_path = os.environ.get("PATH", "")
+    new_path = os.pathsep.join(bin_dirs + ([current_path] if current_path else []))
+
+    env_exports = {
+        "SWARM_DB": db_abs,
+        "SWARM_AGENT_NAME": member["name"],
+        "SWARM_ROLE": "worker",
+        "PATH": new_path,
+    }
+    export_lines = [
+        f"export SWARM_DB={shlex.quote(db_abs)}",
+        f"export SWARM_AGENT_NAME={shlex.quote(member['name'])}",
+        "export SWARM_ROLE=worker",
+    ]
+    if bin_dirs:
+        joined_bins = os.pathsep.join(shlex.quote(b) for b in bin_dirs)
+        export_lines.append(f"export PATH={joined_bins}:$PATH")
+
+    if print_env_only:
+        print("\n".join(export_lines))
+        return 0
+
+    if remainder:
+        child_env = os.environ.copy()
+        child_env.update(env_exports)
+        cwd = member.get("workspace_path") or str(repo_root)
+        proc = subprocess.run(remainder, env=child_env, cwd=cwd)
+        return int(proc.returncode)
+
+    res["env"] = {
+        "SWARM_DB": db_abs,
+        "SWARM_AGENT_NAME": member["name"],
+        "SWARM_ROLE": "worker",
+    }
+    res["exports"] = export_lines
+    if args.json_output:
+        _print_json(res)
+    else:
+        print(f"Joined swarm as @{member['name']} (mode=external, status={member['status']})")
+        print(f"Board: {res['open_board']}")
+        print("\nRun in your terminal shell to bind this session:")
+        for line in export_lines:
+            print(f"  {line}")
+        print("\nQuick commands:")
+        print("  agent-swarm read")
+        print(f"  agent-swarm post \"@coordinator @{member['name']} ready\"")
+        print("  agent-swarm wait")
+        print(f"  agent-swarm leave {member['name']}")
+    return 0
+
+
+def _cmd_leave(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool("swarm", {"action": "leave", "name": args.name})
+    if args.json_output:
+        _print_json(res)
+    else:
+        m = res["member"]
+        print(f"Member @{m['name']} marked {m['status']}.")
+    return 0
+
+
+def _cmd_post(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_web=False)
+    res = handler.handle_tool(
+        "post_message",
+        {"text": args.text, "channel": args.channel},
+    )
+    if args.json_output:
+        _print_json(res)
+    else:
+        print(_format_message_line(res["message"]))
+    return 0
+
+
+def _cmd_read(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool(
+        "read_board",
+        {
+            "since": args.since,
+            "channel": args.channel,
+            "mentions_only": args.mentions_only,
+            "limit": args.limit,
+        },
+    )
+    if args.json_output:
+        _print_json(res)
+    else:
+        msgs = res["messages"]
+        if not msgs:
+            print(f"(no messages since #{args.since}; head=#{res['head_seq']})")
+        else:
+            for m in msgs:
+                print(_format_message_line(m))
+    return 0
+
+
+def _cmd_wait(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_web=False)
+    res = handler.handle_tool(
+        "swarm_wait",
+        {
+            "since": args.since,
+            "mentions_only": not bool(args.all_messages),
+            "channel": args.channel,
+            "timeout": args.timeout,
+        },
+    )
+    if args.json_output:
+        _print_json(res)
+    else:
+        msgs = res["messages"]
+        if not msgs:
+            print(f"(timeout after {args.timeout:g}s; head=#{res['head_seq']})")
+        else:
+            for m in msgs:
+                print(_format_message_line(m))
+    return 0
+
+
+def _cmd_model(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool(
+        "swarm",
+        {"action": "model", "name": args.name, "model": args.model},
+    )
+    if args.json_output:
+        _print_json(res)
+    else:
+        names = ", ".join(m["name"] for m in res["updated"])
+        print(f"Switched model to {res['model']!r} for: {names}")
+    return 0
+
+
+def _cmd_kill(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool("swarm", {"action": "kill", "name": args.name})
+    if args.json_output:
+        _print_json(res)
+    else:
+        names = ", ".join(m["name"] for m in res["killed"])
+        print(f"Killed {res['count']} member(s): {names}")
+    return 0
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool("swarm", {"action": "merge", "name": args.name})
+    if args.json_output:
+        _print_json(res)
+    else:
+        status = "Merged" if res.get("ok") else "Merge failed"
+        print(f"{status} ({res['member']}): {res.get('summary', '')}")
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_channel(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    tool_args: dict[str, Any] = {
+        "action": "channel",
+        "op": args.op,
+    }
+    if args.channel_name:
+        tool_args["channel"] = args.channel_name
+    member = args.member or args.member_arg
+    if member:
+        tool_args["member"] = member
+    if args.topic:
+        tool_args["topic"] = args.topic
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    if args.op == "list":
+        rows = [
+            [
+                f"#{c['name']}",
+                "archived" if c.get("archived") else "active",
+                ",".join(c.get("subscribers") or []) or "-",
+                str(c.get("topic") or ""),
+            ]
+            for c in res.get("channels", [])
+        ]
+        print(_format_table(["CHANNEL", "STATE", "SUBSCRIBERS", "TOPIC"], rows))
+    elif args.op == "create":
+        ch = res["channel"]
+        print(f"Created channel #{ch['name']}" + (f" ({ch['topic']})" if ch.get("topic") else ""))
+    elif args.op in ("subscribe", "unsubscribe"):
+        verb = "Subscribed" if args.op == "subscribe" else "Unsubscribed"
+        prep = "to" if args.op == "subscribe" else "from"
+        print(f"{verb} @{res['member']} {prep} #{res['channel']}")
+    elif args.op == "archive":
+        print(f"Archived channel #{res['channel']}")
+    return 0
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    plan_obj: Optional[dict[str, Any]] = None
+    if args.file and args.json_str:
+        raise ValueError("Specify at most one of --file or --json-str")
+    if args.file:
+        raw = Path(args.file).expanduser().read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("Plan file must contain a JSON object")
+        plan_obj = parsed
+    elif args.json_str:
+        parsed = json.loads(args.json_str)
+        if not isinstance(parsed, dict):
+            raise ValueError("--json-str must decode to a JSON object")
+        plan_obj = parsed
+
+    tool_args: dict[str, Any] = {"action": "plan"}
+    if plan_obj is not None and not args.show:
+        tool_args["plan"] = plan_obj
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+    else:
+        if res["plan"] is None:
+            print("(no swarm plan configured)")
+        else:
+            _print_json(res["plan"])
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args)
+    server = MCPServer(handler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def _cmd_web(args: argparse.Namespace) -> int:
+    store, _, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    if args.foreground:
+        from agent_swarm.web_server import SwarmWebServer
+
+        server = SwarmWebServer(store, host=args.host, port=args.port)
+        if args.json_output:
+            _print_json({"ok": True, "url": server.url, "foreground": True})
+        else:
+            print(f"Swarm Web Dashboard running at {server.url} (Ctrl-C to stop)", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.stop()
+        return 0
+
+    from agent_swarm.web_server import ensure_web_daemon
+
+    try:
+        url = ensure_web_daemon(store.db_path, host=args.host, port=args.port)
+    except OSError:
+        url = ensure_web_daemon(store.db_path, host=args.host, port=0)
+
+    if args.json_output:
+        _print_json({"ok": True, "url": url, "db_path": str(store.db_path)})
+    else:
+        print(url)
+    return 0
+
+
+def _cmd_install(args: argparse.Namespace) -> int:
+    project_root = (
+        Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    )
+    plan = _plan_install(args.target, args.scope, project_root)
+    written_paths: list[str] = []
+
+    if args.write:
+        for item in plan["files"]:
+            path: Path = item["path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(item["content"], encoding="utf-8")
+            written_paths.append(str(path))
+
+    payload = {
+        "ok": True,
+        "target": plan["target"],
+        "scope": plan["scope"],
+        "dry_run": not bool(args.write),
+        "command": plan["command"],
+        "args": plan["args"],
+        "cli_hint": plan["cli_hint"],
+        "files": [
+            {
+                "path": str(f["path"]),
+                "kind": f["kind"],
+                "written": bool(args.write),
+            }
+            for f in plan["files"]
+        ],
+        "snippet": plan["snippet"],
+    }
+    if args.json_output:
+        _print_json(payload)
+        return 0
+
+    mode_str = "INSTALLED" if args.write else "DRY-RUN PREVIEW (pass --write to apply)"
+    print(f"[{mode_str}] Target: {plan['target']} (scope: {plan['scope']})")
+    print()
+    print("MCP Configuration Snippet:")
+    print(plan["snippet"].rstrip())
+    if plan["cli_hint"]:
+        print(f"\nEquivalent CLI registration:\n  {plan['cli_hint']}")
+    print("\nTarget files:")
+    for item in plan["files"]:
+        mark = "wrote" if args.write else "would write"
+        print(f"  - [{mark}] {item['path']} ({item['kind']})")
+    return 0
+
+
+# ----------------------------------------------------------------------
+# Entrypoint
+# ----------------------------------------------------------------------
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    passthrough_cmd: list[str] = []
+    if "--" in raw_argv:
+        sep_idx = raw_argv.index("--")
+        passthrough_cmd = raw_argv[sep_idx + 1 :]
+        raw_argv = raw_argv[:sep_idx]
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+    setattr(args, "_passthrough_cmd", passthrough_cmd)
+
+    if not args.subcommand:
+        parser.print_help()
+        return 0
+
+    dispatch = {
+        "init": _cmd_init,
+        "up": _cmd_up,
+        "down": _cmd_down,
+        "status": _cmd_status,
+        "models": _cmd_models,
+        "watch": _cmd_watch,
+        "title": _cmd_title,
+        "add": _cmd_add,
+        "join": _cmd_join,
+        "leave": _cmd_leave,
+        "post": _cmd_post,
+        "read": _cmd_read,
+        "wait": _cmd_wait,
+        "model": _cmd_model,
+        "kill": _cmd_kill,
+        "merge": _cmd_merge,
+        "channel": _cmd_channel,
+        "plan": _cmd_plan,
+        "mcp": _cmd_mcp,
+        "web": _cmd_web,
+        "install": _cmd_install,
+    }
+
+    fn = dispatch.get(args.subcommand)
+    if fn is None:
+        parser.error(f"Unknown subcommand: {args.subcommand}")
+        return 2
+
+    try:
+        return fn(args)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        if getattr(args, "json_output", False):
+            _print_json(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                }
+            )
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1017 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import time
+from typing import Any, Iterator, Optional, Union
+
+from agent_swarm.protocol import (
+    ChannelRecord,
+    MemberRecord,
+    MessageRecord,
+    PRIVILEGED_VIEWERS,
+    VALID_DRIVERS,
+    VALID_MODES,
+    VALID_STATUSES,
+    VALID_WORKSPACE_MODES,
+    WAKE_ALL_CHANNEL_VIEWERS,
+    parse_mentions,
+    resolve_db_path,
+    split_group_member_name,
+    validate_channel_name,
+    validate_member_name,
+)
+
+
+def _now_utc() -> tuple[str, float]:
+    epoch = time.time()
+    iso = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return iso, epoch
+
+
+def _normalize_channels(channels: Optional[list[str]]) -> list[str]:
+    if not channels:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in channels:
+        ch = validate_channel_name(raw)
+        if ch not in seen:
+            seen.add(ch)
+            result.append(ch)
+    return result
+
+
+class SwarmStore:
+    """SQLite WAL-backed shared message board, roster, and channel store."""
+
+    _UPDATABLE_MEMBER_COLUMNS = {
+        "status",
+        "mode",
+        "driver",
+        "model",
+        "workspace_mode",
+        "workspace_path",
+        "branch_name",
+        "brief",
+        "session_id",
+        "pid",
+        "added_by",
+        "last_seen_seq",
+        "last_error",
+    }
+
+    def __init__(
+        self,
+        db_path: Optional[Union[str, Path]] = None,
+        workspace: Optional[Union[str, Path]] = None,
+    ) -> None:
+        self.db_path: Path = resolve_db_path(db_path, workspace=workspace)
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
+        self._wakeup_cond = threading.Condition()
+        self._init_db()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
+        if conn is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=5.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            self._local.conn = conn
+            with self._conns_lock:
+                self._conns.append(conn)
+        return conn
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._get_conn()
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            yield conn
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        self._local = threading.local()
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def __enter__(self) -> SwarmStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _init_db(self) -> None:
+        now_iso, now_epoch = _now_utc()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channels (
+                    name TEXT PRIMARY KEY,
+                    topic TEXT NOT NULL DEFAULT '',
+                    creator TEXT NOT NULL DEFAULT 'coordinator',
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    created_epoch REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_subscribers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    member TEXT NOT NULL,
+                    UNIQUE(channel, member)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS members (
+                    name TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    driver TEXT NOT NULL,
+                    model TEXT,
+                    workspace_mode TEXT NOT NULL,
+                    workspace_path TEXT,
+                    branch_name TEXT,
+                    brief TEXT NOT NULL DEFAULT '',
+                    session_id TEXT,
+                    pid INTEGER,
+                    added_by TEXT NOT NULL DEFAULT 'coordinator',
+                    last_seen_seq INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    created_epoch REAL NOT NULL,
+                    updated_epoch REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sender TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    mentions_json TEXT NOT NULL,
+                    channel_mentions_json TEXT NOT NULL,
+                    mention_all INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    created_epoch REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq)"
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO channels (name, topic, creator, archived, created_at, created_epoch)
+                VALUES ('main', 'Main swarm board', 'coordinator', 0, ?, ?)
+                """,
+                (now_iso, now_epoch),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('created_epoch', ?)",
+                (str(now_epoch),),
+            )
+
+    # ------------------------------------------------------------------
+    # Metadata KV & Plan Overview
+    # ------------------------------------------------------------------
+
+    def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        conn = self._get_conn()
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        return str(row["value"])
+
+    def set_meta(self, key: str, value: Optional[str]) -> None:
+        with self._write_tx() as conn:
+            if value is None:
+                conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO meta (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, str(value)),
+                )
+
+    def set_title(self, title: str) -> None:
+        if not isinstance(title, str):
+            raise ValueError("title must be a string")
+        self.set_meta("title", title)
+
+    def get_title(self) -> str:
+        val = self.get_meta("title")
+        return val if val is not None else "Agent Swarm"
+
+    def set_plan(self, plan: Optional[dict[str, Any]]) -> None:
+        if plan is None:
+            self.set_meta("plan_json", None)
+            return
+        if not isinstance(plan, dict):
+            raise ValueError("plan must be a dict")
+        self.set_meta("plan_json", json.dumps(plan, ensure_ascii=False))
+
+    def get_plan(self) -> Optional[dict[str, Any]]:
+        raw = self.get_meta("plan_json")
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+
+    # ------------------------------------------------------------------
+    # Internal row hydration helpers
+    # ------------------------------------------------------------------
+
+    def _get_member_channels(self, conn: sqlite3.Connection, member: str) -> list[str]:
+        rows = conn.execute(
+            "SELECT channel FROM channel_subscribers WHERE member = ? ORDER BY id ASC",
+            (member,),
+        ).fetchall()
+        return [str(r["channel"]) for r in rows]
+
+    def _row_to_member(self, conn: sqlite3.Connection, row: sqlite3.Row) -> MemberRecord:
+        name = str(row["name"])
+        return MemberRecord(
+            name=name,
+            status=str(row["status"]),
+            mode=str(row["mode"]),
+            driver=str(row["driver"]),
+            model=row["model"],
+            workspace_mode=str(row["workspace_mode"]),
+            workspace_path=row["workspace_path"],
+            branch_name=row["branch_name"],
+            brief=str(row["brief"] or ""),
+            session_id=row["session_id"],
+            pid=int(row["pid"]) if row["pid"] is not None else None,
+            channels=self._get_member_channels(conn, name),
+            added_by=str(row["added_by"]),
+            last_seen_seq=int(row["last_seen_seq"]),
+            last_error=row["last_error"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _row_to_message(self, row: sqlite3.Row) -> MessageRecord:
+        return MessageRecord(
+            seq=int(row["seq"]),
+            sender=str(row["sender"]),
+            channel=str(row["channel"]),
+            text=str(row["text"]),
+            mentions=list(json.loads(row["mentions_json"])),
+            channel_mentions=list(json.loads(row["channel_mentions_json"])),
+            mention_all=bool(row["mention_all"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def _row_to_channel(self, conn: sqlite3.Connection, row: sqlite3.Row) -> ChannelRecord:
+        ch_name = str(row["name"])
+        subs = conn.execute(
+            "SELECT member FROM channel_subscribers WHERE channel = ? ORDER BY id ASC",
+            (ch_name,),
+        ).fetchall()
+        return ChannelRecord(
+            name=ch_name,
+            topic=str(row["topic"] or ""),
+            creator=str(row["creator"] or "coordinator"),
+            archived=bool(row["archived"]),
+            subscribers=[str(r["member"]) for r in subs],
+            created_at=str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _validate_member_enums(
+        *,
+        status: Optional[str] = None,
+        mode: Optional[str] = None,
+        driver: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
+    ) -> None:
+        if status is not None and status not in VALID_STATUSES:
+            raise ValueError(f"Invalid member status {status!r}; expected one of {VALID_STATUSES}")
+        if mode is not None and mode not in VALID_MODES:
+            raise ValueError(f"Invalid member mode {mode!r}; expected one of {VALID_MODES}")
+        if driver is not None and driver not in VALID_DRIVERS:
+            raise ValueError(f"Invalid driver {driver!r}; expected one of {VALID_DRIVERS}")
+        if workspace_mode is not None and workspace_mode not in VALID_WORKSPACE_MODES:
+            raise ValueError(
+                f"Invalid workspace_mode {workspace_mode!r}; expected one of {VALID_WORKSPACE_MODES}"
+            )
+
+    def _ensure_channel_usable_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        channel: str,
+        *,
+        auto_create: bool = False,
+        creator: str = "coordinator",
+    ) -> None:
+        row = conn.execute(
+            "SELECT archived FROM channels WHERE name = ?",
+            (channel,),
+        ).fetchone()
+        if row is None:
+            if not auto_create:
+                raise ValueError(f"Channel {channel!r} does not exist")
+            now_iso, now_epoch = _now_utc()
+            conn.execute(
+                """
+                INSERT INTO channels (name, topic, creator, archived, created_at, created_epoch)
+                VALUES (?, '', ?, 0, ?, ?)
+                """,
+                (channel, creator, now_iso, now_epoch),
+            )
+            return
+        if bool(row["archived"]):
+            raise ValueError(f"Channel {channel!r} is archived")
+
+    def _insert_message_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        sender: str,
+        text: str,
+        channel: str = "main",
+    ) -> MessageRecord:
+        clean_sender = sender.strip() if isinstance(sender, str) else ""
+        if not clean_sender:
+            raise ValueError("sender must be a non-empty string")
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+
+        norm_channel = validate_channel_name(channel or "main")
+        mentions, channel_mentions, mention_all = parse_mentions(text)
+        if "main" in channel_mentions:
+            raise ValueError("Mentioning @#main is not allowed; use @all instead")
+
+        self._ensure_channel_usable_in_tx(conn, norm_channel, auto_create=False)
+
+        now_iso, now_epoch = _now_utc()
+        cur = conn.execute(
+            """
+            INSERT INTO messages (
+                sender, channel, text, mentions_json, channel_mentions_json,
+                mention_all, created_at, created_epoch
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                clean_sender,
+                norm_channel,
+                text,
+                json.dumps(mentions),
+                json.dumps(channel_mentions),
+                1 if mention_all else 0,
+                now_iso,
+                now_epoch,
+            ),
+        )
+        seq = int(cur.lastrowid)
+        return MessageRecord(
+            seq=seq,
+            sender=clean_sender,
+            channel=norm_channel,
+            text=text,
+            mentions=mentions,
+            channel_mentions=channel_mentions,
+            mention_all=mention_all,
+            created_at=now_iso,
+        )
+
+    def _notify_waiters(self) -> None:
+        with self._wakeup_cond:
+            self._wakeup_cond.notify_all()
+
+    # ------------------------------------------------------------------
+    # Members
+    # ------------------------------------------------------------------
+
+    def add_member(
+        self,
+        name: str,
+        brief: str = "",
+        *,
+        mode: str = "spawn",
+        driver: str = "codex",
+        model: Optional[str] = None,
+        workspace_mode: str = "inherit",
+        workspace_path: Optional[str] = None,
+        branch_name: Optional[str] = None,
+        channels: Optional[list[str]] = None,
+        added_by: str = "coordinator",
+        status: str = "waiting",
+        start_at_head: bool = True,
+        post_brief: bool = True,
+    ) -> MemberRecord:
+        validate_member_name(name)
+        self._validate_member_enums(
+            status=status,
+            mode=mode,
+            driver=driver,
+            workspace_mode=workspace_mode,
+        )
+        norm_channels = _normalize_channels(channels)
+        now_iso, now_epoch = _now_utc()
+        posted = False
+
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT status FROM members WHERE name = ?",
+                (name,),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(
+                    f"Member {name!r} already exists (status={existing['status']!r}); "
+                    "member names cannot be reused"
+                )
+
+            for ch in norm_channels:
+                self._ensure_channel_usable_in_tx(conn, ch, auto_create=True, creator=added_by)
+
+            head_row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS h FROM messages").fetchone()
+            initial_seq = int(head_row["h"]) if start_at_head else 0
+
+            conn.execute(
+                """
+                INSERT INTO members (
+                    name, status, mode, driver, model, workspace_mode, workspace_path,
+                    branch_name, brief, session_id, pid, added_by, last_seen_seq,
+                    last_error, created_at, updated_at, created_epoch, updated_epoch
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?)
+                """,
+                (
+                    name,
+                    status,
+                    mode,
+                    driver,
+                    model,
+                    workspace_mode,
+                    workspace_path,
+                    branch_name,
+                    brief or "",
+                    added_by,
+                    initial_seq,
+                    now_iso,
+                    now_iso,
+                    now_epoch,
+                    now_epoch,
+                ),
+            )
+
+            for ch in norm_channels:
+                conn.execute(
+                    "INSERT OR IGNORE INTO channel_subscribers (channel, member) VALUES (?, ?)",
+                    (ch, name),
+                )
+
+            if post_brief and brief and brief.strip():
+                target_channel = norm_channels[0] if norm_channels else "main"
+                prefix = f"@{name}"
+                if brief == prefix or brief.startswith(f"{prefix} "):
+                    msg_text = brief
+                else:
+                    msg_text = f"{prefix} {brief}"
+                self._insert_message_in_tx(conn, added_by, msg_text, channel=target_channel)
+                posted = True
+
+            row = conn.execute("SELECT * FROM members WHERE name = ?", (name,)).fetchone()
+            record = self._row_to_member(conn, row)
+
+        if posted:
+            self._notify_waiters()
+        return record
+
+    def join_member(
+        self,
+        name: str,
+        *,
+        driver: str = "external",
+        model: Optional[str] = None,
+        workspace_path: Optional[str] = None,
+        channels: Optional[list[str]] = None,
+        brief: str = "",
+    ) -> MemberRecord:
+        validate_member_name(name)
+        self._validate_member_enums(mode="external", driver=driver)
+        norm_channels = _normalize_channels(channels)
+        now_iso, now_epoch = _now_utc()
+        posted = False
+
+        with self._write_tx() as conn:
+            for ch in norm_channels:
+                self._ensure_channel_usable_in_tx(conn, ch, auto_create=True, creator="coordinator")
+
+            existing = conn.execute("SELECT * FROM members WHERE name = ?", (name,)).fetchone()
+            if existing is None:
+                head_row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS h FROM messages"
+                ).fetchone()
+                initial_seq = int(head_row["h"])
+                conn.execute(
+                    """
+                    INSERT INTO members (
+                        name, status, mode, driver, model, workspace_mode, workspace_path,
+                        branch_name, brief, session_id, pid, added_by, last_seen_seq,
+                        last_error, created_at, updated_at, created_epoch, updated_epoch
+                    )
+                    VALUES (?, 'waiting', 'external', ?, ?, 'inherit', ?, NULL, ?, NULL, NULL, 'coordinator', ?, NULL, ?, ?, ?, ?)
+                    """,
+                    (
+                        name,
+                        driver,
+                        model,
+                        workspace_path,
+                        brief or "",
+                        initial_seq,
+                        now_iso,
+                        now_iso,
+                        now_epoch,
+                        now_epoch,
+                    ),
+                )
+            else:
+                if str(existing["status"]) == "killed":
+                    raise ValueError(
+                        f"Member {name!r} was killed and cannot rejoin; choose a new name"
+                    )
+                new_model = model if model is not None else existing["model"]
+                new_ws_path = (
+                    workspace_path if workspace_path is not None else existing["workspace_path"]
+                )
+                new_brief = brief if brief else str(existing["brief"] or "")
+                conn.execute(
+                    """
+                    UPDATE members
+                    SET status = 'waiting',
+                        mode = 'external',
+                        driver = ?,
+                        model = ?,
+                        workspace_path = ?,
+                        brief = ?,
+                        updated_at = ?,
+                        updated_epoch = ?
+                    WHERE name = ?
+                    """,
+                    (
+                        driver,
+                        new_model,
+                        new_ws_path,
+                        new_brief,
+                        now_iso,
+                        now_epoch,
+                        name,
+                    ),
+                )
+
+            for ch in norm_channels:
+                conn.execute(
+                    "INSERT OR IGNORE INTO channel_subscribers (channel, member) VALUES (?, ?)",
+                    (ch, name),
+                )
+
+            member_channels = self._get_member_channels(conn, name)
+            if brief and brief.strip():
+                target_channel = (
+                    norm_channels[0]
+                    if norm_channels
+                    else (member_channels[0] if member_channels else "main")
+                )
+                prefix = f"@{name}"
+                msg_text = (
+                    brief
+                    if (brief == prefix or brief.startswith(f"{prefix} "))
+                    else f"{prefix} {brief}"
+                )
+                self._insert_message_in_tx(conn, "coordinator", msg_text, channel=target_channel)
+                posted = True
+
+            row = conn.execute("SELECT * FROM members WHERE name = ?", (name,)).fetchone()
+            record = self._row_to_member(conn, row)
+
+        if posted:
+            self._notify_waiters()
+        return record
+
+    def get_member(self, name: str) -> Optional[MemberRecord]:
+        conn = self._get_conn()
+        row = conn.execute("SELECT * FROM members WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            return None
+        return self._row_to_member(conn, row)
+
+    def list_members(self, include_killed: bool = True) -> list[MemberRecord]:
+        conn = self._get_conn()
+        if include_killed:
+            rows = conn.execute("SELECT * FROM members ORDER BY rowid ASC").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM members WHERE status != 'killed' ORDER BY rowid ASC"
+            ).fetchall()
+        return [self._row_to_member(conn, row) for row in rows]
+
+    def update_member(self, name: str, **fields: Any) -> MemberRecord:
+        unknown = set(fields.keys()) - (self._UPDATABLE_MEMBER_COLUMNS | {"channels"})
+        if unknown:
+            raise ValueError(f"Unknown member fields: {sorted(unknown)}")
+
+        self._validate_member_enums(
+            status=fields.get("status"),
+            mode=fields.get("mode"),
+            driver=fields.get("driver"),
+            workspace_mode=fields.get("workspace_mode"),
+        )
+
+        has_channels = "channels" in fields
+        norm_channels = _normalize_channels(fields.get("channels")) if has_channels else []
+        now_iso, now_epoch = _now_utc()
+
+        with self._write_tx() as conn:
+            existing = conn.execute("SELECT * FROM members WHERE name = ?", (name,)).fetchone()
+            if existing is None:
+                raise ValueError(f"Member {name!r} does not exist")
+
+            col_updates: list[str] = []
+            params: list[Any] = []
+            for col in sorted(self._UPDATABLE_MEMBER_COLUMNS):
+                if col in fields:
+                    col_updates.append(f"{col} = ?")
+                    params.append(fields[col])
+
+            col_updates.append("updated_at = ?")
+            params.append(now_iso)
+            col_updates.append("updated_epoch = ?")
+            params.append(now_epoch)
+            params.append(name)
+
+            conn.execute(
+                f"UPDATE members SET {', '.join(col_updates)} WHERE name = ?",
+                tuple(params),
+            )
+
+            if has_channels:
+                for ch in norm_channels:
+                    self._ensure_channel_usable_in_tx(conn, ch, auto_create=True)
+                conn.execute("DELETE FROM channel_subscribers WHERE member = ?", (name,))
+                for ch in norm_channels:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO channel_subscribers (channel, member) VALUES (?, ?)",
+                        (ch, name),
+                    )
+
+            row = conn.execute("SELECT * FROM members WHERE name = ?", (name,)).fetchone()
+            return self._row_to_member(conn, row)
+
+    def kill_member(self, name: str) -> list[MemberRecord]:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Member name must be a non-empty string")
+        now_iso, now_epoch = _now_utc()
+
+        with self._write_tx() as conn:
+            exact = conn.execute("SELECT * FROM members WHERE name = ?", (name,)).fetchone()
+            if exact is not None:
+                if str(exact["status"]) != "killed":
+                    conn.execute(
+                        """
+                        UPDATE members
+                        SET status = 'killed', updated_at = ?, updated_epoch = ?
+                        WHERE name = ?
+                        """,
+                        (now_iso, now_epoch, name),
+                    )
+                updated = conn.execute("SELECT * FROM members WHERE name = ?", (name,)).fetchone()
+                return [self._row_to_member(conn, updated)]
+
+            group_re = re.compile(rf"^{re.escape(name)}-\d+$")
+            candidates = conn.execute(
+                "SELECT * FROM members WHERE name LIKE ? AND status != 'killed' ORDER BY rowid ASC",
+                (f"{name}-%",),
+            ).fetchall()
+            matched_names = [
+                str(r["name"]) for r in candidates if group_re.match(str(r["name"]))
+            ]
+            if not matched_names:
+                raise ValueError(f"No active member or numbered group found matching {name!r}")
+
+            killed_records: list[MemberRecord] = []
+            for m_name in matched_names:
+                conn.execute(
+                    """
+                    UPDATE members
+                    SET status = 'killed', updated_at = ?, updated_epoch = ?
+                    WHERE name = ?
+                    """,
+                    (now_iso, now_epoch, m_name),
+                )
+                row = conn.execute("SELECT * FROM members WHERE name = ?", (m_name,)).fetchone()
+                killed_records.append(self._row_to_member(conn, row))
+            return killed_records
+
+    # ------------------------------------------------------------------
+    # Channels
+    # ------------------------------------------------------------------
+
+    def create_channel(
+        self,
+        name: str,
+        topic: str = "",
+        creator: str = "coordinator",
+    ) -> ChannelRecord:
+        norm = validate_channel_name(name)
+        now_iso, now_epoch = _now_utc()
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT name FROM channels WHERE name = ?",
+                (norm,),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"Channel {norm!r} already exists")
+            conn.execute(
+                """
+                INSERT INTO channels (name, topic, creator, archived, created_at, created_epoch)
+                VALUES (?, ?, ?, 0, ?, ?)
+                """,
+                (norm, topic or "", creator or "coordinator", now_iso, now_epoch),
+            )
+            row = conn.execute("SELECT * FROM channels WHERE name = ?", (norm,)).fetchone()
+            return self._row_to_channel(conn, row)
+
+    def get_channel(self, name: str) -> Optional[ChannelRecord]:
+        norm = validate_channel_name(name)
+        conn = self._get_conn()
+        row = conn.execute("SELECT * FROM channels WHERE name = ?", (norm,)).fetchone()
+        if row is None:
+            return None
+        return self._row_to_channel(conn, row)
+
+    def list_channels(self, include_archived: bool = True) -> list[ChannelRecord]:
+        conn = self._get_conn()
+        if include_archived:
+            rows = conn.execute(
+                "SELECT * FROM channels ORDER BY CASE WHEN name = 'main' THEN 0 ELSE 1 END, rowid ASC"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM channels
+                WHERE archived = 0
+                ORDER BY CASE WHEN name = 'main' THEN 0 ELSE 1 END, rowid ASC
+                """
+            ).fetchall()
+        return [self._row_to_channel(conn, row) for row in rows]
+
+    def subscribe(self, channel: str, member: str) -> None:
+        norm_ch = validate_channel_name(channel)
+        if not isinstance(member, str) or not member.strip():
+            raise ValueError("member must be a non-empty string")
+        with self._write_tx() as conn:
+            self._ensure_channel_usable_in_tx(conn, norm_ch, auto_create=False)
+            conn.execute(
+                "INSERT OR IGNORE INTO channel_subscribers (channel, member) VALUES (?, ?)",
+                (norm_ch, member.strip()),
+            )
+
+    def unsubscribe(self, channel: str, member: str) -> None:
+        norm_ch = validate_channel_name(channel)
+        if not isinstance(member, str) or not member.strip():
+            raise ValueError("member must be a non-empty string")
+        with self._write_tx() as conn:
+            conn.execute(
+                "DELETE FROM channel_subscribers WHERE channel = ? AND member = ?",
+                (norm_ch, member.strip()),
+            )
+
+    def archive_channel(self, channel: str) -> None:
+        norm_ch = validate_channel_name(channel)
+        if norm_ch == "main":
+            raise ValueError("Cannot archive the 'main' channel")
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT name FROM channels WHERE name = ?",
+                (norm_ch,),
+            ).fetchone()
+            if existing is None:
+                raise ValueError(f"Channel {norm_ch!r} does not exist")
+            conn.execute("UPDATE channels SET archived = 1 WHERE name = ?", (norm_ch,))
+
+    # ------------------------------------------------------------------
+    # Board & Wakeups
+    # ------------------------------------------------------------------
+
+    def head_seq(self) -> int:
+        conn = self._get_conn()
+        row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS h FROM messages").fetchone()
+        return int(row["h"])
+
+    def post_message(
+        self,
+        sender: str,
+        text: str,
+        channel: str = "main",
+    ) -> MessageRecord:
+        with self._write_tx() as conn:
+            record = self._insert_message_in_tx(conn, sender, text, channel=channel)
+        self._notify_waiters()
+        return record
+
+    def message_wakes_member(
+        self,
+        msg: MessageRecord,
+        viewer: str,
+        member_channels: Optional[set[str]] = None,
+    ) -> bool:
+        if not viewer or msg.sender == viewer:
+            return False
+        if msg.mention_all:
+            return True
+        if viewer in msg.mentions:
+            return True
+        base = split_group_member_name(viewer)
+        if base is not None and base in msg.mentions:
+            return True
+        if msg.channel_mentions:
+            if viewer in WAKE_ALL_CHANNEL_VIEWERS:
+                return True
+            if member_channels is None:
+                conn = self._get_conn()
+                member_channels = set(self._get_member_channels(conn, viewer))
+            if any(ch in member_channels for ch in msg.channel_mentions):
+                return True
+        return False
+
+    def read_messages(
+        self,
+        since: int = 0,
+        *,
+        channel: Optional[str] = None,
+        viewer: Optional[str] = None,
+        mentions_only: bool = False,
+        limit: int = 200,
+    ) -> list[MessageRecord]:
+        if limit <= 0:
+            return []
+        since_seq = max(0, int(since))
+        conn = self._get_conn()
+
+        if channel is not None and channel != "*":
+            norm_ch = validate_channel_name(channel)
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE seq > ? AND channel = ? ORDER BY seq ASC",
+                (since_seq, norm_ch),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE seq > ? ORDER BY seq ASC",
+                (since_seq,),
+            ).fetchall()
+
+        sub_channels: Optional[set[str]] = None
+        restrict_unsubscribed = (
+            channel is None
+            and viewer is not None
+            and viewer not in PRIVILEGED_VIEWERS
+        )
+        if restrict_unsubscribed or (mentions_only and viewer):
+            sub_channels = set(self._get_member_channels(conn, viewer)) if viewer else set()
+
+        results: list[MessageRecord] = []
+        for row in rows:
+            msg = self._row_to_message(row)
+            wakes = (
+                self.message_wakes_member(msg, viewer, sub_channels)
+                if viewer
+                else False
+            )
+            if restrict_unsubscribed:
+                assert sub_channels is not None
+                if msg.channel != "main" and msg.channel not in sub_channels and not wakes:
+                    continue
+            if mentions_only and viewer and not wakes:
+                continue
+            results.append(msg)
+            if len(results) >= limit:
+                break
+        return results
+
+    def get_unread_for_worker(self, name: str) -> list[MessageRecord]:
+        member = self.get_member(name)
+        if member is None:
+            raise ValueError(f"Member {name!r} does not exist")
+        if member.status == "killed":
+            return []
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE seq > ? ORDER BY seq ASC",
+            (member.last_seen_seq,),
+        ).fetchall()
+        sub_channels = set(member.channels)
+        unread: list[MessageRecord] = []
+        for row in rows:
+            msg = self._row_to_message(row)
+            if self.message_wakes_member(msg, name, sub_channels):
+                unread.append(msg)
+        return unread
+
+    def wait_for_messages(
+        self,
+        since: int = 0,
+        *,
+        viewer: Optional[str] = None,
+        mentions_only: bool = True,
+        channel: Optional[str] = None,
+        timeout: float = 300.0,
+        poll_interval: float = 0.15,
+    ) -> list[MessageRecord]:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        interval = max(0.01, float(poll_interval))
+
+        while True:
+            msgs = self.read_messages(
+                since=since,
+                channel=channel,
+                viewer=viewer,
+                mentions_only=mentions_only,
+            )
+            if msgs:
+                return msgs
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            wait_slice = min(interval, remaining)
+            with self._wakeup_cond:
+                self._wakeup_cond.wait(timeout=wait_slice)
+
+    def detect_stall(self, idle_seconds: float = 120.0) -> dict[str, Any]:
+        conn = self._get_conn()
+        head_row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS head_seq, MAX(created_epoch) AS last_epoch FROM messages"
+        ).fetchone()
+        head = int(head_row["head_seq"])
+        last_epoch = head_row["last_epoch"]
+        if last_epoch is None:
+            created_raw = self.get_meta("created_epoch")
+            last_epoch = float(created_raw) if created_raw else time.time()
+        else:
+            last_epoch = float(last_epoch)
+
+        member_rows = conn.execute(
+            "SELECT name, status FROM members WHERE status IN ('working', 'waiting') ORDER BY rowid ASC"
+        ).fetchall()
+        working_members = [str(r["name"]) for r in member_rows if str(r["status"]) == "working"]
+        waiting_members = [str(r["name"]) for r in member_rows if str(r["status"]) == "waiting"]
+
+        elapsed = max(0.0, time.time() - last_epoch)
+        stalled = (
+            len(working_members) == 0
+            and len(waiting_members) > 0
+            and elapsed >= float(idle_seconds)
+        )
+        return {
+            "stalled": stalled,
+            "idle_seconds": round(elapsed, 3),
+            "head_seq": head,
+            "working_members": working_members,
+            "waiting_members": waiting_members,
+        }

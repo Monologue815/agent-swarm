@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from agent_swarm.protocol import (
+    ChannelRecord,
+    MemberRecord,
+    MessageRecord,
+    parse_mentions,
+    resolve_db_path,
+    validate_member_name,
+)
+from agent_swarm.store import SwarmStore
+
+
+class TestProtocolAndMentions(unittest.TestCase):
+    def test_resolve_db_path_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            explicit_db = tmp_path / "custom" / "my.db"
+            resolved = resolve_db_path(db_path=explicit_db, workspace=tmp_path)
+            self.assertEqual(resolved, explicit_db.resolve() if resolved.is_absolute() else explicit_db)
+            self.assertTrue(resolved.parent.exists())
+
+            env_db = tmp_path / "env_dir" / "env.db"
+            old_env = os.environ.get("SWARM_DB")
+            try:
+                os.environ["SWARM_DB"] = str(env_db)
+                resolved_env = resolve_db_path(workspace=tmp_path)
+                self.assertEqual(Path(resolved_env).resolve(), env_db.resolve())
+                self.assertTrue(resolved_env.parent.exists())
+            finally:
+                if old_env is None:
+                    os.environ.pop("SWARM_DB", None)
+                else:
+                    os.environ["SWARM_DB"] = old_env
+
+            ws_dir = tmp_path / "ws"
+            ws_dir.mkdir()
+            old_env = os.environ.pop("SWARM_DB", None)
+            try:
+                resolved_ws = resolve_db_path(workspace=ws_dir)
+                self.assertEqual(Path(resolved_ws).resolve(), (ws_dir / ".swarm" / "swarm.db").resolve())
+            finally:
+                if old_env is not None:
+                    os.environ["SWARM_DB"] = old_env
+
+    def test_validate_member_name(self) -> None:
+        self.assertEqual(validate_member_name("worker"), "worker")
+        self.assertEqual(validate_member_name("worker-1"), "worker-1")
+        self.assertEqual(validate_member_name("a_b-99"), "a_b-99")
+        self.assertEqual(validate_member_name("x" * 24), "x" * 24)
+
+        for invalid in [
+            "",
+            "Worker",
+            "-bad",
+            "_bad",
+            "x" * 25,
+            "all",
+            "coordinator",
+            "coordinator-1",
+            "coordinator-helper",
+            "bad.name",
+            "bad/name",
+        ]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    validate_member_name(invalid)
+
+    def test_parse_mentions(self) -> None:
+        members, channels, mention_all = parse_mentions(
+            "Hello @core and @worker-1! Contact user@example.com or foo@bar.org, check @#design and @all."
+        )
+        self.assertIn("core", members)
+        self.assertIn("worker-1", members)
+        self.assertNotIn("all", members)
+        self.assertNotIn("example", members)
+        self.assertNotIn("bar", members)
+        self.assertEqual(channels, ["design"])
+        self.assertTrue(mention_all)
+
+    def test_parse_mentions_start_and_punctuation(self) -> None:
+        members, channels, mention_all = parse_mentions("@alpha, (@beta) [@#ops]!")
+        self.assertEqual(members, ["alpha", "beta"])
+        self.assertEqual(channels, ["ops"])
+        self.assertFalse(mention_all)
+
+
+class TestSwarmStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / ".swarm" / "swarm.db"
+        self.store = SwarmStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_meta_title_and_plan_persistence(self) -> None:
+        self.assertIsNone(self.store.get_meta("nonexistent"))
+        self.assertEqual(self.store.get_meta("nonexistent", "fallback"), "fallback")
+        self.store.set_meta("custom_key", "custom_val")
+        self.assertEqual(self.store.get_meta("custom_key"), "custom_val")
+
+        self.store.set_title("Swarm Engine Build")
+        self.assertEqual(self.store.get_title(), "Swarm Engine Build")
+
+        self.assertIsNone(self.store.get_plan())
+        plan_obj = {
+            "goal": {"title": "Build Swarm", "line": "Ship universal multi-agent swarm"},
+            "threads": [{"name": "core", "workers": ["core"], "status": "in_progress"}],
+        }
+        self.store.set_plan(plan_obj)
+        reopened = SwarmStore(self.db_path)
+        self.assertEqual(reopened.get_plan(), plan_obj)
+        self.assertEqual(reopened.get_title(), "Swarm Engine Build")
+
+    def test_add_member_brief_wakeup_cursor_and_killed_name_rejection(self) -> None:
+        # Post an earlier message before adding worker
+        m0 = self.store.post_message("coordinator", "Initial note on board")
+        self.assertEqual(m0.seq, 1)
+
+        member = self.store.add_member(
+            "author",
+            brief="Implement parser module",
+            mode="spawn",
+            driver="mock",
+        )
+        self.assertIsInstance(member, MemberRecord)
+        self.assertEqual(member.last_seen_seq, 1)
+        self.assertEqual(self.store.head_seq(), 2)
+
+        # Brief message should have seq=2 > last_seen_seq=1 and wake 'author'
+        unread = self.store.get_unread_for_worker("author")
+        self.assertEqual(len(unread), 1)
+        self.assertEqual(unread[0].seq, 2)
+        self.assertIn("@author", unread[0].text)
+        self.assertIn("Implement parser module", unread[0].text)
+        self.assertIsInstance(member.to_dict(), dict)
+        self.assertIsInstance(unread[0].to_dict(), dict)
+
+        # Duplicate active member rejected
+        with self.assertRaises(ValueError):
+            self.store.add_member("author", brief="Duplicate")
+
+        # Kill and verify killed name cannot be reused by add_member or join_member
+        killed = self.store.kill_member("author")
+        self.assertEqual(len(killed), 1)
+        self.assertEqual(killed[0].status, "killed")
+
+        with self.assertRaises(ValueError):
+            self.store.add_member("author", brief="Try resurrect")
+        with self.assertRaises(ValueError):
+            self.store.join_member("author", brief="Try external resurrect")
+
+    def test_join_member_and_rejoin_and_group_kill(self) -> None:
+        self.store.create_channel("backend", topic="Backend discussions")
+        ext = self.store.join_member(
+            "term-agent",
+            channels=["backend"],
+            brief="Joined from second terminal",
+        )
+        self.assertEqual(ext.mode, "external")
+        self.assertEqual(ext.status, "waiting")
+        self.assertIn("backend", ext.channels)
+
+        self.store.update_member("term-agent", status="stopped", last_seen_seq=self.store.head_seq())
+        rejoined = self.store.join_member("term-agent")
+        self.assertEqual(rejoined.mode, "external")
+        self.assertEqual(rejoined.status, "waiting")
+        self.assertIn("backend", rejoined.channels)
+
+        # Numbered group add, @group mention wakeup, and group kill
+        self.store.add_member("shard-1", brief="Slice 1", post_brief=False)
+        self.store.add_member("shard-2", brief="Slice 2", post_brief=False)
+        self.store.add_member("shard-extra", brief="Not numbered", post_brief=False)
+
+        msg = self.store.post_message("coordinator", "@shard run your assigned slices")
+        self.assertTrue(self.store.message_wakes_member(msg, "shard-1"))
+        self.assertTrue(self.store.message_wakes_member(msg, "shard-2"))
+        self.assertFalse(self.store.message_wakes_member(msg, "shard-extra"))
+        self.assertEqual(len(self.store.get_unread_for_worker("shard-1")), 1)
+        self.assertEqual(len(self.store.get_unread_for_worker("shard-2")), 1)
+        self.assertEqual(len(self.store.get_unread_for_worker("shard-extra")), 0)
+
+        # Sender never wakes themselves
+        own = self.store.post_message("shard-1", "@shard I finished slice 1")
+        self.assertFalse(self.store.message_wakes_member(own, "shard-1"))
+        self.assertTrue(self.store.message_wakes_member(own, "shard-2"))
+
+        # Group kill kills shard-1 and shard-2, leaves shard-extra alive
+        killed_group = self.store.kill_member("shard")
+        killed_names = sorted(m.name for m in killed_group)
+        self.assertEqual(killed_names, ["shard-1", "shard-2"])
+        self.assertEqual(self.store.get_member("shard-extra").status, "waiting")
+
+        # Killing already-killed group with no active members left raises ValueError
+        with self.assertRaises(ValueError):
+            self.store.kill_member("shard")
+        with self.assertRaises(ValueError):
+            self.store.kill_member("does-not-exist")
+
+    def test_channels_cross_channel_wakeup_archive_and_main_rejection(self) -> None:
+        channels = self.store.list_channels()
+        self.assertTrue(any(c.name == "main" for c in channels))
+
+        feat = self.store.create_channel("feature", topic="Feature work")
+        self.assertIsInstance(feat, ChannelRecord)
+        self.assertIsInstance(feat.to_dict(), dict)
+
+        # Reject @#main
+        with self.assertRaises(ValueError):
+            self.store.post_message("coordinator", "Do not allow @#main broadcast")
+
+        # Reject posting to non-existent channel
+        with self.assertRaises(ValueError):
+            self.store.post_message("coordinator", "hello", channel="unknown-ch")
+
+        # Subscriptions and @#channel wakeup
+        self.store.add_member("subbed", post_brief=False, channels=["feature"])
+        self.store.add_member("unsubbed", post_brief=False)
+
+        ch_msg = self.store.post_message("coordinator", "@#feature please check API spec", channel="feature")
+        self.assertEqual(len(self.store.get_unread_for_worker("subbed")), 1)
+        self.assertEqual(len(self.store.get_unread_for_worker("unsubbed")), 0)
+        self.assertFalse(self.store.message_wakes_member(ch_msg, "coordinator"))
+        self.assertTrue(self.store.message_wakes_member(ch_msg, "monitor"))
+        self.assertTrue(self.store.message_wakes_member(ch_msg, "narrator"))
+
+        # Cross-channel direct @name mention wakes unsubbed worker and appears in viewer's default read!
+        cross_msg = self.store.post_message("subbed", "@unsubbed need your help in feature", channel="feature")
+        unsub_unread = self.store.get_unread_for_worker("unsubbed")
+        self.assertEqual(len(unsub_unread), 1)
+        self.assertEqual(unsub_unread[0].seq, cross_msg.seq)
+
+        visible_to_unsub = self.store.read_messages(since=0, viewer="unsubbed", channel=None)
+        visible_seqs = [m.seq for m in visible_to_unsub]
+        self.assertIn(cross_msg.seq, visible_seqs)
+        self.assertNotIn(ch_msg.seq, visible_seqs)
+
+        # Unsubscribe
+        self.store.unsubscribe("feature", "subbed")
+        updated_subbed = self.store.get_member("subbed")
+        self.assertNotIn("feature", updated_subbed.channels)
+
+        # Archiving main is forbidden; archiving feature blocks new posts
+        with self.assertRaises(ValueError):
+            self.store.archive_channel("main")
+
+        self.store.archive_channel("feature")
+        active_channels = self.store.list_channels(include_archived=False)
+        self.assertFalse(any(c.name == "feature" for c in active_channels))
+
+        with self.assertRaises(ValueError):
+            self.store.post_message("coordinator", "late post", channel="feature")
+
+    def test_wait_for_messages_concurrent_wakeup_and_timeout(self) -> None:
+        self.store.add_member("listener", post_brief=False)
+        start_seq = self.store.head_seq()
+
+        # Timeout when nothing posted
+        t0 = time.monotonic()
+        empty = self.store.wait_for_messages(
+            since=start_seq,
+            viewer="listener",
+            mentions_only=True,
+            timeout=0.2,
+            poll_interval=0.05,
+        )
+        self.assertEqual(empty, [])
+        self.assertGreaterEqual(time.monotonic() - t0, 0.15)
+
+        # Concurrent wakeup from background thread
+        def delayed_poster() -> None:
+            time.sleep(0.18)
+            poster_store = SwarmStore(self.db_path)
+            poster_store.post_message("coordinator", "unaddressed note")
+            poster_store.post_message("coordinator", "@listener wake up now!")
+
+        poster = threading.Thread(target=delayed_poster, daemon=True)
+        poster.start()
+        woken = self.store.wait_for_messages(
+            since=start_seq,
+            viewer="listener",
+            mentions_only=True,
+            timeout=3.0,
+            poll_interval=0.05,
+        )
+        poster.join(timeout=2.0)
+
+        self.assertEqual(len(woken), 1)
+        self.assertIsInstance(woken[0], MessageRecord)
+        self.assertIn("@listener wake up now!", woken[0].text)
+
+    def test_detect_stall(self) -> None:
+        self.store.add_member("worker1", post_brief=False, status="waiting")
+        self.store.post_message("coordinator", "kickoff")
+
+        not_stalled = self.store.detect_stall(idle_seconds=60.0)
+        self.assertIn("stalled", not_stalled)
+        self.assertIn("idle_seconds", not_stalled)
+        self.assertIn("head_seq", not_stalled)
+        self.assertIn("working_members", not_stalled)
+        self.assertIn("waiting_members", not_stalled)
+        self.assertFalse(not_stalled["stalled"])
+
+        time.sleep(0.06)
+        stalled_check = self.store.detect_stall(idle_seconds=0.01)
+        self.assertIsInstance(stalled_check["stalled"], bool)
+        self.assertIn("worker1", stalled_check["waiting_members"])
+
+
+if __name__ == "__main__":
+    unittest.main()

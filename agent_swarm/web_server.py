@@ -1,0 +1,702 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Type, Union
+
+from agent_swarm.protocol import resolve_db_path
+from agent_swarm.store import SwarmStore
+
+STATIC_DIR = Path(__file__).resolve().parent / "web_static"
+
+STATIC_ASSETS: Dict[str, tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+}
+
+
+def _to_dict(obj: Any) -> Dict[str, Any]:
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return dict(obj.to_dict())
+    if isinstance(obj, dict):
+        return dict(obj)
+    return dict(vars(obj))
+
+
+def _infer_repo_root(store: SwarmStore) -> Path:
+    meta_root = store.get_meta("repo_root")
+    if meta_root:
+        candidate = Path(meta_root)
+        if candidate.exists():
+            return candidate
+    db_path = Path(store.db_path).resolve()
+    if db_path.parent.name == ".swarm":
+        return db_path.parent.parent
+    return db_path.parent
+
+
+def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
+    members = [_to_dict(m) for m in store.list_members(include_killed=True)]
+    channels = [_to_dict(c) for c in store.list_channels(include_archived=True)]
+    stall = store.detect_stall()
+    return {
+        "title": store.get_title(),
+        "db_path": str(store.db_path),
+        "head_seq": store.head_seq(),
+        "plan": store.get_plan(),
+        "members": members,
+        "channels": channels,
+        "stall": stall,
+        "web_url": store.get_meta("web_url"),
+        "runner_pid": store.get_meta("runner_pid"),
+    }
+
+
+def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
+    stall = snapshot.get("stall") or {}
+    comparable = {
+        "title": snapshot.get("title"),
+        "head_seq": snapshot.get("head_seq"),
+        "plan": snapshot.get("plan"),
+        "members": snapshot.get("members"),
+        "channels": snapshot.get("channels"),
+        "stalled": bool(stall.get("stalled")),
+        "working_members": stall.get("working_members"),
+        "waiting_members": stall.get("waiting_members"),
+    }
+    encoded = json.dumps(comparable, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha1(encoded).hexdigest()
+
+
+class _SwarmThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class SwarmWebServer:
+    """Zero-dependency HTTP + Server-Sent Events dashboard server for Agent Swarm."""
+
+    def __init__(
+        self,
+        store: SwarmStore,
+        host: str = "127.0.0.1",
+        port: int = 0,
+    ) -> None:
+        self.store = store
+        self.host = host
+        self.requested_port = int(port)
+        self._stop_event = threading.Event()
+        self._started_event = threading.Event()
+        self._lock = threading.Lock()
+        self._serving = False
+        self._closed = False
+        self._thread: Optional[threading.Thread] = None
+
+        self._httpd = _SwarmThreadingHTTPServer(
+            (self.host, self.requested_port),
+            self._build_handler_class(),
+        )
+        bound_host, bound_port = self._httpd.server_address[:2]
+        display_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else str(bound_host)
+        self._port = int(bound_port)
+        self._url = f"http://{display_host}:{self._port}"
+        self._persist_meta()
+
+    @property
+    def url(self) -> str:
+        return self._url
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    def _persist_meta(self) -> None:
+        try:
+            self.store.set_meta("web_url", self._url)
+            self.store.set_meta("web_pid", str(os.getpid()))
+        except Exception:
+            pass
+
+    def _run_loop(self) -> None:
+        with self._lock:
+            self._serving = True
+            self._started_event.set()
+        try:
+            self._httpd.serve_forever(poll_interval=0.12)
+        finally:
+            with self._lock:
+                self._serving = False
+
+    def start_in_thread(self) -> str:
+        self._persist_meta()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self._url
+            self._stop_event.clear()
+            self._started_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name=f"swarm-web-{self._port}",
+                daemon=True,
+            )
+            self._thread.start()
+        self._started_event.wait(timeout=1.0)
+        return self._url
+
+    def serve_forever(self) -> None:
+        self._persist_meta()
+        self._stop_event.clear()
+        self._started_event.clear()
+        try:
+            self._run_loop()
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            self._started_event.wait(timeout=0.5)
+
+        with self._lock:
+            was_serving = self._serving
+            already_closed = self._closed
+            self._closed = True
+
+        if was_serving:
+            try:
+                self._httpd.shutdown()
+            except Exception:
+                pass
+
+        if not already_closed:
+            try:
+                self._httpd.server_close()
+            except Exception:
+                pass
+
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _build_handler_class(self) -> Type[BaseHTTPRequestHandler]:
+        server_owner = self
+
+        class SwarmRequestHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                if os.environ.get("SWARM_WEB_DEBUG"):
+                    sys.stderr.write("[swarm-web] " + (fmt % args) + "\n")
+
+            def _send_bytes(
+                self,
+                status: int,
+                body: bytes,
+                content_type: str,
+                extra_headers: Optional[Dict[str, str]] = None,
+            ) -> None:
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                    self.send_header("Connection", "close")
+                    if extra_headers:
+                        for key, val in extra_headers.items():
+                            self.send_header(key, val)
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    self.close_connection = True
+
+            def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(status, raw, "application/json; charset=utf-8")
+
+            def _read_json_body(self) -> Optional[Dict[str, Any]]:
+                length_str = self.headers.get("Content-Length", "0")
+                try:
+                    length = int(length_str)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
+                    return None
+                if length < 0 or length > 2 * 1024 * 1024:
+                    self._send_json(400, {"ok": False, "error": "Invalid request payload size"})
+                    return None
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    decoded = json.loads(raw.decode("utf-8"))
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"Malformed JSON body: {exc}"})
+                    return None
+                if not isinstance(decoded, dict):
+                    self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                    return None
+                return decoded
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                route = parsed.path
+                query = urllib.parse.parse_qs(parsed.query)
+
+                if route in STATIC_ASSETS:
+                    filename, mime_type = STATIC_ASSETS[route]
+                    asset_path = STATIC_DIR / filename
+                    if not asset_path.is_file():
+                        self._send_json(404, {"ok": False, "error": f"Static asset missing: {filename}"})
+                        return
+                    self._send_bytes(200, asset_path.read_bytes(), mime_type)
+                    return
+
+                if route == "/favicon.ico":
+                    self._send_bytes(204, b"", "image/x-icon")
+                    return
+
+                if route == "/api/health":
+                    self._handle_health()
+                    return
+
+                if route == "/api/state":
+                    self._handle_state()
+                    return
+
+                if route == "/api/messages":
+                    self._handle_messages(query)
+                    return
+
+                if route == "/api/events":
+                    self._handle_events(query)
+                    return
+
+                self._send_json(404, {"ok": False, "error": f"Not found: {route}"})
+
+            def do_POST(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                route = parsed.path
+
+                if route == "/api/post":
+                    self._handle_post_message()
+                    return
+
+                if route == "/api/channels":
+                    self._handle_create_channel()
+                    return
+
+                if route == "/api/channels/archive":
+                    self._handle_archive_channel()
+                    return
+
+                if route == "/api/members/kill":
+                    self._handle_kill_member()
+                    return
+
+                if route == "/api/title":
+                    self._handle_set_title()
+                    return
+
+                self._send_json(404, {"ok": False, "error": f"Not found: {route}"})
+
+            def _handle_health(self) -> None:
+                store = server_owner.store
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "pid": os.getpid(),
+                        "title": store.get_title(),
+                        "head_seq": store.head_seq(),
+                    },
+                )
+
+            def _handle_state(self) -> None:
+                try:
+                    snapshot = _build_state_snapshot(server_owner.store)
+                    self._send_json(200, snapshot)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_messages(self, query: Dict[str, List[str]]) -> None:
+                try:
+                    since = max(0, int((query.get("since") or ["0"])[0] or "0"))
+                    limit = int((query.get("limit") or ["300"])[0] or "300")
+                    limit = max(1, min(2000, limit))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "since and limit must be integers"})
+                    return
+
+                channel = (query.get("channel") or ["*"])[0] or "*"
+                store = server_owner.store
+                try:
+                    records = store.read_messages(since=since, channel=channel, limit=limit)
+                    self._send_json(
+                        200,
+                        {
+                            "messages": [_to_dict(m) for m in records],
+                            "head_seq": store.head_seq(),
+                        },
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _write_sse_frame(
+                self,
+                event: str,
+                payload: Dict[str, Any],
+                event_id: Optional[int] = None,
+            ) -> None:
+                lines: List[str] = []
+                if event_id is not None:
+                    lines.append(f"id: {event_id}")
+                lines.append(f"event: {event}")
+                lines.append("data: " + json.dumps(payload, ensure_ascii=False))
+                lines.append("")
+                lines.append("")
+                self.wfile.write("\n".join(lines).encode("utf-8"))
+                self.wfile.flush()
+
+            def _write_sse_comment(self, text: str = "keepalive") -> None:
+                self.wfile.write(f": {text}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            def _handle_events(self, query: Dict[str, List[str]]) -> None:
+                try:
+                    cursor = max(0, int((query.get("since") or ["0"])[0] or "0"))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "since must be an integer"})
+                    return
+
+                header_since = self.headers.get("Last-Event-ID")
+                if header_since:
+                    try:
+                        cursor = max(cursor, int(header_since))
+                    except ValueError:
+                        pass
+
+                store = server_owner.store
+                stop_event = server_owner._stop_event
+
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache, no-transform")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+
+                    self._write_sse_comment("connected")
+
+                    head_now = store.head_seq()
+                    if head_now > cursor:
+                        backlog = store.read_messages(since=cursor, channel="*", limit=500)
+                        for rec in backlog:
+                            msg_dict = _to_dict(rec)
+                            seq_val = int(msg_dict.get("seq", cursor))
+                            self._write_sse_frame("message", msg_dict, event_id=seq_val)
+                            if seq_val > cursor:
+                                cursor = seq_val
+
+                    snapshot = _build_state_snapshot(store)
+                    last_digest = _compute_state_digest(snapshot)
+                    self._write_sse_frame("state", snapshot)
+                    now = time.monotonic()
+                    last_state_time = now
+                    last_write_time = now
+
+                    while not stop_event.is_set():
+                        if stop_event.wait(timeout=0.15):
+                            break
+
+                        now = time.monotonic()
+                        current_head = store.head_seq()
+                        emitted_messages = False
+                        if current_head > cursor:
+                            new_msgs = store.read_messages(since=cursor, channel="*", limit=500)
+                            for rec in new_msgs:
+                                msg_dict = _to_dict(rec)
+                                seq_val = int(msg_dict.get("seq", cursor))
+                                self._write_sse_frame("message", msg_dict, event_id=seq_val)
+                                if seq_val > cursor:
+                                    cursor = seq_val
+                            emitted_messages = True
+                            last_write_time = now
+
+                        if emitted_messages or (now - last_state_time) >= 1.0:
+                            snapshot = _build_state_snapshot(store)
+                            digest = _compute_state_digest(snapshot)
+                            if digest != last_digest or (now - last_state_time) >= 1.0:
+                                self._write_sse_frame("state", snapshot)
+                                last_digest = digest
+                                last_state_time = now
+                                last_write_time = now
+                        else:
+                            # Also check mid-second roster/title/plan mutations every ~0.3s
+                            snapshot = _build_state_snapshot(store)
+                            digest = _compute_state_digest(snapshot)
+                            if digest != last_digest:
+                                self._write_sse_frame("state", snapshot)
+                                last_digest = digest
+                                last_state_time = now
+                                last_write_time = now
+
+                        if (now - last_write_time) >= 2.0:
+                            self._write_sse_comment("keepalive")
+                            last_write_time = now
+
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+                    pass
+                finally:
+                    self.close_connection = True
+
+            def _handle_post_message(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+                sender = str(body.get("sender") or "human").strip() or "human"
+                channel = str(body.get("channel") or "main").strip().lstrip("#") or "main"
+                text = body.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    self._send_json(400, {"ok": False, "error": "Message text must be non-empty"})
+                    return
+                try:
+                    msg = server_owner.store.post_message(sender, text, channel=channel)
+                    self._send_json(200, {"ok": True, "message": _to_dict(msg)})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_create_channel(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+                raw_name = str(body.get("name") or "").strip().lstrip("#")
+                topic = str(body.get("topic") or "").strip()
+                creator = str(body.get("creator") or "coordinator").strip() or "coordinator"
+                if not raw_name:
+                    self._send_json(400, {"ok": False, "error": "Channel name is required"})
+                    return
+                try:
+                    ch = server_owner.store.create_channel(raw_name, topic=topic, creator=creator)
+                    self._send_json(200, {"ok": True, "channel": _to_dict(ch)})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_archive_channel(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+                raw_name = str(body.get("name") or "").strip().lstrip("#")
+                if not raw_name:
+                    self._send_json(400, {"ok": False, "error": "Channel name is required"})
+                    return
+                try:
+                    server_owner.store.archive_channel(raw_name)
+                    self._send_json(200, {"ok": True, "archived": raw_name})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_kill_member(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+                name = str(body.get("name") or "").strip().lstrip("@")
+                if not name:
+                    self._send_json(400, {"ok": False, "error": "Member name is required"})
+                    return
+                store = server_owner.store
+                try:
+                    killed = store.kill_member(name)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+
+                # Clean up isolated worktrees/clones if runtime workspaces module is available.
+                try:
+                    from agent_swarm.workspaces import WorkspaceManager
+
+                    wm = WorkspaceManager(_infer_repo_root(store))
+                    for member in killed:
+                        ws_mode = getattr(member, "workspace_mode", "inherit")
+                        ws_path = getattr(member, "workspace_path", None)
+                        branch_name = getattr(member, "branch_name", None)
+                        if ws_mode and ws_mode != "inherit" and ws_path:
+                            try:
+                                wm.cleanup(member.name, ws_mode, ws_path, branch_name)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+
+                self._send_json(200, {"ok": True, "killed": [_to_dict(m) for m in killed]})
+
+            def _handle_set_title(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+                title = body.get("title")
+                if not isinstance(title, str):
+                    self._send_json(400, {"ok": False, "error": "title must be a string"})
+                    return
+                try:
+                    server_owner.store.set_title(title.strip())
+                    self._send_json(200, {"ok": True, "title": server_owner.store.get_title()})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+        return SwarmRequestHandler
+
+
+def _is_web_healthy(url: str, timeout: float = 0.5) -> bool:
+    if not url:
+        return False
+    health_url = url.rstrip("/") + "/api/health"
+    try:
+        req = urllib.request.Request(health_url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            payload = json.loads(resp.read().decode("utf-8"))
+            return bool(isinstance(payload, dict) and payload.get("ok") is True)
+    except Exception:
+        return False
+
+
+def ensure_web_daemon(
+    db_path: Union[str, Path],
+    host: str = "127.0.0.1",
+    port: int = 0,
+) -> str:
+    """Ensure a background SwarmWebServer daemon is running for `db_path` and return its URL."""
+    resolved_db = resolve_db_path(db_path)
+    store = SwarmStore(resolved_db)
+
+    existing_url = store.get_meta("web_url")
+    if existing_url:
+        port_matches = int(port) == 0 or existing_url.rstrip("/").endswith(f":{int(port)}")
+        if port_matches and _is_web_healthy(existing_url, timeout=0.5):
+            return existing_url
+
+    # Clear stale URL before launching detached daemon so polling sees the fresh bind.
+    store.set_meta("web_url", "")
+
+    python_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+    repo_root = Path(__file__).resolve().parent.parent
+    env = os.environ.copy()
+    existing_py_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_py_path}" if existing_py_path else str(repo_root)
+    )
+
+    log_dir = resolved_db.parent
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "web.log"
+
+    cmd = [
+        python_bin,
+        "-m",
+        "agent_swarm.web_server",
+        "--db",
+        str(resolved_db),
+        "--host",
+        str(host),
+        "--port",
+        str(int(port)),
+    ]
+
+    with open(log_path, "ab") as log_fh:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            cwd=str(repo_root),
+            env=env,
+            start_new_session=True,
+        )
+
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        candidate_url = store.get_meta("web_url")
+        if candidate_url and _is_web_healthy(candidate_url, timeout=0.4):
+            return candidate_url
+        if proc.poll() is not None:
+            break
+        time.sleep(0.08)
+
+    candidate_url = store.get_meta("web_url")
+    if candidate_url and _is_web_healthy(candidate_url, timeout=0.5):
+        return candidate_url
+
+    raise RuntimeError(
+        f"Timed out waiting for agent_swarm web daemon to start (log: {log_path})"
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-swarm-web",
+        description="Real-time local Web & SSE dashboard server for Agent Swarm",
+    )
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="Path to swarm SQLite database (defaults to SWARM_DB or .swarm/swarm.db)",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host interface (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Bind TCP port (default: 0 for ephemeral free port)",
+    )
+    args = parser.parse_args(argv)
+
+    resolved_db = resolve_db_path(args.db)
+    store = SwarmStore(resolved_db)
+    server = SwarmWebServer(store, host=args.host, port=args.port)
+
+    def _shutdown_handler(signum: int, frame: Any) -> None:
+        server.stop()
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+
+    sys.stderr.write(f"[swarm-web] Serving {resolved_db} at {server.url} (pid={os.getpid()})\n")
+    sys.stderr.flush()
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

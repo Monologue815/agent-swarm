@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-swarm"
+version = "0.1.0"
+description = "Universal zero-dependency multi-agent Swarm engine for CLI and MCP agents"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+agent-swarm = "agent_swarm.cli:main"
+agent-swarm-mcp = "agent_swarm.mcp_server:main"
+
+[tool.setuptools]
+packages = ["agent_swarm"]
+
+[tool.setuptools.package-data]
+agent_swarm = ["web_static/*"]

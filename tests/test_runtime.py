@@ -1,0 +1,395 @@
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+from agent_swarm.adapters import (
+    AdapterResult,
+    ClaudeAdapter,
+    CodexAdapter,
+    CommandAdapter,
+    MockAdapter,
+    build_worker_prompt,
+    get_adapter,
+    list_available_drivers,
+)
+from agent_swarm.runner import SwarmRunner
+from agent_swarm.store import SwarmStore
+from agent_swarm.workspaces import WorkspaceManager
+
+
+def _init_git_repo(repo_dir: Path, with_commit: bool = False) -> None:
+    subprocess.run(["git", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Swarm Test"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "swarm-test@example.com"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
+    if with_commit:
+        (repo_dir / "README.md").write_text("# Base Repo\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(repo_dir), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "Initial commit"],
+            cwd=str(repo_dir),
+            check=True,
+            capture_output=True,
+        )
+
+
+class TestWorkspaceManager(unittest.TestCase):
+    def test_zero_commit_fresh_repo_worktree_merge_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "fresh_repo"
+            repo_dir.mkdir()
+            _init_git_repo(repo_dir, with_commit=False)
+
+            wm = WorkspaceManager(repo_dir)
+            inh_path, inh_branch = wm.prepare("inh", mode="inherit")
+            self.assertEqual(Path(inh_path).resolve(), repo_dir.resolve())
+            self.assertIsNone(inh_branch)
+
+            wt_path_str, branch_name = wm.prepare("alpha", mode="worktree")
+            wt_path = Path(wt_path_str)
+            self.assertTrue(wt_path.exists())
+            self.assertEqual(branch_name, "swarm/alpha")
+
+            # Edit and commit inside isolated worktree
+            (wt_path / "alpha.txt").write_text("from zero-commit worktree\n", encoding="utf-8")
+            subprocess.run(["git", "add", "alpha.txt"], cwd=str(wt_path), check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "Add alpha.txt"],
+                cwd=str(wt_path),
+                check=True,
+                capture_output=True,
+            )
+
+            # Main repo should NOT have alpha.txt before merge
+            self.assertFalse((repo_dir / "alpha.txt").exists())
+
+            merge_res = wm.merge_workspace("alpha", branch_name, str(wt_path))
+            self.assertTrue(merge_res.get("ok"), f"Merge failed: {merge_res}")
+            self.assertTrue((repo_dir / "alpha.txt").exists())
+            self.assertEqual(
+                (repo_dir / "alpha.txt").read_text(encoding="utf-8"),
+                "from zero-commit worktree\n",
+            )
+
+            wm.cleanup("alpha", "worktree", str(wt_path), branch_name)
+            self.assertFalse(wt_path.exists())
+            self.assertTrue((repo_dir / "alpha.txt").exists())
+
+    def test_existing_commit_repo_worktree_and_branch_clone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "existing_repo"
+            repo_dir.mkdir()
+            _init_git_repo(repo_dir, with_commit=True)
+
+            wm = WorkspaceManager(repo_dir)
+            wt_path_str, branch_name = wm.prepare("beta", mode="worktree")
+            wt_path = Path(wt_path_str)
+            self.assertTrue((wt_path / "README.md").exists())
+
+            (wt_path / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+            subprocess.run(["git", "add", "feature.py"], cwd=str(wt_path), check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "Add feature.py"],
+                cwd=str(wt_path),
+                check=True,
+                capture_output=True,
+            )
+
+            merge_res = wm.merge_workspace("beta", branch_name, str(wt_path))
+            self.assertTrue(merge_res.get("ok"), f"Merge failed: {merge_res}")
+            self.assertTrue((repo_dir / "feature.py").exists())
+
+            wm.cleanup("beta", "worktree", str(wt_path), branch_name)
+            self.assertFalse(wt_path.exists())
+
+            # Test branch clone mode preparation and cleanup
+            clone_path_str, clone_branch = wm.prepare("gamma", mode="branch")
+            clone_path = Path(clone_path_str)
+            self.assertTrue(clone_path.exists())
+            self.assertEqual(clone_branch, "swarm/gamma")
+            wm.cleanup("gamma", "branch", str(clone_path), clone_branch)
+            self.assertFalse(clone_path.exists())
+            self.assertTrue(repo_dir.exists())
+
+
+class TestAdaptersAndRunner(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        _init_git_repo(self.root, with_commit=True)
+        self.db_path = self.root / ".swarm" / "swarm.db"
+        self.store = SwarmStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def _make_fake_cli(self, name: str, body: str) -> Path:
+        script_path = self.root / name
+        script_path.write_text(f"#!{sys.executable}\nfrom __future__ import annotations\n{body}\n", encoding="utf-8")
+        script_path.chmod(script_path.stat().st_mode | stat.S_IEXEC)
+        return script_path
+
+    def test_build_worker_prompt_and_driver_listing(self) -> None:
+        member = self.store.add_member("helper", brief="Check schema", driver="mock", workspace_path=str(self.root))
+        unread = self.store.get_unread_for_worker("helper")
+        prompt = build_worker_prompt(member, unread, self.db_path, Path("/Users/monologue/Documents/Swarm/bin/agent-swarm"))
+        self.assertIn("helper", prompt)
+        self.assertIn("Check schema", prompt)
+        self.assertIn(f"#{unread[0].seq}", prompt)
+
+        drivers = list_available_drivers()
+        self.assertIsInstance(drivers, list)
+        driver_names = {d.get("driver") or d.get("name") for d in drivers}
+        self.assertIn("mock", driver_names)
+
+    def test_mock_adapter_and_command_adapter(self) -> None:
+        member = self.store.add_member(
+            "mocker",
+            brief="write:hello.txt:hello world",
+            driver="mock",
+            workspace_path=str(self.root),
+        )
+        unread = self.store.get_unread_for_worker("mocker")
+        mock_adapter = get_adapter("mock")
+        self.assertIsInstance(mock_adapter, MockAdapter)
+        res = mock_adapter.run(member, unread, store=self.store, repo_root=self.root)
+        self.assertIsInstance(res, AdapterResult)
+        self.assertTrue(res.ok)
+
+        # CommandAdapter via SWARM_CUSTOM_CMD with /usr/bin/python3 -c
+        cmd_member = self.store.add_member(
+            "custom",
+            brief="Run custom python agent",
+            driver="command",
+            workspace_path=str(self.root),
+        )
+        cmd_unread = self.store.get_unread_for_worker("custom")
+        py_snippet = (
+            "import json, os, sys; "
+            "prompt = sys.stdin.read(); "
+            "unread = json.loads(os.environ['SWARM_UNREAD_JSON']); "
+            "print(f\"@coordinator [done] custom handled {len(unread)} msgs as {os.environ['SWARM_AGENT_NAME']}\")"
+        )
+        old_cmd = os.environ.get("SWARM_CUSTOM_CMD")
+        try:
+            os.environ["SWARM_CUSTOM_CMD"] = f"{sys.executable} -c {repr(py_snippet)}"
+            cmd_adapter = get_adapter("command")
+            self.assertIsInstance(cmd_adapter, CommandAdapter)
+            cmd_res = cmd_adapter.run(cmd_member, cmd_unread, store=self.store, repo_root=self.root)
+            self.assertTrue(cmd_res.ok, f"CommandAdapter failed: {cmd_res}")
+            self.assertIn("@coordinator [done] custom handled 1 msgs as custom", cmd_res.output)
+        finally:
+            if old_cmd is None:
+                os.environ.pop("SWARM_CUSTOM_CMD", None)
+            else:
+                os.environ["SWARM_CUSTOM_CMD"] = old_cmd
+
+    def test_codex_and_claude_adapters_command_construction_and_quota(self) -> None:
+        fake_codex = self._make_fake_cli(
+            "fake_codex.py",
+            textwrap.dedent(
+                """
+                import json, os, sys
+                args = sys.argv[1:]
+                log_file = os.environ["FAKE_CODEX_LOG"]
+                with open(log_file, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(args) + "\\n")
+                if os.environ.get("FAKE_CODEX_QUOTA") == "1":
+                    sys.stderr.write("Error 429: insufficient_quota exceeded\\n")
+                    sys.exit(1)
+                is_resume = "resume" in args
+                sid = "sess-codex-123"
+                print(json.dumps({"type": "thread.started", "thread_id": sid}))
+                print(json.dumps({"type": "item.completed", "text": f"@coordinator [done] resume={is_resume}"}))
+                """
+            ),
+        )
+        codex_log = self.root / "codex_args.jsonl"
+        member = self.store.add_member(
+            "codex-worker",
+            brief="Write tests",
+            driver="codex",
+            model="gpt-5-codex",
+            workspace_path=str(self.root),
+        )
+        unread = self.store.get_unread_for_worker("codex-worker")
+
+        old_codex = os.environ.get("SWARM_CODEX_CMD")
+        try:
+            os.environ["SWARM_CODEX_CMD"] = str(fake_codex)
+            os.environ["FAKE_CODEX_LOG"] = str(codex_log)
+            os.environ.pop("FAKE_CODEX_QUOTA", None)
+
+            adapter = get_adapter("codex")
+            self.assertIsInstance(adapter, CodexAdapter)
+
+            # 1) Initial exec turn
+            res1 = adapter.run(member, unread, store=self.store, repo_root=self.root)
+            self.assertTrue(res1.ok, f"Codex exec failed: {res1}")
+            self.assertEqual(res1.session_id, "sess-codex-123")
+            logged_calls = [line for line in codex_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertIn("exec", logged_calls[0])
+            self.assertNotIn("resume", logged_calls[0])
+
+            # 2) Resume turn when session_id is present
+            member_resumed = self.store.update_member("codex-worker", session_id="sess-codex-123")
+            res2 = adapter.run(member_resumed, unread, store=self.store, repo_root=self.root)
+            self.assertTrue(res2.ok, f"Codex resume failed: {res2}")
+            logged_calls = [line for line in codex_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertIn("resume", logged_calls[1])
+            self.assertIn("sess-codex-123", logged_calls[1])
+
+            # 3) Quota exhaustion detection
+            os.environ["FAKE_CODEX_QUOTA"] = "1"
+            res3 = adapter.run(member_resumed, unread, store=self.store, repo_root=self.root)
+            self.assertFalse(res3.ok)
+            self.assertTrue(res3.quota_exhausted)
+        finally:
+            os.environ.pop("FAKE_CODEX_LOG", None)
+            os.environ.pop("FAKE_CODEX_QUOTA", None)
+            if old_codex is None:
+                os.environ.pop("SWARM_CODEX_CMD", None)
+            else:
+                os.environ["SWARM_CODEX_CMD"] = old_codex
+
+        # Fake Claude CLI test
+        fake_claude = self._make_fake_cli(
+            "fake_claude.py",
+            textwrap.dedent(
+                """
+                import json, sys
+                args = sys.argv[1:]
+                resumed = "--resume" in args
+                print(json.dumps({"session_id": "claude-sid-99", "result": f"@coordinator [done] claude resumed={resumed}"}))
+                """
+            ),
+        )
+        claude_member = self.store.add_member(
+            "claude-worker",
+            brief="Review code",
+            driver="claude",
+            model="claude-sonnet-4-5",
+            workspace_path=str(self.root),
+        )
+        claude_unread = self.store.get_unread_for_worker("claude-worker")
+        old_claude = os.environ.get("SWARM_CLAUDE_CMD")
+        try:
+            os.environ["SWARM_CLAUDE_CMD"] = str(fake_claude)
+            c_adapter = get_adapter("claude")
+            self.assertIsInstance(c_adapter, ClaudeAdapter)
+            cres1 = c_adapter.run(claude_member, claude_unread, store=self.store, repo_root=self.root)
+            self.assertTrue(cres1.ok, f"ClaudeAdapter failed: {cres1}")
+            self.assertEqual(cres1.session_id, "claude-sid-99")
+            self.assertIn("resumed=False", cres1.output)
+
+            claude_resumed = self.store.update_member("claude-worker", session_id="claude-sid-99")
+            cres2 = c_adapter.run(claude_resumed, claude_unread, store=self.store, repo_root=self.root)
+            self.assertTrue(cres2.ok)
+            self.assertIn("resumed=True", cres2.output)
+        finally:
+            if old_claude is None:
+                os.environ.pop("SWARM_CLAUDE_CMD", None)
+            else:
+                os.environ["SWARM_CLAUDE_CMD"] = old_claude
+
+    def test_swarm_runner_tick_external_skip_safety_net_and_error_handling(self) -> None:
+        # 1. External joined member must NOT be spawned by SwarmRunner
+        self.store.join_member("ext-reviewer", brief="External human/codex terminal")
+        self.store.post_message("coordinator", "@ext-reviewer please inspect PR")
+        ext_unread_before = self.store.get_unread_for_worker("ext-reviewer")
+        self.assertGreaterEqual(len(ext_unread_before), 1)
+
+        # 2. Spawned CommandAdapter worker that prints to stdout without posting -> safety net auto-posts!
+        silent_stdout_py = "import sys; _ = sys.stdin.read(); print('finished computation without calling post')"
+        old_cmd = os.environ.get("SWARM_CUSTOM_CMD")
+        try:
+            os.environ["SWARM_CUSTOM_CMD"] = f"{sys.executable} -c {repr(silent_stdout_py)}"
+            self.store.add_member(
+                "stdout-worker",
+                brief="Compute answer",
+                mode="spawn",
+                driver="command",
+                workspace_path=str(self.root),
+            )
+
+            runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05)
+            dispatched = runner.tick_once()
+            self.assertGreaterEqual(dispatched, 1)
+
+            # Verify external member was untouched by runner
+            self.assertEqual(len(self.store.get_unread_for_worker("ext-reviewer")), len(ext_unread_before))
+
+            # Verify safety net posted stdout-worker's output prefixed with @coordinator
+            msgs = self.store.read_messages(since=0, channel="*")
+            worker_posts = [m for m in msgs if m.sender == "stdout-worker"]
+            self.assertEqual(len(worker_posts), 1)
+            self.assertIn("@coordinator", worker_posts[0].text)
+            self.assertIn("finished computation without calling post", worker_posts[0].text)
+            self.assertEqual(self.store.get_member("stdout-worker").status, "waiting")
+
+            # 3. Failing CLI command -> reports [error], sets last_error, advances last_seen_seq (no infinite loop!)
+            fail_py = "import sys; sys.stderr.write('fatal crash in custom agent\\n'); sys.exit(2)"
+            os.environ["SWARM_CUSTOM_CMD"] = f"{sys.executable} -c {repr(fail_py)}"
+            self.store.add_member(
+                "broken-worker",
+                brief="Trigger failure",
+                mode="spawn",
+                driver="command",
+                workspace_path=str(self.root),
+            )
+            runner.tick_once()
+
+            broken = self.store.get_member("broken-worker")
+            self.assertEqual(broken.status, "waiting")
+            self.assertIsNotNone(broken.last_error)
+            all_msgs = self.store.read_messages(since=0, channel="*")
+            err_posts = [m for m in all_msgs if "[error]" in m.text and "broken-worker" in m.text]
+            self.assertGreaterEqual(len(err_posts), 1)
+
+            # Second tick_once should NOT re-run broken-worker on the same failed message
+            head_before = self.store.head_seq()
+            runner.tick_once()
+            self.assertEqual(self.store.head_seq(), head_before)
+
+            # 4. Threaded runner wakeup test with MockAdapter
+            runner.start_in_thread()
+            try:
+                self.store.add_member(
+                    "fast-mock",
+                    brief="Quick background task",
+                    mode="spawn",
+                    driver="mock",
+                    workspace_path=str(self.root),
+                )
+                deadline = time.monotonic() + 4.0
+                found_reply = False
+                while time.monotonic() < deadline:
+                    posts = [m for m in self.store.read_messages(since=0, channel="*") if m.sender == "fast-mock"]
+                    if posts:
+                        found_reply = True
+                        break
+                    time.sleep(0.08)
+                self.assertTrue(found_reply, "Threaded SwarmRunner did not wake fast-mock in time")
+            finally:
+                runner.stop()
+        finally:
+            if old_cmd is None:
+                os.environ.pop("SWARM_CUSTOM_CMD", None)
+            else:
+                os.environ["SWARM_CUSTOM_CMD"] = old_cmd
+
+
+if __name__ == "__main__":
+    unittest.main()

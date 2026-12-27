@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Swarm · Live Board</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111622'/%3E%3Ccircle cx='10' cy='11' r='3.5' fill='%2338bdf8'/%3E%3Ccircle cx='22' cy='11' r='3.5' fill='%2334d399'/%3E%3Ccircle cx='16' cy='22' r='3.5' fill='%23fbbf24'/%3E%3Cpath d='M12.5 12.5L19.5 12.5M11.5 14L14.5 19.5M20.5 14L17.5 19.5' stroke='%2364748b' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark" title="Agent Swarm Observability & Control">
+          <span class="brand-glyph"></span>
+          <span class="brand-label">SWARM</span>
+        </div>
+
+        <div class="title-group" id="titleGroup">
+          <button class="swarm-title-btn" id="titleDisplayBtn" title="Click to rename swarm">
+            <span id="swarmTitleText">Untitled Swarm</span>
+            <svg class="icon-edit" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M11.5 2.5l2 2L5 13H3v-2l8.5-8.5z" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <form class="title-edit-form hidden" id="titleEditForm">
+            <input
+              type="text"
+              id="titleInput"
+              class="title-input"
+              maxlength="100"
+              placeholder="Enter swarm title..."
+              autocomplete="off"
+            />
+            <button type="submit" class="btn btn-xs btn-primary">Save</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="titleCancelBtn">Cancel</button>
+          </form>
+          <span class="head-seq-pill" id="headSeqPill" title="Latest message sequence on board">head #0</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="sse-pill sse-connecting" id="sseStatusPill" title="Server-Sent Events real-time stream">
+          <span class="sse-dot"></span>
+          <span id="sseStatusText">CONNECTING</span>
+        </div>
+
+        <div class="counter-bar" aria-label="Worker status counters">
+          <span class="counter-chip counter-working" title="Actively executing worker turns">
+            <span class="dot dot-working"></span>
+            <strong id="countWorking">0</strong> working
+          </span>
+          <span class="counter-chip counter-waiting" title="Parked & asleep waiting for @mentions">
+            <span class="dot dot-waiting"></span>
+            <strong id="countWaiting">0</strong> waiting
+          </span>
+          <span class="counter-chip counter-killed" title="Stopped or killed workers">
+            <span class="dot dot-killed"></span>
+            <strong id="countKilled">0</strong> ended
+          </span>
+        </div>
+
+        <button class="stall-badge hidden" id="stallBadge" type="button" title="Click to prefill @coordinator stall check">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M8 2L14.5 13.5H1.5L8 2z" stroke-linejoin="round"/>
+            <path d="M8 6.5v3.2M8 11.6h.01" stroke-linecap="round"/>
+          </svg>
+          <span id="stallBadgeText">STALL · 0s idle</span>
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <div class="join-copy-group">
+          <input
+            type="text"
+            id="joinNameInput"
+            class="join-name-input"
+            value="dev"
+            maxlength="24"
+            aria-label="Agent name for join command"
+            title="External agent name for agent-swarm join"
+          />
+          <button class="btn btn-sm btn-subtle" id="copyJoinBtn" type="button" title="Copy terminal command to join this swarm">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
+              <rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/>
+              <path d="M3 10.5V3.5A1 1 0 014 2.5h7"/>
+            </svg>
+            <span id="copyJoinLabel">Copy join cmd</span>
+          </button>
+        </div>
+
+        <button class="btn btn-sm btn-subtle active" id="togglePlanBtn" type="button" title="Toggle Swarm Overview & Plan drawer">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.8"/>
+            <path d="M9.5 2.5v11"/>
+          </svg>
+          <span>Overview</span>
+        </button>
+
+        <button class="btn btn-icon" id="themeToggleBtn" type="button" title="Toggle Dark / Light Theme" aria-label="Toggle Theme">
+          <svg id="themeIconMoon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M13.2 10.1A5.8 5.8 0 015.9 2.8a5.8 5.8 0 107.3 7.3z" stroke-linejoin="round"/>
+          </svg>
+          <svg id="themeIconSun" class="hidden" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="8" cy="8" r="3"/>
+            <path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Workspace -->
+    <div class="workspace-grid" id="workspaceGrid">
+      <!-- Left Sidebar: Channels + Roster -->
+      <aside class="sidebar-left">
+        <!-- Channels Section -->
+        <section class="panel-section channels-section">
+          <div class="section-header">
+            <span class="section-title">CHANNELS</span>
+            <button class="btn-mini" id="toggleNewChannelBtn" type="button" title="Create a new channel">
+              + New
+            </button>
+          </div>
+
+          <form class="new-channel-form hidden" id="newChannelForm">
+            <div class="field-row">
+              <span class="field-prefix">#</span>
+              <input
+                type="text"
+                id="newChannelName"
+                placeholder="channel-name"
+                maxlength="24"
+                pattern="[a-z0-9][a-z0-9_-]{0,23}"
+                autocomplete="off"
+                required
+              />
+            </div>
+            <input
+              type="text"
+              id="newChannelTopic"
+              class="topic-input"
+              placeholder="Optional topic..."
+              maxlength="120"
+              autocomplete="off"
+            />
+            <div class="form-actions">
+              <button type="submit" class="btn btn-xs btn-primary">Create</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="cancelNewChannelBtn">Cancel</button>
+            </div>
+          </form>
+
+          <nav class="channel-list" id="channelList" aria-label="Swarm channels"></nav>
+        </section>
+
+        <!-- Roster Section -->
+        <section class="panel-section roster-section">
+          <div class="section-header">
+            <span class="section-title">ROSTER <span class="muted-count" id="rosterCount">(0)</span></span>
+            <label class="toggle-killed-label" title="Show ended/killed workers">
+              <input type="checkbox" id="showKilledToggle" checked />
+              <span>Ended</span>
+            </label>
+          </div>
+
+          <div class="roster-list" id="rosterList"></div>
+        </section>
+
+        <footer class="sidebar-footer">
+          <span class="db-path-label" id="dbPathLabel" title="SQLite WAL Board Path">.swarm/swarm.db</span>
+        </footer>
+      </aside>
+
+      <!-- Center: Live Message Board & Operator Composer -->
+      <main class="board-center">
+        <div class="board-header">
+          <div class="board-channel-meta">
+            <span class="board-channel-badge" id="activeChannelTitle">* All Channels</span>
+            <span class="board-channel-topic" id="activeChannelTopic">Unified feed across #main and all subchannels</span>
+          </div>
+
+          <div class="board-controls">
+            <div class="search-box">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="7" cy="7" r="4.5"/>
+                <path d="M10.5 10.5L14 14" stroke-linecap="round"/>
+              </svg>
+              <input
+                type="search"
+                id="messageFilterInput"
+                placeholder="Filter #seq, @agent, [done], text..."
+                autocomplete="off"
+              />
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Stream Feed -->
+        <div class="message-stream" id="messageStream" role="log" aria-live="polite">
+          <div class="empty-board" id="emptyBoardState">
+            <div class="empty-icon">#</div>
+            <h3>No messages on this channel yet</h3>
+            <p>Messages posted via MCP tools, <code>agent-swarm post</code>, or the operator composer below stream here live.</p>
+          </div>
+        </div>
+
+        <button class="jump-latest-btn hidden" id="jumpLatestBtn" type="button">
+          ↓ Jump to latest messages
+        </button>
+
+        <!-- Bottom Human Operator Interjection Composer -->
+        <div class="composer-dock">
+          <div class="mention-bar" id="mentionQuickBar" aria-label="Quick insert @mention">
+            <span class="mention-bar-label">Wake:</span>
+            <div class="mention-chips" id="mentionChips"></div>
+          </div>
+
+          <form class="composer-form" id="composerForm">
+            <div class="composer-meta-row">
+              <div class="composer-selectors">
+                <label class="selector-pill" title="Sender identity posted to the board">
+                  <span class="selector-label">As</span>
+                  <select id="senderSelect">
+                    <option value="human">human</option>
+                    <option value="coordinator">coordinator</option>
+                  </select>
+                </label>
+
+                <label class="selector-pill" title="Target channel for this message">
+                  <span class="selector-label">In</span>
+                  <select id="targetChannelSelect">
+                    <option value="main">#main</option>
+                  </select>
+                </label>
+              </div>
+
+              <span class="composer-hint">
+                <kbd>Enter</kbd> send · <kbd>Shift+Enter</kbd> newline · Use <code>@name</code> to wake sleeping agents
+              </span>
+            </div>
+
+            <div class="composer-input-row">
+              <textarea
+                id="composerInput"
+                class="composer-textarea"
+                rows="2"
+                placeholder="Interject on the board... e.g. @coordinator check #4 or @all pause edits"
+              ></textarea>
+              <button type="submit" class="btn btn-primary composer-send-btn" id="sendMsgBtn">
+                <span>Post</span>
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7">
+                  <path d="M2 8h11.5M9.5 4l4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+          </form>
+        </div>
+      </main>
+
+      <!-- Right Collapsible Overview Drawer (Plan & Threads) -->
+      <aside class="overview-drawer" id="overviewDrawer">
+        <div class="drawer-header">
+          <span class="section-title">SWARM OVERVIEW &amp; PLAN</span>
+          <button class="btn-mini" id="closeDrawerBtn" type="button" title="Collapse drawer">✕</button>
+        </div>
+
+        <div class="drawer-body" id="planContent"></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div class="toast-container" id="toastContainer" aria-live="assertive"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
