@@ -46,8 +46,9 @@ jobs:
       - name: Run unit, integration, and stress test suite (zero ResourceWarning gate)
         run: python -W error::ResourceWarning -m unittest discover -s tests -v
 
-      - name: Run end-to-end swarm, diamond DAG, and Python SDK showcase demos
+      - name: Run end-to-end swarm, diamond DAG, Python SDK, and WAL benchmark suites
         run: |
           python -W error::ResourceWarning examples/demo_swarm.py
           python -W error::ResourceWarning examples/dag_pipeline_demo.py
           python -W error::ResourceWarning examples/sdk_quickstart.py
+          python -W error::ResourceWarning benchmarks/bench_swarm.py --messages 100

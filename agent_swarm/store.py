@@ -125,8 +125,11 @@ class SwarmStore:
         self,
         db_path: Optional[Union[str, Path]] = None,
         workspace: Optional[Union[str, Path]] = None,
+        *,
+        _register_instance: bool = True,
     ) -> None:
         self.db_path: Path = resolve_db_path(db_path, workspace=workspace)
+        self._register_instance: bool = bool(_register_instance)
         self._db_write_lock: threading.RLock = _get_db_write_lock(str(self.db_path))
         self._local = threading.local()
         self._conns_lock = threading.Lock()
@@ -424,6 +427,8 @@ class SwarmStore:
         self._sync_registry()
 
     def _sync_registry(self) -> None:
+        if not self._register_instance:
+            return
         try:
             ws_root = self.get_meta("workspace_root")
             if not ws_root and self.db_path.parent.name == ".swarm":
@@ -3426,3 +3431,124 @@ class SwarmStore:
                 (cap,),
             ).fetchall()
         return [self._row_to_hook_delivery_dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Disposable Isolated SQLite WAL Micro-Benchmark Engine (v1.4.0)
+    # ------------------------------------------------------------------
+
+    def run_micro_benchmark(
+        self,
+        *,
+        message_count: int = 200,
+        reader_threads: int = 4,
+    ) -> dict[str, Any]:
+        """Run an isolated SQLite WAL throughput & latency micro-benchmark in a temp DB."""
+        n = max(20, min(2000, int(message_count)))
+        r = max(1, min(16, int(reader_threads)))
+        t_total_start = time.perf_counter()
+
+        with tempfile.TemporaryDirectory(prefix="agent_swarm_bench_") as tmp_dir:
+            bench_db = (Path(tmp_dir) / ".swarm" / "swarm.db").resolve()
+            bench_db_key = str(bench_db)
+            bench_store = SwarmStore(bench_db, _register_instance=False)
+            try:
+                fts5_flag = bool(bench_store._fts5_enabled)
+                bench_store.create_channel("bench", topic="Benchmark workload")
+                bench_store.add_member("worker-1", post_brief=False)
+
+                stop_readers = threading.Event()
+                readers_ready = threading.Barrier(r + 1)
+
+                def _reader_loop() -> None:
+                    r_store = SwarmStore(bench_db, _register_instance=False)
+                    try:
+                        readers_ready.wait(timeout=5.0)
+                        while not stop_readers.is_set():
+                            r_store.read_messages(since=0, channel="*", limit=40)
+                            time.sleep(0.0005)
+                    except (threading.BrokenBarrierError, sqlite3.Error):
+                        pass
+                    finally:
+                        r_store.close()
+
+                threads = [
+                    threading.Thread(target=_reader_loop, daemon=True) for _ in range(r)
+                ]
+                for th in threads:
+                    th.start()
+
+                try:
+                    readers_ready.wait(timeout=5.0)
+                except threading.BrokenBarrierError:
+                    pass
+
+                latencies_ms: list[float] = []
+                t_write_start = time.perf_counter()
+                try:
+                    for i in range(n):
+                        ch = "main" if (i % 2 == 0) else "bench"
+                        t_op = time.perf_counter()
+                        bench_store.post_message(
+                            "bench-writer",
+                            f"@worker-1 bench_token_{i % 17} message_{i} wal_throughput_probe",
+                            channel=ch,
+                        )
+                        latencies_ms.append((time.perf_counter() - t_op) * 1000.0)
+                finally:
+                    t_write_elapsed = max(1e-9, time.perf_counter() - t_write_start)
+                    stop_readers.set()
+                    for th in threads:
+                        th.join(timeout=5.0)
+
+                latencies_ms.sort()
+                p50_idx = min(len(latencies_ms) - 1, int(0.50 * (len(latencies_ms) - 1)))
+                p95_idx = min(len(latencies_ms) - 1, int(0.95 * (len(latencies_ms) - 1)))
+                write_msgs_per_sec = n / t_write_elapsed
+                write_p50_ms = max(0.001, latencies_ms[p50_idx])
+                write_p95_ms = max(0.001, latencies_ms[p95_idx])
+
+                # 2. Exact seqs point-read throughput
+                point_ops = min(200, max(40, n))
+                t_pr_start = time.perf_counter()
+                for i in range(point_ops):
+                    s1 = (i % n) + 1
+                    s2 = ((i * 7) % n) + 1
+                    bench_store.read_messages(seqs=[s1, s2])
+                t_pr_elapsed = max(1e-9, time.perf_counter() - t_pr_start)
+                point_read_ops_per_sec = point_ops / t_pr_elapsed
+
+                # 3. FTS5 / search throughput
+                search_ops = min(100, max(25, n // 2))
+                t_fts_start = time.perf_counter()
+                for i in range(search_ops):
+                    bench_store.search_messages(
+                        f"bench_token_{i % 17}",
+                        include_artifacts=False,
+                        limit=20,
+                    )
+                t_fts_elapsed = max(1e-9, time.perf_counter() - t_fts_start)
+                fts_search_ops_per_sec = search_ops / t_fts_elapsed
+
+                # 4. Online SQLite backup checkpoint latency
+                t_cp_start = time.perf_counter()
+                bench_store.create_checkpoint("bench-cp", label="Benchmark snapshot")
+                checkpoint_ms = max(0.01, (time.perf_counter() - t_cp_start) * 1000.0)
+            finally:
+                bench_store.close()
+                with _DB_LOCKS_GUARD:
+                    _DB_WRITE_LOCKS.pop(bench_db_key, None)
+
+        total_elapsed_ms = max(0.01, (time.perf_counter() - t_total_start) * 1000.0)
+        return {
+            "ok": True,
+            "message_count": n,
+            "reader_threads": r,
+            "fts5_enabled": fts5_flag,
+            "write_msgs_per_sec": round(write_msgs_per_sec, 1),
+            "write_p50_ms": round(write_p50_ms, 3),
+            "write_p95_ms": round(write_p95_ms, 3),
+            "point_read_ops_per_sec": round(point_read_ops_per_sec, 1),
+            "fts_search_ops_per_sec": round(fts_search_ops_per_sec, 1),
+            "checkpoint_ms": round(checkpoint_ms, 2),
+            "total_elapsed_ms": round(total_elapsed_ms, 2),
+        }

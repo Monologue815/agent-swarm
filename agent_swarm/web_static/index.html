@@ -15,7 +15,7 @@
         <div class="brand-mark" title="Agent Swarm Observability & Control">
           <span class="brand-glyph"></span>
           <span class="brand-label">SWARM</span>
-          <span class="version-pill" id="versionPill">v1.3.0</span>
+          <span class="version-pill" id="versionPill">v1.4.0</span>
         </div>
 
         <div class="title-group" id="titleGroup">
@@ -420,6 +420,29 @@
           </div>
 
           <div class="diff-section-box">
+            <div class="diff-section-title">SQLITE WAL THROUGHPUT BENCHMARK</div>
+            <div class="maintenance-box">
+              <p class="maintenance-note">Run an isolated disposable SQLite WAL + FTS5 + online backup micro-benchmark (zero pollution of live board or registry):</p>
+              <div class="benchmark-controls-row">
+                <select id="benchmarkMessagesSelect" class="topic-input mono benchmark-select" title="Benchmark message count">
+                  <option value="100">100 msgs</option>
+                  <option value="200" selected>200 msgs</option>
+                  <option value="500">500 msgs</option>
+                </select>
+                <select id="benchmarkReadersSelect" class="topic-input mono benchmark-select" title="Concurrent reader threads">
+                  <option value="2">2 readers</option>
+                  <option value="4" selected>4 readers</option>
+                  <option value="8">8 readers</option>
+                </select>
+                <button type="button" class="btn btn-xs btn-primary" id="runBenchmarkBtn">
+                  Run WAL Throughput Benchmark
+                </button>
+              </div>
+              <div class="benchmark-results-grid hidden" id="benchmarkResultsGrid"></div>
+            </div>
+          </div>
+
+          <div class="diff-section-box">
             <div class="diff-section-title">SHAREABLE RUN REPORTS</div>
             <div class="maintenance-box">
               <p class="maintenance-note">Export a standalone, zero-dependency snapshot of this swarm run (plan, DAG, telemetry &amp; full transcript):</p>
@@ -615,6 +638,7 @@
             <option value="codex">codex</option>
             <option value="claude">claude</option>
             <option value="gemini">gemini</option>
+            <option value="opencode">opencode</option>
             <option value="python">python</option>
             <option value="command">command</option>
             <option value="mock">mock</option>
@@ -789,6 +813,7 @@
               <option value="codex">codex</option>
               <option value="claude">claude</option>
               <option value="gemini">gemini</option>
+              <option value="opencode">opencode</option>
               <option value="python">python (in-process callable)</option>
               <option value="command">command</option>
               <option value="mock">mock (offline test)</option>
@@ -802,6 +827,7 @@
               <option value="claude">claude</option>
               <option value="codex">codex</option>
               <option value="gemini">gemini</option>
+              <option value="opencode">opencode</option>
               <option value="python">python (in-process callable)</option>
               <option value="command">command</option>
               <option value="mock">mock (offline test)</option>
@@ -938,6 +964,28 @@
               <button type="button" class="btn btn-xs btn-subtle" id="copyCodexHttpTomlBtn">Copy Codex config.toml</button>
               <button type="button" class="btn btn-xs btn-subtle" id="openAuthTokenModalBtn">Set Bearer Token</button>
             </div>
+          </div>
+        </div>
+
+        <div class="diff-section-box">
+          <div class="diff-section-title">6-CLIENT HTTP MCP CONFIG SNIPPETS</div>
+          <div class="hub-mcp-box">
+            <div class="hub-client-tabs" id="hubClientTabs" role="tablist" aria-label="Select MCP client">
+              <button type="button" class="hub-client-pill active" data-hub-client="codex" role="tab">Codex</button>
+              <button type="button" class="hub-client-pill" data-hub-client="claude" role="tab">Claude Code</button>
+              <button type="button" class="hub-client-pill" data-hub-client="gemini" role="tab">Gemini CLI</button>
+              <button type="button" class="hub-client-pill" data-hub-client="cursor" role="tab">Cursor</button>
+              <button type="button" class="hub-client-pill" data-hub-client="windsurf" role="tab">Windsurf</button>
+              <button type="button" class="hub-client-pill" data-hub-client="opencode" role="tab">OpenCode</button>
+            </div>
+            <div class="hub-client-meta-row">
+              <span class="doctor-check-detail" id="hubClientConfigPath">~/.codex/config.toml</span>
+              <div class="inspector-actions">
+                <button type="button" class="btn btn-xs btn-subtle" id="copyHubInstallCmdBtn">Copy CLI Install Cmd</button>
+                <button type="button" class="btn btn-xs btn-primary" id="copyHubClientSnippetBtn">Copy Client Config</button>
+              </div>
+            </div>
+            <pre class="hub-sdk-pre" id="hubClientSnippetPre"></pre>
           </div>
         </div>
 

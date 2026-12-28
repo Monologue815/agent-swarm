@@ -1085,6 +1085,54 @@ Keep 100% Python 3.9 compatibility."""
         self.assertTrue(self.store.delete_hook("wild-cmd"))
         self.assertFalse(self.store.delete_hook("wild-cmd"))
 
+    def test_v140_opencode_driver_validation_and_micro_benchmark(self) -> None:
+        # 1. driver = "opencode" validation and swarm.toml round-trip
+        toml_oc = (
+            'title = "OpenCode Swarm"\n\n'
+            "[[workers]]\n"
+            'name = "oc-author"\n'
+            'driver = "opencode"\n'
+            'model = "anthropic/claude-sonnet-4-5"\n'
+            'workspace = "worktree"\n'
+            'brief = "Implement slice with OpenCode"\n'
+        )
+        cfg = parse_swarm_config_text(toml_oc)
+        self.assertEqual(cfg["workers"][0]["driver"], "opencode")
+        dumped = dump_swarm_config_toml(cfg)
+        cfg2 = parse_swarm_config_text(dumped)
+        self.assertEqual(cfg2["workers"][0]["driver"], "opencode")
+        self.assertEqual(cfg2["workers"][0]["model"], "anthropic/claude-sonnet-4-5")
+
+        # 2. SwarmStore.run_micro_benchmark isolated execution (zero live DB or registry pollution)
+        self.store.post_message("coordinator", "Live board seed before micro-benchmark")
+        head_before = self.store.head_seq()
+        bench_reg = Path(self.tmpdir.name) / "bench_isolated_registry.json"
+        old_reg = os.environ.get("SWARM_REGISTRY")
+        try:
+            os.environ["SWARM_REGISTRY"] = str(bench_reg)
+            res = self.store.run_micro_benchmark(message_count=60, reader_threads=2)
+        finally:
+            if old_reg is None:
+                os.environ.pop("SWARM_REGISTRY", None)
+            else:
+                os.environ["SWARM_REGISTRY"] = old_reg
+
+        self.assertTrue(res["ok"], f"run_micro_benchmark failed: {res}")
+        self.assertEqual(res["message_count"], 60)
+        self.assertEqual(res["reader_threads"], 2)
+        self.assertIsInstance(res["fts5_enabled"], bool)
+        self.assertGreater(res["write_msgs_per_sec"], 0.0)
+        self.assertGreaterEqual(res["write_p50_ms"], 0.0)
+        self.assertGreaterEqual(res["write_p95_ms"], res["write_p50_ms"])
+        self.assertGreater(res["point_read_ops_per_sec"], 0.0)
+        self.assertGreater(res["fts_search_ops_per_sec"], 0.0)
+        self.assertGreaterEqual(res["checkpoint_ms"], 0.0)
+        self.assertGreater(res["total_elapsed_ms"], 0.0)
+
+        # Live DB head_seq and isolated registry must remain untouched
+        self.assertEqual(self.store.head_seq(), head_before)
+        self.assertEqual(list_registered_swarms(registry_path=bench_reg), [])
+
 
 if __name__ == "__main__":
     unittest.main()

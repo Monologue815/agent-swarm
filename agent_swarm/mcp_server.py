@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {

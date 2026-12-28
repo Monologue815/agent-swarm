@@ -920,6 +920,21 @@ class SwarmClient:
     def doctor(self, repair: bool = False) -> Dict[str, Any]:
         return self.call_tool("swarm", {"action": "doctor", "repair": bool(repair)})
 
+    def benchmark(
+        self,
+        *,
+        message_count: int = 200,
+        reader_threads: int = 4,
+    ) -> Dict[str, Any]:
+        return self.call_tool(
+            "swarm",
+            {
+                "action": "benchmark",
+                "message_count": int(message_count),
+                "reader_threads": int(reader_threads),
+            },
+        )
+
     def export_report(
         self,
         fmt: str = "markdown",

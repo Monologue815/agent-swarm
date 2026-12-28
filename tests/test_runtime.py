@@ -1198,6 +1198,111 @@ class TestAdaptersAndRunner(unittest.TestCase):
         self.assertGreaterEqual(len(db_delivs), 3)
         self.assertTrue(all(d["ok"] for d in db_delivs))
 
+    def test_v140_opencode_adapter_and_doctor_client_integrations(self) -> None:
+        from agent_swarm.adapters import OpenCodeAdapter
+
+        adapter = get_adapter("opencode")
+        self.assertIsInstance(adapter, OpenCodeAdapter)
+        self.assertEqual(adapter.driver_name, "opencode")
+        self.assertIn("opencode", list_available_drivers())
+
+        # 1. Command construction for initial turn vs --session resume turn
+        m_init = self.store.add_member(
+            "oc-worker",
+            brief="Initial OpenCode brief",
+            mode="spawn",
+            driver="opencode",
+            model="anthropic/claude-sonnet-4-5",
+            workspace_path=str(self.root),
+        )
+        cmd_init = adapter.build_command(m_init, "Solve task 1", str(self.root))
+        self.assertIn("run", cmd_init)
+        self.assertIn("--format", cmd_init)
+        self.assertIn("json", cmd_init)
+        self.assertIn("-m", cmd_init)
+        self.assertIn("anthropic/claude-sonnet-4-5", cmd_init)
+        self.assertNotIn("--session", cmd_init)
+        self.assertEqual(cmd_init[-1], "Solve task 1")
+
+        m_res = self.store.update_member("oc-worker", session_id="ses_oc_777")
+        cmd_res = adapter.build_command(m_res, "Continue task 1", str(self.root))
+        self.assertIn("--session", cmd_res)
+        sess_idx = cmd_res.index("--session")
+        self.assertEqual(cmd_res[sess_idx + 1], "ses_oc_777")
+
+        # 2. Fake opencode CLI execution: JSONL sessionID + text extraction, --session resume, and 429 quota detection
+        fake_oc = self._make_fake_cli(
+            "fake_opencode.py",
+            textwrap.dedent(
+                """\
+                import json, sys
+                argv = sys.argv[1:]
+                prompt = argv[-1] if argv else ""
+                if "TRIGGER_429" in prompt:
+                    sys.stderr.write("Error 429: rate limit exceeded for opencode model\\n")
+                    sys.exit(1)
+                sid = "ses_new_101"
+                if "--session" in argv:
+                    sid = argv[argv.index("--session") + 1]
+                sys.stdout.write(json.dumps({"type": "step_start", "sessionID": sid}) + "\\n")
+                sys.stdout.write(json.dumps({
+                    "type": "text",
+                    "sessionID": sid,
+                    "part": {"type": "text", "text": f"@coordinator [done] opencode_ok session={sid}"}
+                }) + "\\n")
+                """
+            ),
+        )
+        old_oc = os.environ.get("SWARM_OPENCODE_CMD")
+        try:
+            os.environ["SWARM_OPENCODE_CMD"] = str(fake_oc)
+            m_fresh = self.store.update_member("oc-worker", session_id=None)
+            unread = self.store.get_unread_for_worker("oc-worker")
+            res1 = adapter.execute(m_fresh, unread, str(self.root), str(self.db_path))
+            self.assertTrue(res1.ok, f"OpenCode initial turn failed: {res1}")
+            self.assertEqual(res1.session_id, "ses_new_101")
+            self.assertIn("session=ses_new_101", res1.output_text)
+
+            m_with_sid = self.store.update_member("oc-worker", session_id="ses_resumed_202")
+            res2 = adapter.execute(m_with_sid, unread, str(self.root), str(self.db_path))
+            self.assertTrue(res2.ok)
+            self.assertEqual(res2.session_id, "ses_resumed_202")
+            self.assertIn("session=ses_resumed_202", res2.output_text)
+
+            quota_msg = self.store.post_message("coordinator", "@oc-worker TRIGGER_429 please")
+            res_q = adapter.execute(m_with_sid, [quota_msg], str(self.root), str(self.db_path))
+            self.assertFalse(res_q.ok)
+            self.assertTrue(res_q.quota_exhausted, f"Expected quota_exhausted=True on 429: {res_q}")
+        finally:
+            if old_oc is None:
+                os.environ.pop("SWARM_OPENCODE_CMD", None)
+            else:
+                os.environ["SWARM_OPENCODE_CMD"] = old_oc
+
+        # 3. run_environment_diagnostics client_integrations probe
+        oc_home = self.root / "oc_doctor_home"
+        oc_home.mkdir()
+        diag_empty = run_environment_diagnostics(self.store, repo_root=self.root, home_dir=oc_home)
+        self.assertIn("client_integrations", diag_empty)
+        ci_empty = diag_empty["client_integrations"]
+        for client_key in ("claude", "gemini", "cursor", "windsurf", "opencode"):
+            self.assertIn(client_key, ci_empty)
+            self.assertFalse(ci_empty[client_key])
+
+        (oc_home / ".config" / "opencode").mkdir(parents=True)
+        (oc_home / ".config" / "opencode" / "opencode.json").write_text(
+            '{"mcp": {"agent-swarm": {"type": "local", "enabled": true}}}\n',
+            encoding="utf-8",
+        )
+        (oc_home / ".gemini").mkdir(parents=True)
+        (oc_home / ".gemini" / "settings.json").write_text(
+            '{"mcpServers": {"agent-swarm": {"command": "agent-swarm"}}}\n',
+            encoding="utf-8",
+        )
+        diag_configured = run_environment_diagnostics(self.store, repo_root=self.root, home_dir=oc_home)
+        self.assertTrue(diag_configured["client_integrations"]["opencode"])
+        self.assertTrue(diag_configured["client_integrations"]["gemini"])
+
 
 if __name__ == "__main__":
     unittest.main()

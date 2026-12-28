@@ -355,6 +355,68 @@ class TestSwarmPythonSDKAndCallableDriver(unittest.TestCase):
             rm_res = client.delete_hook("sdk-hook")
             self.assertTrue(rm_res.get("deleted", True))
 
+    def test_v140_sdk_benchmark_and_standalone_bench_script(self) -> None:
+        import json
+
+        db_path = self.root / "sdk_bench" / ".swarm" / "swarm.db"
+        ws_dir = self.root / "sdk_bench_ws"
+        ws_dir.mkdir()
+
+        with SwarmClient(
+            db_path=db_path,
+            repo_root=ws_dir,
+            agent_name="coordinator",
+            auto_daemon=False,
+            auto_web=False,
+        ) as client:
+            res = client.benchmark(message_count=50, reader_threads=2)
+            self.assertTrue(res["ok"], f"SwarmClient.benchmark failed: {res}")
+            self.assertEqual(res["message_count"], 50)
+            self.assertGreater(res["write_msgs_per_sec"], 0.0)
+            self.assertGreater(res["point_read_ops_per_sec"], 0.0)
+            self.assertGreater(res["fts_search_ops_per_sec"], 0.0)
+            self.assertGreaterEqual(res["checkpoint_ms"], 0.0)
+
+        bench_script = REPO_ROOT / "benchmarks" / "bench_swarm.py"
+        self.assertTrue(bench_script.is_file(), "benchmarks/bench_swarm.py is missing")
+
+        env = os.environ.copy()
+        isolated_reg = self.root / "bench_script_registry.json"
+        env["SWARM_REGISTRY"] = str(isolated_reg)
+
+        proc_human = subprocess.run(
+            [sys.executable, "-W", "error::ResourceWarning", str(bench_script), "--messages", "80"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc_human.returncode,
+            0,
+            f"benchmarks/bench_swarm.py failed:\nSTDOUT:\n{proc_human.stdout}\nSTDERR:\n{proc_human.stderr}",
+        )
+        self.assertTrue(proc_human.stdout.strip())
+        self.assertNotIn("Traceback (most recent call last)", proc_human.stderr)
+
+        proc_json = subprocess.run(
+            [sys.executable, "-W", "error::ResourceWarning", str(bench_script), "--messages", "60", "--json"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc_json.returncode,
+            0,
+            f"benchmarks/bench_swarm.py --json failed:\nSTDOUT:\n{proc_json.stdout}\nSTDERR:\n{proc_json.stderr}",
+        )
+        parsed = json.loads(proc_json.stdout)
+        self.assertIsInstance(parsed, dict)
+        self.assertTrue(parsed.get("ok", True))
+
 
 if __name__ == "__main__":
     unittest.main()

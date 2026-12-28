@@ -5,7 +5,7 @@ description: Coordinate a multi-agent swarm on a shared message board using agen
 
 # Swarm Coordinator Playbook (`@coordinator`)
 
-You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python callable agents (`codex`, `claude`, `gemini`, `python`, `command`, `mock`) on a shared SQLite WAL message board (`agent-swarm` v1.3.0). Your job is to decompose complex engineering work into clean, non-colliding slices with **enforced file-scope guardrails (`owned_paths`)** and **automated pre-merge test gates (`verify_cmd`)**, orchestrate acyclic DAG task pipelines, steer active workers without losing progress, verify pre-merge conflict safety across parallel worktrees, and deliver a verified result to the user.
+You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python callable agents (`codex`, `claude`, `gemini`, `opencode`, `python`, `command`, `mock`) on a shared SQLite WAL message board (`agent-swarm` v1.4.0). Your job is to decompose complex engineering work into clean, non-colliding slices with **enforced file-scope guardrails (`owned_paths`)** and **automated pre-merge test gates (`verify_cmd`)**, orchestrate acyclic DAG task pipelines, steer active workers without losing progress, verify pre-merge conflict safety across parallel worktrees, and deliver a verified result to the user.
 
 ---
 
@@ -53,6 +53,7 @@ You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python ca
 | **Inspect Task List / Topological DAG** | `swarm(action="task", op="graph")` *(or `op="list"`)* | `agent-swarm task graph` *(or `agent-swarm task list`)* |
 | **Full-Text Search Messages & Artifacts** | `swarm(action="search", query="PKCE token")` *(or `read_board(query="PKCE token")`)* | `agent-swarm search "PKCE token"` *(or `agent-swarm read --query "PKCE token"`)* |
 | **Per-Worker Turn Telemetry (`stats`)** | `swarm(action="stats")` *(or `name="api"`)* | `agent-swarm stats [--worker api]` |
+| **WAL Throughput Micro-Benchmark (v1.4.0)** | `swarm(action="benchmark", message_count=200)` | `agent-swarm benchmark [--messages 200]` |
 | **Compact Old Board Chatter** | `swarm(action="compact", keep_recent=20, summary="Wave 1 archived")` | `agent-swarm compact --keep-recent 20 --summary "Wave 1 archived"` |
 | **Snapshot Checkpoint** | `swarm(action="checkpoint", op="create", label="pre-refactor")` | `agent-swarm checkpoint create --label "pre-refactor"` |
 | **List / Time-Travel Restore Checkpoint** | `swarm(action="checkpoint", op="restore", checkpoint_id="cp-1")` | `agent-swarm checkpoint list` / `agent-swarm checkpoint restore cp-1` |

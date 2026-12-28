@@ -1,6 +1,8 @@
 # Contributing to Agent Swarm (`agent-swarm`)
 
-Thank you for contributing to **`agent-swarm`**! Our mission is to make native-grade multi-agent coordination accessible to **any** coding agent (`OpenAI Codex App`, `Codex CLI`, `Claude Code`, `Gemini CLI`, `Cursor`, and custom terminal agents) with **zero third-party runtime dependencies**.
+Thank you for contributing to **`agent-swarm`**! Our mission is to make native-grade multi-agent coordination accessible to **any** coding agent (`OpenAI Codex App`, `Codex CLI`, `Claude Code`, `Gemini CLI`, `Cursor`, `Windsurf`, `OpenCode`, and custom terminal/Python agents) with **zero third-party runtime dependencies**.
+
+> For a deep dive into the SQLite WAL concurrency engine, 2-pass causal-wave runner, two-gate worktree merge protocol, and security model, read **[`ARCHITECTURE.md`](ARCHITECTURE.md)**.
 
 ---
 
@@ -29,7 +31,7 @@ Thank you for contributing to **`agent-swarm`**! Our mission is to make native-g
 | `agent_swarm/protocol.py` | Data records (`MemberRecord`, `MessageRecord`, `ChannelRecord`, `TaskRecord`), `@mention` & `Screenshot:` parsers, `owned_paths` glob engine, `swarm.toml` parser/serializer, and multi-swarm registry helpers. |
 | `agent_swarm/store.py` | Thread-safe SQLite WAL store (messages, FTS5 search, channels, roster cursors, Task DAG, guardrail policies, HMAC Bearer tokens, telemetry, compaction, warm fork/handoff digests). |
 | `agent_swarm/workspaces.py` | Git `inherit` / `worktree` / `branch` isolation, non-destructive 3-way `check_merge` conflict simulator, `inspect_workspace` unified diffs, and two-gate (`owned_paths` + `verify_cmd`) `merge_workspace`. |
-| `agent_swarm/adapters.py` | Pluggable CLI worker drivers (`codex`, `claude`, `gemini`, `command`, `mock`), GUI-safe `PATH` & `/Applications/Codex.app` discovery, prompt builder, and live stdout/stderr turn log teeing. |
+| `agent_swarm/adapters.py` | Pluggable CLI & in-process worker drivers (`codex`, `claude`, `gemini`, `opencode`, `python`, `command`, `mock`), GUI-safe `PATH` & `/Applications/Codex.app` discovery, prompt builder, and live stdout/stderr turn log teeing. |
 | `agent_swarm/runner.py` | Atomic causal-wave `SwarmRunner`, DAG auto-dispatcher, `SIGINT` soft-interrupt/steer, automatic 429 quota failover, `CoordinatorSupervisor`, `doctor` diagnostics, and HTML/Markdown/JSON report exporter. |
 | `agent_swarm/tui.py` | Zero-dependency interactive `curses` terminal dashboard and `render_tui_snapshot` box-drawn renderer. |
 | `agent_swarm/sdk.py` | High-level `SwarmClient` & `SwarmRPCError` Python SDK supporting both local SQLite + embedded `SwarmRunner` and remote Streamable HTTP `/mcp`. |
@@ -39,6 +41,7 @@ Thank you for contributing to **`agent-swarm`**! Our mission is to make native-g
 | `agent_swarm/web_server.py` & `web_static/` | ThreadingHTTPServer + SSE + Streamable HTTP `/mcp` + Bearer auth guard + vanilla JS/CSS single-page dashboard. |
 | `skills/` | Operational `SKILL.md` playbooks for Coordinators and Workers plus `skills/codex/AGENTS.md`. |
 | `examples/` | Self-contained runnable showcases (`demo_swarm.py`, `dag_pipeline_demo.py`, `sdk_quickstart.py`) and `cookbook_codex_claude.toml`. |
+| `benchmarks/` | Isolated SQLite WAL + 4-worker parallel Task DAG throughput benchmark (`bench_swarm.py`). |
 | `tests/` | Standard-library `unittest` suite (`test_store`, `test_runtime`, `test_mcp_and_cli`, `test_web`, `test_e2e_swarm`, `test_stress`, `test_sdk`). |
 
 ---
@@ -51,10 +54,11 @@ No virtual environment or `pip install` is required:
 # 1. Run the complete test suite with ResourceWarnings promoted to hard errors
 /usr/bin/python3 -W error::ResourceWarning -m unittest discover -s tests -v
 
-# 2. Run all three end-to-end showcase scripts
+# 2. Run all three end-to-end showcase scripts & the WAL/DAG benchmark suite
 /usr/bin/python3 -W error::ResourceWarning examples/demo_swarm.py
 /usr/bin/python3 -W error::ResourceWarning examples/dag_pipeline_demo.py
 /usr/bin/python3 -W error::ResourceWarning examples/sdk_quickstart.py
+/usr/bin/python3 -W error::ResourceWarning benchmarks/bench_swarm.py --messages 100
 
 # 3. Validate the declarative heterogeneous cookbook config
 ./bin/agent-swarm config validate --file examples/cookbook_codex_claude.toml

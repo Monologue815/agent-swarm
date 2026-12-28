@@ -1061,6 +1061,110 @@ class TestCLISubcommands(unittest.TestCase):
         r_rm = self._run_cli("hook", "delete", "cli-hook1")
         self.assertEqual(r_rm.returncode, 0, f"hook delete failed: {r_rm.stderr}\n{r_rm.stdout}")
 
+    def test_v140_seven_target_installers_and_benchmark_cli(self) -> None:
+        from agent_swarm import __version__
+
+        self.assertEqual(__version__, "1.4.0")
+        r_ver = self._run_cli("--version")
+        self.assertEqual(r_ver.returncode, 0)
+        self.assertIn("1.4.0", r_ver.stdout + r_ver.stderr)
+
+        reg_file = self.root / "v140_registry.json"
+        env_reg = {"SWARM_REGISTRY": str(reg_file)}
+
+        # 1. User-scope stdio installers for gemini, windsurf, and opencode (with GUI-safe PATH & skills)
+        r_gem = self._run_cli("install", "gemini", "--write", env_overrides=env_reg)
+        self.assertEqual(r_gem.returncode, 0, f"install gemini --write failed: {r_gem.stderr}\n{r_gem.stdout}")
+        gem_cfg_path = self.fake_home / ".gemini" / "settings.json"
+        self.assertTrue(gem_cfg_path.is_file())
+        gem_cfg = json.loads(gem_cfg_path.read_text(encoding="utf-8"))
+        gem_entry = gem_cfg["mcpServers"]["agent-swarm"]
+        self.assertIn("/opt/homebrew/bin", gem_entry["env"]["PATH"])
+        self.assertEqual(gem_entry["env"]["PYTHONUNBUFFERED"], "1")
+        self.assertTrue((self.fake_home / ".gemini" / "skills" / "swarm" / "SKILL.md").is_file())
+        self.assertTrue((self.fake_home / ".gemini" / "skills" / "swarm-worker" / "SKILL.md").is_file())
+
+        r_ws = self._run_cli("install", "windsurf", "--write", env_overrides=env_reg)
+        self.assertEqual(r_ws.returncode, 0, f"install windsurf --write failed: {r_ws.stderr}\n{r_ws.stdout}")
+        ws_cfg_path = self.fake_home / ".codeium" / "windsurf" / "mcp_config.json"
+        self.assertTrue(ws_cfg_path.is_file())
+        ws_cfg = json.loads(ws_cfg_path.read_text(encoding="utf-8"))
+        ws_entry = ws_cfg["mcpServers"]["agent-swarm"]
+        self.assertIn("/opt/homebrew/bin", ws_entry["env"]["PATH"])
+
+        r_oc = self._run_cli("install", "opencode", "--write", env_overrides=env_reg)
+        self.assertEqual(r_oc.returncode, 0, f"install opencode --write failed: {r_oc.stderr}\n{r_oc.stdout}")
+        oc_cfg_path = self.fake_home / ".config" / "opencode" / "opencode.json"
+        self.assertTrue(oc_cfg_path.is_file())
+        oc_cfg = json.loads(oc_cfg_path.read_text(encoding="utf-8"))
+        oc_entry = oc_cfg["mcp"]["agent-swarm"]
+        self.assertEqual(oc_entry["type"], "local")
+        self.assertTrue(oc_entry["enabled"])
+        self.assertIsInstance(oc_entry["command"], list)
+        self.assertIn("/opt/homebrew/bin", oc_entry["environment"]["PATH"])
+        self.assertTrue((self.fake_home / ".agents" / "skills" / "swarm" / "SKILL.md").is_file())
+
+        # 2. Project-scope --http-url installers for opencode, gemini, and windsurf
+        http_endpoint = "http://127.0.0.1:8765/mcp"
+        r_oc_http = self._run_cli(
+            "install",
+            "opencode",
+            "--scope",
+            "project",
+            "--http-url",
+            http_endpoint,
+            "--write",
+            env_overrides=env_reg,
+        )
+        self.assertEqual(r_oc_http.returncode, 0, f"install opencode --http-url failed: {r_oc_http.stderr}\n{r_oc_http.stdout}")
+        proj_oc = json.loads((self.root / "opencode.json").read_text(encoding="utf-8"))
+        self.assertEqual(proj_oc["mcp"]["agent-swarm"]["type"], "remote")
+        self.assertEqual(proj_oc["mcp"]["agent-swarm"]["url"], http_endpoint)
+        self.assertTrue(proj_oc["mcp"]["agent-swarm"]["enabled"])
+
+        r_gem_http = self._run_cli(
+            "install",
+            "gemini",
+            "--scope",
+            "project",
+            "--http-url",
+            http_endpoint,
+            "--write",
+            env_overrides=env_reg,
+        )
+        self.assertEqual(r_gem_http.returncode, 0, f"install gemini --http-url failed: {r_gem_http.stderr}\n{r_gem_http.stdout}")
+        self.assertIn(http_endpoint, (self.root / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+
+        r_ws_http = self._run_cli(
+            "install",
+            "windsurf",
+            "--scope",
+            "project",
+            "--http-url",
+            http_endpoint,
+            "--write",
+            env_overrides=env_reg,
+        )
+        self.assertEqual(r_ws_http.returncode, 0, f"install windsurf --http-url failed: {r_ws_http.stderr}\n{r_ws_http.stdout}")
+        self.assertIn(http_endpoint, (self.root / ".windsurf" / "mcp.json").read_text(encoding="utf-8"))
+
+        # 3. CLI agent-swarm benchmark (human summary & JSON output)
+        self._run_cli("init", "--title", "v1.4.0 CLI Benchmark Swarm", env_overrides=env_reg)
+        r_bench = self._run_cli("benchmark", "--messages", "50", "--readers", "2", env_overrides=env_reg)
+        self.assertEqual(r_bench.returncode, 0, f"cli benchmark failed: {r_bench.stderr}\n{r_bench.stdout}")
+        self.assertTrue(r_bench.stdout.strip())
+
+        r_bench_json = self._run_cli("--json", "benchmark", "--messages", "40", "--readers", "2", env_overrides=env_reg)
+        self.assertEqual(
+            r_bench_json.returncode,
+            0,
+            f"cli --json benchmark failed: {r_bench_json.stderr}\n{r_bench_json.stdout}",
+        )
+        bench_data = json.loads(r_bench_json.stdout)
+        self.assertTrue(bench_data["ok"])
+        self.assertEqual(bench_data["message_count"], 40)
+        self.assertGreater(bench_data["write_msgs_per_sec"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -822,6 +822,26 @@ class TestSwarmWebServer(unittest.TestCase):
         self.assertEqual(del_code, 200, f"Web delete hook failed: {del_resp}")
         self.assertTrue(del_resp.get("deleted"))
 
+    def test_v140_web_benchmark_endpoints(self) -> None:
+        head_before = self.store.head_seq()
+        p_code, p_resp = self._post_json(
+            "/api/benchmark",
+            {"message_count": 40, "reader_threads": 2},
+        )
+        self.assertEqual(p_code, 200, f"POST /api/benchmark failed: {p_resp}")
+        bench_obj = p_resp.get("benchmark") if isinstance(p_resp.get("benchmark"), dict) else p_resp
+        self.assertTrue(p_resp.get("ok", True))
+        self.assertEqual(bench_obj["message_count"], 40)
+        self.assertGreater(bench_obj["write_msgs_per_sec"], 0.0)
+        self.assertGreater(bench_obj["point_read_ops_per_sec"], 0.0)
+        self.assertGreaterEqual(bench_obj["checkpoint_ms"], 0.0)
+        self.assertEqual(self.store.head_seq(), head_before)
+
+        g_code, _, raw_get = self._get("/api/benchmark")
+        self.assertEqual(g_code, 200)
+        g_data = json.loads(raw_get.decode("utf-8"))
+        self.assertTrue(g_data.get("ok", True))
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         resp = None

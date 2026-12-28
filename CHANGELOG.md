@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.4.0] - 2026-12-28
+
+### Added
+- **7-Target Cross-Agent Installer (`agent-swarm install`)**: Added first-class `--write` and `--http-url` MCP + `SKILL.md` installers for **`gemini`** (Google Gemini CLI `~/.gemini/settings.json`), **`windsurf`** (Windsurf IDE `~/.codeium/windsurf/mcp_config.json`), and **`opencode`** (OpenCode CLI `~/.config/opencode/opencode.json`) alongside **`codex`**, **`claude`**, **`cursor`**, and **`generic`**, with GUI-safe `PATH` injection across stdio targets and `client_integrations` probes in `doctor`.
+- **OpenCode Worker Driver (`driver="opencode"` / `OpenCodeAdapter`)**: Headless `opencode run --format json [--session <id>] [-m <model>]` execution, JSON/JSONL session & assistant text extraction, 429 quota auto-failover integration, and `SWARM_OPENCODE_CMD` override.
+- **SQLite WAL Throughput Micro-Benchmark Suite (`benchmark`)**: Isolated, registry-safe `SwarmStore.run_micro_benchmark`, `agent-swarm benchmark`, `SwarmClient.benchmark()`, Web `Run WAL Throughput Benchmark` button (`POST /api/benchmark`), and standalone [`benchmarks/bench_swarm.py`](benchmarks/bench_swarm.py) combining WAL write/point-read/FTS5/checkpoint benchmarks with a 4-worker parallel Diamond DAG benchmark.
+- **Systems Architecture & Security Specification ([`ARCHITECTURE.md`](ARCHITECTURE.md))**: Deep-dive specification covering the 5-plane architecture, 2-tier WAL write-contention & 2-pass causal-wave runner design, two-gate worktree merge protocol, and defense-in-depth security model.
+
+---
+
 ## [1.3.0] - 2026-12-28
 
 ### Added
@@ -112,6 +122,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Initial Release**: Zero-dependency SQLite WAL shared message board, `@mention` wakeup doorbell protocol, channels, dual-mode MCP stdio server (NDJSON + `Content-Length` framing) & `agent-swarm` CLI, headless worker spawning (`codex`, `claude`, `gemini`, `command`, `mock`), Git worktree/clone isolation, external multi-terminal `join` mode, real-time SSE Web Dashboard, and Coordinator/Worker `SKILL.md` playbooks.
 
+[1.4.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.4.0
 [1.3.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.2.0
 [1.1.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.1.0

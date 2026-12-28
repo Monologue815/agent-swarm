@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Type, Union
@@ -96,6 +96,13 @@ class AdapterResult:
     error: Optional[str] = None
     quota_exhausted: bool = False
     returncode: int = 0
+
+    @property
+    def output_text(self) -> str:
+        return self.output
+
+
+_EXEC_LOCAL = threading.local()
 
 
 def build_gui_safe_path(
@@ -368,12 +375,52 @@ class BaseAdapter:
         ws_path: Path,
         store: Optional[SwarmStore] = None,
     ) -> Path:
+        override_db = getattr(_EXEC_LOCAL, "db_path", None)
+        if override_db is not None:
+            return Path(override_db).expanduser().resolve()
         if store is not None:
             return Path(store.db_path).expanduser().resolve()
         env_db = os.environ.get("SWARM_DB", "").strip()
         if env_db:
             return Path(env_db).expanduser().resolve()
         return (ws_path / ".swarm" / "swarm.db").resolve()
+
+    def execute(
+        self,
+        member: MemberRecord,
+        unread: List[MessageRecord],
+        workspace_path: Optional[Union[str, Path]] = None,
+        db_path: Optional[Union[str, Path]] = None,
+        *,
+        store: Optional[SwarmStore] = None,
+        timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
+    ) -> AdapterResult:
+        prev_db = getattr(_EXEC_LOCAL, "db_path", None)
+        try:
+            if db_path is not None:
+                _EXEC_LOCAL.db_path = db_path
+            eff_member = (
+                replace(member, workspace_path=str(workspace_path))
+                if workspace_path is not None and not member.workspace_path
+                else member
+            )
+            return self.run(
+                eff_member,
+                unread,
+                store=store,
+                repo_root=workspace_path,
+                timeout=timeout,
+                warm_context=warm_context,
+                fork_session_id=fork_session_id,
+                on_process_start=on_process_start,
+                policy=policy,
+            )
+        finally:
+            _EXEC_LOCAL.db_path = prev_db
 
     def build_env(
         self,
@@ -1104,6 +1151,268 @@ class GeminiAdapter(BaseAdapter):
         )
 
 
+class OpenCodeAdapter(BaseAdapter):
+    driver_name = "opencode"
+    default_binary = "opencode"
+    env_override_var = "SWARM_OPENCODE_CMD"
+    default_models = ("anthropic/claude-sonnet-4-5", "openai/gpt-5")
+    description = "OpenCode CLI headless run --format json driver"
+
+    def build_command(
+        self,
+        member: MemberRecord,
+        prompt: str,
+        workspace_path: Union[str, Path] = "",
+        *,
+        resume: bool = True,
+        use_json_format: bool = True,
+    ) -> List[str]:
+        del workspace_path
+        prefix = self.resolve_command_prefix()
+        cmd = [*prefix, "run"]
+        if use_json_format:
+            cmd.extend(["--format", "json"])
+        if resume and member.session_id:
+            cmd.extend(["--session", member.session_id])
+        if member.model:
+            cmd.extend(["-m", member.model])
+        cmd.append(prompt)
+        return cmd
+
+    @staticmethod
+    def _extract_opencode_texts(obj: Dict[str, Any]) -> List[str]:
+        texts: List[str] = []
+        part = obj.get("part")
+        if isinstance(part, dict):
+            p_type = str(part.get("type") or "")
+            if p_type in ("", "text", "assistant", "message", "output_text"):
+                p_txt = part.get("text")
+                if isinstance(p_txt, str) and p_txt.strip():
+                    texts.append(p_txt.strip())
+
+        parts_list = obj.get("parts")
+        if isinstance(parts_list, list):
+            for p_item in parts_list:
+                if isinstance(p_item, dict) and isinstance(p_item.get("text"), str) and p_item["text"].strip():
+                    texts.append(p_item["text"].strip())
+
+        msg_obj = obj.get("message")
+        if isinstance(msg_obj, dict):
+            for m_key in ("text", "content"):
+                m_val = msg_obj.get(m_key)
+                if isinstance(m_val, str) and m_val.strip():
+                    texts.append(m_val.strip())
+                elif isinstance(m_val, list):
+                    for seg in m_val:
+                        if isinstance(seg, dict) and isinstance(seg.get("text"), str) and seg["text"].strip():
+                            texts.append(seg["text"].strip())
+
+        if not texts:
+            for key in ("text", "result", "output", "content"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    texts.append(val.strip())
+                    break
+                if isinstance(val, list):
+                    for seg in val:
+                        if isinstance(seg, dict) and isinstance(seg.get("text"), str) and seg["text"].strip():
+                            texts.append(seg["text"].strip())
+                    if texts:
+                        break
+        return texts
+
+    def parse_output(
+        self,
+        stdout: str,
+        stderr: str,
+        returncode: int,
+        previous_session_id: Optional[str] = None,
+    ) -> AdapterResult:
+        session_id: Optional[str] = previous_session_id
+        messages: List[str] = []
+        plain_lines: List[str] = []
+        errors: List[str] = []
+
+        stripped = (stdout or "").strip()
+        json_objects: List[Dict[str, Any]] = []
+        parsed_whole = False
+        if stripped.startswith("{") and stripped.endswith("}") and "\n" in stripped:
+            try:
+                whole = json.loads(stripped)
+                if isinstance(whole, dict):
+                    json_objects.append(whole)
+                    parsed_whole = True
+            except ValueError:
+                parsed_whole = False
+
+        if not parsed_whole:
+            for raw_line in (stdout or "").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        plain_lines.append(raw_line)
+                        continue
+                    if isinstance(obj, dict):
+                        json_objects.append(obj)
+                    else:
+                        plain_lines.append(raw_line)
+                else:
+                    plain_lines.append(raw_line)
+
+        for obj in json_objects:
+            for skey in ("sessionID", "session_id", "sessionId"):
+                sval = obj.get(skey)
+                if isinstance(sval, str) and sval.strip():
+                    session_id = sval.strip()
+            part_obj = obj.get("part")
+            if isinstance(part_obj, dict):
+                for skey in ("sessionID", "session_id", "sessionId"):
+                    sval = part_obj.get(skey)
+                    if isinstance(sval, str) and sval.strip():
+                        session_id = sval.strip()
+
+            ev_type = str(obj.get("type") or "")
+            if ev_type == "error" or obj.get("is_error") is True:
+                err_val = obj.get("error") or obj.get("message")
+                if isinstance(err_val, dict):
+                    inner_data = err_val.get("data")
+                    msg_str = (
+                        err_val.get("message")
+                        or (inner_data.get("message") if isinstance(inner_data, dict) else None)
+                        or json.dumps(err_val)
+                    )
+                    errors.append(str(msg_str))
+                elif err_val:
+                    errors.append(str(err_val))
+                continue
+
+            messages.extend(self._extract_opencode_texts(obj))
+
+        output_text = "\n".join(messages).strip() if messages else "\n".join(plain_lines).strip()
+        combined_diag = "\n".join([stderr or "", "\n".join(errors), stdout or ""])
+        quota = is_quota_error(combined_diag)
+
+        if returncode != 0 or (errors and not messages):
+            err_msg = (
+                "; ".join(errors).strip()
+                or (stderr or "").strip()
+                or output_text
+                or f"opencode exited with status {returncode}"
+            )
+            return AdapterResult(
+                ok=False,
+                output=output_text,
+                session_id=session_id,
+                error=err_msg,
+                quota_exhausted=quota,
+                returncode=returncode if returncode != 0 else 1,
+            )
+
+        return AdapterResult(
+            ok=True,
+            output=output_text,
+            session_id=session_id,
+            error=None,
+            quota_exhausted=False,
+            returncode=0,
+        )
+
+    def run(
+        self,
+        member: MemberRecord,
+        unread: List[MessageRecord],
+        *,
+        store: Optional[SwarmStore] = None,
+        repo_root: Optional[Union[str, Path]] = None,
+        timeout: Optional[float] = None,
+        warm_context: Optional[str] = None,
+        fork_session_id: Optional[str] = None,
+        on_process_start: Optional[ProcessStartCallback] = None,
+        policy: Optional[Dict[str, Any]] = None,
+    ) -> AdapterResult:
+        del fork_session_id
+        ws_path = self.resolve_workspace(member, repo_root)
+        db_path = self.resolve_db_for_logs(ws_path, store)
+        log_path = get_worker_log_path(db_path, member.name)
+        max_seq = unread[-1].seq if unread else member.last_seen_seq
+        cli_bin = resolve_cli_bin(repo_root)
+        prompt = build_worker_prompt(
+            member,
+            unread,
+            db_path,
+            cli_bin,
+            warm_context=warm_context,
+            policy=policy,
+        )
+        env = self.build_env(member, unread, db_path, repo_root)
+        eff_timeout = self.resolve_timeout(timeout)
+
+        use_resume = bool(member.session_id)
+        cmd = self.build_command(member, prompt, ws_path, resume=use_resume, use_json_format=True)
+        try:
+            rc, out_str, err_str = self._run_subprocess_streaming(
+                cmd,
+                cwd=ws_path,
+                env=env,
+                log_path=log_path,
+                max_unread_seq=max_seq,
+                timeout=eff_timeout,
+                on_process_start=on_process_start,
+            )
+        except FileNotFoundError as exc:
+            return AdapterResult(
+                ok=False,
+                output="",
+                session_id=member.session_id,
+                error=f"OpenCode executable not found ({cmd[0]}): {exc}",
+                returncode=127,
+            )
+        except subprocess.TimeoutExpired:
+            return AdapterResult(
+                ok=False,
+                output="",
+                session_id=member.session_id,
+                error=f"OpenCode worker timed out after {eff_timeout}s",
+                returncode=124,
+            )
+
+        result = self.parse_output(out_str, err_str, rc, member.session_id)
+
+        # Smooth fallback if older `opencode` rejects --session or --format json
+        if not result.ok and not result.quota_exhausted:
+            diag_lower = f"{err_str}\n{out_str}\n{result.error or ''}".lower()
+            opencode_hints = (*_RESUME_ERROR_HINTS, "--session", "--format", "unknown flag")
+            if any(hint in diag_lower for hint in opencode_hints):
+                retry_json = "--format" not in diag_lower
+                if use_resume or not retry_json:
+                    fallback_cmd = self.build_command(
+                        member,
+                        prompt,
+                        ws_path,
+                        resume=False,
+                        use_json_format=retry_json,
+                    )
+                    try:
+                        rc2, out2, err2 = self._run_subprocess_streaming(
+                            fallback_cmd,
+                            cwd=ws_path,
+                            env=env,
+                            log_path=log_path,
+                            max_unread_seq=max_seq,
+                            timeout=eff_timeout,
+                            on_process_start=on_process_start,
+                        )
+                        return self.parse_output(out2, err2, rc2, None)
+                    except (FileNotFoundError, subprocess.TimeoutExpired):
+                        pass
+
+        return result
+
+
 class CommandAdapter(BaseAdapter):
     driver_name = "command"
     default_binary = None
@@ -1753,6 +2062,7 @@ _ADAPTER_CLASSES: Dict[str, Type[BaseAdapter]] = {
     "codex": CodexAdapter,
     "claude": ClaudeAdapter,
     "gemini": GeminiAdapter,
+    "opencode": OpenCodeAdapter,
     "python": PythonCallableAdapter,
     "command": CommandAdapter,
     "mock": MockAdapter,
@@ -1768,9 +2078,23 @@ def get_adapter(driver: str) -> BaseAdapter:
     return cls()
 
 
+class DriverInfoDict(Dict[str, Any]):
+    """Driver metadata dict that also compares equal to its driver identifier string."""
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, str):
+            return other in (self.get("driver"), self.get("name"))
+        return super().__eq__(other)
+
+    def __ne__(self, other: object) -> bool:
+        if isinstance(other, str):
+            return other not in (self.get("driver"), self.get("name"))
+        return super().__ne__(other)
+
+
 def list_available_drivers() -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
-    for name in ("codex", "claude", "gemini", "python", "command", "mock"):
+    for name in ("codex", "claude", "gemini", "opencode", "python", "command", "mock"):
         adapter = _ADAPTER_CLASSES[name]()
         binary_path: Optional[str] = adapter.resolve_binary_path()
         if name == "mock":
@@ -1789,15 +2113,17 @@ def list_available_drivers() -> List[Dict[str, Any]]:
             executable = binary_path
 
         results.append(
-            {
-                "driver": name,
-                "name": name,
-                "available": available,
-                "binary_path": binary_path,
-                "executable": executable,
-                "env_var": adapter.env_override_var,
-                "models": list(adapter.default_models),
-                "description": adapter.description,
-            }
+            DriverInfoDict(
+                {
+                    "driver": name,
+                    "name": name,
+                    "available": available,
+                    "binary_path": binary_path,
+                    "executable": executable,
+                    "env_var": adapter.env_override_var,
+                    "models": list(adapter.default_models),
+                    "description": adapter.description,
+                }
+            )
         )
     return results

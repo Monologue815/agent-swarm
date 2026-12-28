@@ -26,7 +26,7 @@
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
   const state = {
-    version: "1.3.0",
+    version: "1.4.0",
     title: "Untitled Swarm",
     dbPath: "",
     headSeq: 0,
@@ -37,6 +37,8 @@
     timelineCount: 0,
     totalTurns: 0,
     telemetry: null,
+    benchmarkResult: null,
+    benchmarkRunning: false,
     checkpointCount: 0,
     checkpoints: [],
     confirmRestoreCp: null,
@@ -49,6 +51,7 @@
     authRequired: false,
     authToken: "",
     mcpUrl: "",
+    hubClient: "codex",
     discoveredSwarms: [],
     ftsTimer: null,
     taskCounts: {},
@@ -172,6 +175,10 @@
     statsContent: document.getElementById("statsContent"),
     statsKpiGrid: document.getElementById("statsKpiGrid"),
     statsWorkersList: document.getElementById("statsWorkersList"),
+    benchmarkMessagesSelect: document.getElementById("benchmarkMessagesSelect"),
+    benchmarkReadersSelect: document.getElementById("benchmarkReadersSelect"),
+    runBenchmarkBtn: document.getElementById("runBenchmarkBtn"),
+    benchmarkResultsGrid: document.getElementById("benchmarkResultsGrid"),
     exportHtmlBtn: document.getElementById("exportHtmlBtn"),
     exportMarkdownBtn: document.getElementById("exportMarkdownBtn"),
     exportJsonBtn: document.getElementById("exportJsonBtn"),
@@ -293,6 +300,11 @@
     copyMcpUrlBtn: document.getElementById("copyMcpUrlBtn"),
     copyCodexHttpTomlBtn: document.getElementById("copyCodexHttpTomlBtn"),
     openAuthTokenModalBtn: document.getElementById("openAuthTokenModalBtn"),
+    hubClientTabs: document.getElementById("hubClientTabs"),
+    hubClientConfigPath: document.getElementById("hubClientConfigPath"),
+    copyHubInstallCmdBtn: document.getElementById("copyHubInstallCmdBtn"),
+    copyHubClientSnippetBtn: document.getElementById("copyHubClientSnippetBtn"),
+    hubClientSnippetPre: document.getElementById("hubClientSnippetPre"),
     hubSdkSnippetPre: document.getElementById("hubSdkSnippetPre"),
     copyPythonSdkBtn: document.getElementById("copyPythonSdkBtn"),
     hubSwarmsList: document.getElementById("hubSwarmsList"),
@@ -767,6 +779,12 @@
     return `${mode}:${driver}`;
   }
 
+  function driverBadgeClass(driver) {
+    if (driver === "python") return "badge-driver-python";
+    if (driver === "opencode") return "badge-driver-opencode";
+    return "badge-driver";
+  }
+
   function statusDotClass(st) {
     if (st === "working") return "dot-working";
     if (st === "waiting") return "dot-waiting";
@@ -849,7 +867,7 @@
                 </div>
               </div>
               <div class="agent-badges">
-                <span class="meta-badge ${m.driver === "python" ? "badge-driver-python" : "badge-driver"}">${escapeHtml(driverBadge)}</span>
+                <span class="meta-badge ${driverBadgeClass(m.driver)}">${escapeHtml(driverBadge)}</span>
                 <span class="meta-badge ${isWorktree ? "badge-worktree" : ""}" title="${escapeHtml(wsTooltip)}">${escapeHtml(wsMode)}</span>
                 <span class="meta-badge" title="Last processed message seq">seq #${Number(m.last_seen_seq || 0)}</span>
                 ${m.model ? `<span class="meta-badge">${escapeHtml(m.model)}</span>` : ""}
@@ -1084,6 +1102,83 @@
           })
           .join("")
       : `<div class="doctor-check-detail">No recent turns.</div>`;
+  }
+
+  /* ---------- v1.4 Disposable SQLite WAL Throughput Benchmark ---------- */
+
+  function renderBenchmarkResults(res) {
+    if (!el.benchmarkResultsGrid) return;
+    if (!res || typeof res !== "object") {
+      el.benchmarkResultsGrid.classList.add("hidden");
+      el.benchmarkResultsGrid.innerHTML = "";
+      return;
+    }
+
+    const writeRate = Number(res.write_msgs_per_sec || 0).toFixed(1);
+    const p50 = Number(res.write_p50_ms || 0).toFixed(3);
+    const p95 = Number(res.write_p95_ms || 0).toFixed(3);
+    const pointRate = Number(res.point_read_ops_per_sec || 0).toFixed(1);
+    const ftsRate = Number(res.fts_search_ops_per_sec || 0).toFixed(1);
+    const cpMs = Number(res.checkpoint_ms || 0).toFixed(2);
+    const totalMs = Number(res.total_elapsed_ms || 0).toFixed(1);
+    const msgCount = Number(res.message_count || 0);
+    const readers = Number(res.reader_threads || 0);
+    const ftsBadge = res.fts5_enabled ? "FTS5 BM25" : "LIKE fallback";
+
+    el.benchmarkResultsGrid.classList.remove("hidden");
+    el.benchmarkResultsGrid.innerHTML = `
+      <div class="benchmark-metric-card">
+        <span class="benchmark-metric-label">Write msgs/sec</span>
+        <span class="benchmark-metric-val">${escapeHtml(writeRate)} /s</span>
+      </div>
+      <div class="benchmark-metric-card">
+        <span class="benchmark-metric-label">Write p50 / p95 ms</span>
+        <span class="benchmark-metric-val">${escapeHtml(p50)} / ${escapeHtml(p95)} ms</span>
+      </div>
+      <div class="benchmark-metric-card">
+        <span class="benchmark-metric-label">Point-Reads/sec</span>
+        <span class="benchmark-metric-val">${escapeHtml(pointRate)} /s</span>
+      </div>
+      <div class="benchmark-metric-card">
+        <span class="benchmark-metric-label">FTS5 Searches/sec</span>
+        <span class="benchmark-metric-val">${escapeHtml(ftsRate)} /s</span>
+      </div>
+      <div class="benchmark-metric-card benchmark-metric-wide">
+        <span class="benchmark-metric-label">Online Checkpoint ms</span>
+        <span class="benchmark-metric-val">${escapeHtml(cpMs)} ms <span class="doctor-check-detail">(${msgCount} msgs · ${readers} readers · ${escapeHtml(ftsBadge)} · ${escapeHtml(totalMs)} ms total)</span></span>
+      </div>
+    `;
+  }
+
+  async function runWalBenchmark() {
+    if (state.benchmarkRunning) return;
+    state.benchmarkRunning = true;
+    const messageCount = Number((el.benchmarkMessagesSelect && el.benchmarkMessagesSelect.value) || 200);
+    const readerThreads = Number((el.benchmarkReadersSelect && el.benchmarkReadersSelect.value) || 4);
+    const origText = el.runBenchmarkBtn.textContent;
+    el.runBenchmarkBtn.disabled = true;
+    el.runBenchmarkBtn.textContent = "Benchmarking...";
+    try {
+      const res = await apiRequest("/api/benchmark", {
+        method: "POST",
+        body: {
+          message_count: messageCount,
+          reader_threads: readerThreads,
+        },
+      });
+      state.benchmarkResult = res;
+      renderBenchmarkResults(res);
+      showToast(
+        `WAL Benchmark: ${Number(res.write_msgs_per_sec || 0).toFixed(0)} writes/s · ${Number(res.point_read_ops_per_sec || 0).toFixed(0)} reads/s`,
+        "ok"
+      );
+    } catch (err) {
+      showToast(`Benchmark failed: ${err.message}`, "error");
+    } finally {
+      state.benchmarkRunning = false;
+      el.runBenchmarkBtn.disabled = false;
+      el.runBenchmarkBtn.textContent = origText;
+    }
   }
 
   /* ---------- v1.2 Time-Travel Checkpoints ---------- */
@@ -1732,8 +1827,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.inspectorStatusTag.textContent = st;
     el.inspectorDriverBadge.textContent = member ? formatDriverBadge(member) : "spawn";
     el.inspectorDriverBadge.className =
-      "meta-badge " +
-      (member && member.driver === "python" ? "badge-driver-python" : "badge-driver");
+      "meta-badge " + driverBadgeClass(member && member.driver);
     el.inspectorWorkspaceBadge.textContent = wsMode;
     el.inspectorWorkspaceBadge.className =
       "meta-badge" + (wsMode !== "inherit" ? " badge-worktree" : "");
@@ -2569,7 +2663,122 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.configModal.classList.add("hidden");
   }
 
-  /* ---------- v0.9 Multi-Swarm Workspace Hub & Streamable HTTP /mcp ---------- */
+  /* ---------- v0.9 + v1.4 Multi-Swarm Workspace Hub & 6-Client HTTP MCP Switcher ---------- */
+
+  const HUB_CLIENT_SPECS = {
+    codex: {
+      label: "Codex",
+      configPath: "~/.codex/config.toml (or .codex/config.toml)",
+      installTarget: "codex",
+    },
+    claude: {
+      label: "Claude Code",
+      configPath: "~/.claude.json (or .mcp.json)",
+      installTarget: "claude",
+    },
+    gemini: {
+      label: "Gemini CLI",
+      configPath: "~/.gemini/settings.json (or .gemini/settings.json)",
+      installTarget: "gemini",
+    },
+    cursor: {
+      label: "Cursor",
+      configPath: "~/.cursor/mcp.json (or .cursor/mcp.json)",
+      installTarget: "cursor",
+    },
+    windsurf: {
+      label: "Windsurf",
+      configPath: "~/.codeium/windsurf/mcp_config.json (or .windsurf/mcp.json)",
+      installTarget: "windsurf",
+    },
+    opencode: {
+      label: "OpenCode",
+      configPath: "~/.config/opencode/opencode.json (or opencode.json)",
+      installTarget: "opencode",
+    },
+  };
+
+  function buildHubClientInstallCmd(clientKey) {
+    const spec = HUB_CLIENT_SPECS[clientKey] || HUB_CLIENT_SPECS.codex;
+    const mcpEndpoint = state.mcpUrl || `${window.location.origin}/mcp`;
+    return `agent-swarm install ${spec.installTarget} --http-url "${mcpEndpoint}" --write`;
+  }
+
+  function buildHubClientSnippet(clientKey) {
+    const key = HUB_CLIENT_SPECS[clientKey] ? clientKey : "codex";
+    const mcpEndpoint = state.mcpUrl || `${window.location.origin}/mcp`;
+
+    if (key === "codex") {
+      return (
+        `[mcp_servers.agent_swarm]\n` +
+        `url = "${mcpEndpoint}"\n` +
+        (state.authRequired ? `bearer_token_env_var = "SWARM_AUTH_TOKEN"` : `# No Bearer token required on local loopback`)
+      );
+    }
+
+    if (key === "opencode") {
+      const entry = {
+        type: "remote",
+        url: mcpEndpoint,
+        enabled: true,
+      };
+      if (state.authRequired) {
+        entry.headers = { Authorization: "Bearer {env:SWARM_AUTH_TOKEN}" };
+      }
+      return JSON.stringify({ mcp: { "agent-swarm": entry } }, null, 2);
+    }
+
+    if (key === "gemini") {
+      const entry = { httpUrl: mcpEndpoint };
+      if (state.authRequired) {
+        entry.headers = { Authorization: "Bearer $SWARM_AUTH_TOKEN" };
+      }
+      return JSON.stringify({ mcpServers: { "agent-swarm": entry } }, null, 2);
+    }
+
+    if (key === "claude") {
+      const entry = { type: "http", url: mcpEndpoint };
+      if (state.authRequired) {
+        entry.headers = { Authorization: "Bearer ${SWARM_AUTH_TOKEN}" };
+      }
+      return JSON.stringify({ mcpServers: { "agent-swarm": entry } }, null, 2);
+    }
+
+    if (key === "windsurf") {
+      const entry = { serverUrl: mcpEndpoint };
+      if (state.authRequired) {
+        entry.headers = { Authorization: "Bearer ${env:SWARM_AUTH_TOKEN}" };
+      }
+      return JSON.stringify({ mcpServers: { "agent-swarm": entry } }, null, 2);
+    }
+
+    // cursor
+    const cursorEntry = { url: mcpEndpoint };
+    if (state.authRequired) {
+      cursorEntry.headers = { Authorization: "Bearer ${env:SWARM_AUTH_TOKEN}" };
+    }
+    return JSON.stringify({ mcpServers: { "agent-swarm": cursorEntry } }, null, 2);
+  }
+
+  function renderHubClientSnippet() {
+    const key = HUB_CLIENT_SPECS[state.hubClient] ? state.hubClient : "codex";
+    const spec = HUB_CLIENT_SPECS[key];
+    if (el.hubClientTabs) {
+      const btns = el.hubClientTabs.querySelectorAll("[data-hub-client]");
+      btns.forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.hubClient === key);
+      });
+    }
+    if (el.hubClientConfigPath) {
+      el.hubClientConfigPath.textContent = spec.configPath;
+    }
+    if (el.hubClientSnippetPre) {
+      el.hubClientSnippetPre.textContent = buildHubClientSnippet(key);
+    }
+    if (el.copyHubClientSnippetBtn) {
+      el.copyHubClientSnippetBtn.textContent = `Copy ${spec.label} Config`;
+    }
+  }
 
   function buildPythonSdkSnippet() {
     const dbLiteral = state.dbPath || ".swarm/swarm.db";
@@ -2599,6 +2808,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     if (el.hubSdkSnippetPre) {
       el.hubSdkSnippetPre.textContent = buildPythonSdkSnippet();
     }
+    renderHubClientSnippet();
 
     el.hubSwarmsList.innerHTML = `<span class="meta-badge">Scanning registered local swarms...</span>`;
     try {
@@ -2609,6 +2819,7 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
         if (el.hubSdkSnippetPre) {
           el.hubSdkSnippetPre.textContent = buildPythonSdkSnippet();
         }
+        renderHubClientSnippet();
       }
       const list = Array.isArray(data.swarms) ? data.swarms : [];
       state.discoveredSwarms = list;
@@ -3059,6 +3270,11 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
         jumpToSequence(seqNum);
       }
     });
+    // v1.4 WAL Throughput Micro-Benchmark button
+    if (el.runBenchmarkBtn) {
+      el.runBenchmarkBtn.addEventListener("click", runWalBenchmark);
+    }
+
     // v1.2 Checkpoints create / restore / delete events
     el.createCheckpointForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -3399,6 +3615,34 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
       } catch (_) {}
       showToast("Copied Codex Streamable HTTP config.toml snippet", "ok");
     });
+    if (el.hubClientTabs) {
+      el.hubClientTabs.addEventListener("click", (e) => {
+        const pill = e.target.closest("[data-hub-client]");
+        if (pill && HUB_CLIENT_SPECS[pill.dataset.hubClient]) {
+          state.hubClient = pill.dataset.hubClient;
+          renderHubClientSnippet();
+        }
+      });
+    }
+    if (el.copyHubClientSnippetBtn) {
+      el.copyHubClientSnippetBtn.addEventListener("click", async () => {
+        const spec = HUB_CLIENT_SPECS[state.hubClient] || HUB_CLIENT_SPECS.codex;
+        const snippet = buildHubClientSnippet(state.hubClient);
+        try {
+          await navigator.clipboard.writeText(snippet);
+        } catch (_) {}
+        showToast(`Copied ${spec.label} HTTP MCP config snippet`, "ok");
+      });
+    }
+    if (el.copyHubInstallCmdBtn) {
+      el.copyHubInstallCmdBtn.addEventListener("click", async () => {
+        const cmd = buildHubClientInstallCmd(state.hubClient);
+        try {
+          await navigator.clipboard.writeText(cmd);
+        } catch (_) {}
+        showToast(`Copied: ${cmd}`, "ok");
+      });
+    }
     el.copyPythonSdkBtn.addEventListener("click", async () => {
       const snippet = buildPythonSdkSnippet();
       try {

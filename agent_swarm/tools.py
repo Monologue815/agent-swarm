@@ -38,6 +38,7 @@ VALID_ACTIONS = (
     "compact",
     "checkpoint",
     "hook",
+    "benchmark",
     "export",
     "swarms",
     "auth",
@@ -48,7 +49,16 @@ VALID_ACTIONS = (
     "plan",
 )
 
-VALID_DRIVERS = ("codex", "claude", "gemini", "python", "command", "mock", "external")
+VALID_DRIVERS = (
+    "codex",
+    "claude",
+    "gemini",
+    "opencode",
+    "python",
+    "command",
+    "mock",
+    "external",
+)
 VALID_WORKSPACES = ("inherit", "worktree", "branch")
 VALID_CHANNEL_OPS = ("create", "list", "subscribe", "unsubscribe", "archive")
 VALID_CONFIG_OPS = ("init", "validate", "apply", "export")
@@ -299,6 +309,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'compact' archives older chatter messages to disk while preserving '[done]' milestones; "
             "'checkpoint' creates, lists, inspects, restores, or deletes online SQLite + Git worktree time-travel checkpoints; "
             "'hook' manages HMAC-SHA256 HTTP webhooks and shell lifecycle hooks plus delivery audit logs; "
+            "'benchmark' runs an isolated SQLite WAL write, point-read, FTS5 search, and online checkpoint throughput micro-benchmark; "
             "'export' generates a standalone shareable Markdown, JSON, or HTML run report; "
             "'swarms' discovers all active and registered local swarm workspaces across this machine; "
             "'auth' inspects, enables, rotates, or disables constant-time Bearer token authentication; "
@@ -316,7 +327,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, checkpoint, hook, export, swarms, auth, model, kill, title, channel, or plan."
+                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, checkpoint, hook, benchmark, export, swarms, auth, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -352,7 +363,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_DRIVERS),
                     "description": (
                         "CLI or in-process driver for 'add', 'join', or cross-driver 'model' migration: "
-                        "codex, claude, gemini, python, command, mock, or external."
+                        "codex, claude, gemini, opencode, python, command, mock, or external."
                     ),
                 },
                 "model": {
@@ -468,6 +479,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "event": {
                     "type": "string",
                     "description": "Event filter (op='list') or simulated event name (op='test', default 'on_done') for action='hook'.",
+                },
+                "message_count": {
+                    "type": "integer",
+                    "minimum": 20,
+                    "maximum": 2000,
+                    "default": 200,
+                    "description": "Number of synthetic messages to write during action='benchmark' (20..2000, default 200).",
+                },
+                "reader_threads": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16,
+                    "default": 4,
+                    "description": "Concurrent reader thread count during action='benchmark' (1..16, default 4).",
                 },
                 "checkpoint_id": {
                     "type": "string",
@@ -1010,6 +1035,8 @@ class SwarmToolHandler:
             return self._action_checkpoint(args)
         if action == "hook":
             return self._action_hook(args)
+        if action == "benchmark":
+            return self._action_benchmark(args)
         if action == "export":
             return self._action_export(args)
         if action == "swarms":
@@ -2955,6 +2982,28 @@ class SwarmToolHandler:
             }
 
         raise ValueError(f"Unsupported hook op: {op}")
+
+    def _action_benchmark(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_msgs = (
+            args.get("message_count")
+            if args.get("message_count") is not None
+            else args.get("messages", 200)
+        )
+        message_count = int(200 if raw_msgs is None else raw_msgs)
+        raw_readers = (
+            args.get("reader_threads")
+            if args.get("reader_threads") is not None
+            else args.get("readers", 4)
+        )
+        reader_threads = int(4 if raw_readers is None else raw_readers)
+        bench = self.store.run_micro_benchmark(
+            message_count=message_count,
+            reader_threads=reader_threads,
+        )
+        resp = dict(bench)
+        resp.setdefault("ok", True)
+        resp["action"] = "benchmark"
+        return resp
 
     def _action_export(self, args: dict[str, Any]) -> dict[str, Any]:
         from agent_swarm.runner import export_swarm_report

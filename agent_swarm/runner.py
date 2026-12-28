@@ -566,6 +566,32 @@ def _probe_web_health(web_url: str, timeout: float = 0.4) -> bool:
         return False
 
 
+def _probe_json_mcp_client(candidates: List[Path]) -> bool:
+    for cfg_path in candidates:
+        try:
+            if not cfg_path.is_file():
+                continue
+            raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not raw.strip():
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            if "agent-swarm" in raw or "agent_swarm" in raw:
+                return True
+            continue
+        if isinstance(parsed, dict):
+            for top_key in ("mcpServers", "mcp", "mcp_servers"):
+                section = parsed.get(top_key)
+                if isinstance(section, dict) and (
+                    "agent-swarm" in section or "agent_swarm" in section
+                ):
+                    return True
+    return False
+
+
 def run_environment_diagnostics(
     store: Optional[SwarmStore] = None,
     repo_root: Optional[Union[str, Path]] = None,
@@ -964,12 +990,44 @@ def run_environment_diagnostics(
             }
         )
 
+    client_integrations: Dict[str, bool] = {
+        "codex": bool(has_mcp),
+        "claude": _probe_json_mcp_client(
+            [resolved_home / ".claude.json", resolved_repo / ".mcp.json"]
+        ),
+        "gemini": _probe_json_mcp_client(
+            [
+                resolved_home / ".gemini" / "settings.json",
+                resolved_repo / ".gemini" / "settings.json",
+            ]
+        ),
+        "cursor": _probe_json_mcp_client(
+            [
+                resolved_home / ".cursor" / "mcp.json",
+                resolved_repo / ".cursor" / "mcp.json",
+            ]
+        ),
+        "windsurf": _probe_json_mcp_client(
+            [
+                resolved_home / ".codeium" / "windsurf" / "mcp_config.json",
+                resolved_repo / ".windsurf" / "mcp.json",
+            ]
+        ),
+        "opencode": _probe_json_mcp_client(
+            [
+                resolved_home / ".config" / "opencode" / "opencode.json",
+                resolved_repo / "opencode.json",
+            ]
+        ),
+    }
+
     overall_ok = all(c["status"] != "error" for c in checks)
     return {
         "ok": overall_ok,
         "checks": checks,
         "repaired": repaired,
         "drivers": drivers,
+        "client_integrations": client_integrations,
         "store_health": store_health,
         "scope_collisions": scope_collisions,
         "python_version": py_ver,

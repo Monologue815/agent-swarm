@@ -73,7 +73,7 @@ def _get_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "1.3.0"
+    return "1.4.0"
 
 
 def _close_store_quietly(store: Any) -> None:
@@ -670,6 +670,10 @@ class SwarmWebServer:
                     self._handle_get_hooks(query)
                     return
 
+                if route == "/api/benchmark":
+                    self._handle_get_benchmark(query)
+                    return
+
                 if route == "/api/events":
                     self._handle_events(query)
                     return
@@ -752,6 +756,10 @@ class SwarmWebServer:
 
                 if route == "/api/hooks":
                     self._handle_post_hooks()
+                    return
+
+                if route == "/api/benchmark":
+                    self._handle_post_benchmark()
                     return
 
                 if route == "/api/title":
@@ -1972,6 +1980,90 @@ class SwarmWebServer:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _run_benchmark_request(self, message_count: int, reader_threads: int) -> None:
+                store = server_owner.store
+                repo_root = _resolve_repo_root(store)
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller="coordinator",
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    try:
+                        res = dict(
+                            handler.handle_tool(
+                                "swarm",
+                                {
+                                    "action": "benchmark",
+                                    "message_count": message_count,
+                                    "reader_threads": reader_threads,
+                                },
+                            )
+                        )
+                    except ValueError as tool_exc:
+                        if "Invalid swarm action 'benchmark'" not in str(tool_exc):
+                            raise
+                        bench_fn = getattr(store, "run_micro_benchmark", None)
+                        if not callable(bench_fn):
+                            raise
+                        res = dict(
+                            bench_fn(
+                                message_count=message_count,
+                                reader_threads=reader_threads,
+                            )
+                        )
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_get_benchmark(self, query: Dict[str, List[str]]) -> None:
+                raw_msgs = ((query.get("message_count") or query.get("messages") or ["200"])[0] or "200").strip()
+                raw_readers = ((query.get("reader_threads") or query.get("readers") or ["4"])[0] or "4").strip()
+                try:
+                    message_count = int(raw_msgs)
+                    reader_threads = int(raw_readers)
+                except ValueError:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "message_count and reader_threads must be integers"},
+                    )
+                    return
+                self._run_benchmark_request(message_count, reader_threads)
+
+            def _handle_post_benchmark(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+                raw_msgs = body.get("message_count", body.get("messages", 200))
+                raw_readers = body.get("reader_threads", body.get("readers", 4))
+                if raw_msgs is None:
+                    raw_msgs = 200
+                if raw_readers is None:
+                    raw_readers = 4
+                if isinstance(raw_msgs, bool) or isinstance(raw_readers, bool):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "message_count and reader_threads must be integers"},
+                    )
+                    return
+                try:
+                    message_count = int(raw_msgs)
+                    reader_threads = int(raw_readers)
+                except (TypeError, ValueError):
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": "message_count and reader_threads must be integers"},
+                    )
+                    return
+                self._run_benchmark_request(message_count, reader_threads)
 
             def _handle_post_checkpoints(self) -> None:
                 body = self._read_json_body()

@@ -249,12 +249,25 @@ def _merge_toml_mcp_section(
     return "\n".join(chunk.rstrip("\n") for chunk in out_chunks) + "\n"
 
 
+INSTALL_TARGETS = (
+    "codex",
+    "claude",
+    "cursor",
+    "gemini",
+    "windsurf",
+    "opencode",
+    "generic",
+)
+
+
 def _merge_json_mcp_config(
     existing_text: str,
     server_key: str,
     command: str,
     args: list[str],
+    env: Optional[dict[str, str]] = None,
     http_url: Optional[str] = None,
+    include_http_url_alias: bool = False,
 ) -> str:
     data: dict[str, Any] = {}
     if existing_text.strip():
@@ -266,16 +279,68 @@ def _merge_json_mcp_config(
         servers = {}
         data["mcpServers"] = servers
     if http_url:
-        servers[server_key] = {
+        entry: dict[str, Any] = {
             "type": "http",
             "url": http_url,
         }
+        if include_http_url_alias:
+            entry["httpUrl"] = http_url
+        servers[server_key] = entry
     else:
-        servers[server_key] = {
+        entry = {
             "command": command,
             "args": args,
         }
+        if env:
+            entry["env"] = dict(env)
+        servers[server_key] = entry
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def _merge_opencode_mcp_config(
+    existing_text: str,
+    server_key: str,
+    command: str,
+    args: list[str],
+    env: Optional[dict[str, str]] = None,
+    http_url: Optional[str] = None,
+) -> str:
+    data: dict[str, Any] = {}
+    if existing_text.strip():
+        parsed = json.loads(existing_text)
+        if isinstance(parsed, dict):
+            data = parsed
+    if "$schema" not in data:
+        data["$schema"] = "https://opencode.ai/config.json"
+    mcp_map = data.get("mcp")
+    if not isinstance(mcp_map, dict):
+        mcp_map = {}
+        data["mcp"] = mcp_map
+    if http_url:
+        mcp_map[server_key] = {
+            "type": "remote",
+            "url": http_url,
+            "enabled": True,
+        }
+    else:
+        entry: dict[str, Any] = {
+            "type": "local",
+            "command": [command, *args],
+            "enabled": True,
+        }
+        if env:
+            entry["environment"] = dict(env)
+        mcp_map[server_key] = entry
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def _safe_read_existing_text(path: Path) -> str:
+    try:
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    return ""
 
 
 def _load_skill_source(rel_path: str, fallback_name: str, fallback_desc: str) -> str:
@@ -310,6 +375,15 @@ def _plan_install(
         "Multi-agent swarm worker and external terminal join playbook.",
     )
 
+    pkg_bin = _package_root() / "bin"
+    extra_dirs = [str(pkg_bin.resolve())] if pkg_bin.exists() else []
+    gui_path = _resolve_gui_safe_path(extra_dirs=extra_dirs)
+    gui_env = {
+        "PATH": gui_path,
+        "PYTHONUNBUFFERED": "1",
+    }
+    stdio_env = None if clean_http_url else gui_env
+
     if target == "codex":
         resolved_scope = scope or "user"
         if resolved_scope == "user":
@@ -325,21 +399,13 @@ def _plan_install(
                 project_root / ".codex" / "skills",
             ]
 
-        pkg_bin = _package_root() / "bin"
-        extra_dirs = [str(pkg_bin.resolve())] if pkg_bin.exists() else []
-        gui_path = _resolve_gui_safe_path(extra_dirs=extra_dirs)
-        codex_env = {
-            "PATH": gui_path,
-            "PYTHONUNBUFFERED": "1",
-        }
-
-        existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        existing = _safe_read_existing_text(config_path)
         merged_config = _merge_toml_mcp_section(
             existing,
             "mcp_servers.agent_swarm",
             cmd,
             cmd_args,
-            env=None if clean_http_url else codex_env,
+            env=stdio_env,
             http_url=clean_http_url,
         )
         snippet = _merge_toml_mcp_section(
@@ -347,7 +413,7 @@ def _plan_install(
             "mcp_servers.agent_swarm",
             cmd,
             cmd_args,
-            env=None if clean_http_url else codex_env,
+            env=stdio_env,
             http_url=clean_http_url,
         )
         files: list[dict[str, Any]] = [
@@ -369,7 +435,7 @@ def _plan_install(
                 }
             )
         if clean_http_url:
-            cli_hint = (
+            cli_hint: Optional[str] = (
                 f"codex mcp add agent_swarm --url {shlex.quote(clean_http_url)} "
                 "--bearer-token-env-var SWARM_AUTH_TOKEN"
             )
@@ -397,12 +463,13 @@ def _plan_install(
             config_path = project_root / ".mcp.json"
             skills_base = project_root / ".claude" / "skills"
 
-        existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        existing = _safe_read_existing_text(config_path)
         merged_config = _merge_json_mcp_config(
             existing,
             "agent-swarm",
             cmd,
             cmd_args,
+            env=stdio_env,
             http_url=clean_http_url,
         )
         snippet = _merge_json_mcp_config(
@@ -410,6 +477,7 @@ def _plan_install(
             "agent-swarm",
             cmd,
             cmd_args,
+            env=stdio_env,
             http_url=clean_http_url,
         )
         files = [
@@ -448,12 +516,13 @@ def _plan_install(
         config_path = base_dir / ".cursor" / "mcp.json"
         skills_base = base_dir / ".cursor" / "skills"
 
-        existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        existing = _safe_read_existing_text(config_path)
         merged_config = _merge_json_mcp_config(
             existing,
             "agent-swarm",
             cmd,
             cmd_args,
+            env=stdio_env,
             http_url=clean_http_url,
         )
         snippet = _merge_json_mcp_config(
@@ -461,6 +530,162 @@ def _plan_install(
             "agent-swarm",
             cmd,
             cmd_args,
+            env=stdio_env,
+            http_url=clean_http_url,
+        )
+        files = [
+            {"path": config_path, "content": merged_config, "kind": "mcp_config"},
+            {
+                "path": skills_base / "swarm" / "SKILL.md",
+                "content": coord_skill,
+                "kind": "skill",
+            },
+            {
+                "path": skills_base / "swarm-worker" / "SKILL.md",
+                "content": worker_skill,
+                "kind": "skill",
+            },
+        ]
+        return {
+            "target": target,
+            "scope": resolved_scope,
+            "command": cmd,
+            "args": cmd_args,
+            "http_url": clean_http_url,
+            "snippet": snippet,
+            "cli_hint": None,
+            "files": files,
+        }
+
+    if target == "gemini":
+        resolved_scope = scope or "user"
+        base_dir = home if resolved_scope == "user" else project_root
+        config_path = base_dir / ".gemini" / "settings.json"
+        skills_base = base_dir / ".gemini" / "skills"
+
+        existing = _safe_read_existing_text(config_path)
+        merged_config = _merge_json_mcp_config(
+            existing,
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            env=stdio_env,
+            http_url=clean_http_url,
+            include_http_url_alias=True,
+        )
+        snippet = _merge_json_mcp_config(
+            "",
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            env=stdio_env,
+            http_url=clean_http_url,
+            include_http_url_alias=True,
+        )
+        files = [
+            {"path": config_path, "content": merged_config, "kind": "mcp_config"},
+            {
+                "path": skills_base / "swarm" / "SKILL.md",
+                "content": coord_skill,
+                "kind": "skill",
+            },
+            {
+                "path": skills_base / "swarm-worker" / "SKILL.md",
+                "content": worker_skill,
+                "kind": "skill",
+            },
+        ]
+        if clean_http_url:
+            cli_hint = f"gemini mcp add --transport http agent-swarm {shlex.quote(clean_http_url)}"
+        else:
+            cli_hint = f"gemini mcp add agent-swarm {shlex.quote(cmd)} " + " ".join(
+                shlex.quote(a) for a in cmd_args
+            )
+        return {
+            "target": target,
+            "scope": resolved_scope,
+            "command": cmd,
+            "args": cmd_args,
+            "http_url": clean_http_url,
+            "snippet": snippet,
+            "cli_hint": cli_hint,
+            "files": files,
+        }
+
+    if target == "windsurf":
+        resolved_scope = scope or "user"
+        if resolved_scope == "user":
+            config_path = home / ".codeium" / "windsurf" / "mcp_config.json"
+            skills_base = home / ".codeium" / "windsurf" / "skills"
+        else:
+            config_path = project_root / ".windsurf" / "mcp.json"
+            skills_base = project_root / ".windsurf" / "skills"
+
+        existing = _safe_read_existing_text(config_path)
+        merged_config = _merge_json_mcp_config(
+            existing,
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            env=stdio_env,
+            http_url=clean_http_url,
+        )
+        snippet = _merge_json_mcp_config(
+            "",
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            env=stdio_env,
+            http_url=clean_http_url,
+        )
+        files = [
+            {"path": config_path, "content": merged_config, "kind": "mcp_config"},
+            {
+                "path": skills_base / "swarm" / "SKILL.md",
+                "content": coord_skill,
+                "kind": "skill",
+            },
+            {
+                "path": skills_base / "swarm-worker" / "SKILL.md",
+                "content": worker_skill,
+                "kind": "skill",
+            },
+        ]
+        return {
+            "target": target,
+            "scope": resolved_scope,
+            "command": cmd,
+            "args": cmd_args,
+            "http_url": clean_http_url,
+            "snippet": snippet,
+            "cli_hint": None,
+            "files": files,
+        }
+
+    if target == "opencode":
+        resolved_scope = scope or "user"
+        if resolved_scope == "user":
+            config_path = home / ".config" / "opencode" / "opencode.json"
+            skills_base = home / ".agents" / "skills"
+        else:
+            config_path = project_root / "opencode.json"
+            skills_base = project_root / ".agents" / "skills"
+
+        existing = _safe_read_existing_text(config_path)
+        merged_config = _merge_opencode_mcp_config(
+            existing,
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            env=stdio_env,
+            http_url=clean_http_url,
+        )
+        snippet = _merge_opencode_mcp_config(
+            "",
+            "agent-swarm",
+            cmd,
+            cmd_args,
+            env=stdio_env,
             http_url=clean_http_url,
         )
         files = [
@@ -493,12 +718,13 @@ def _plan_install(
     config_path = base_dir / ".agents" / "mcp.json"
     skills_base = base_dir / ".agents" / "skills"
 
-    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    existing = _safe_read_existing_text(config_path)
     merged_config = _merge_json_mcp_config(
         existing,
         "agent-swarm",
         cmd,
         cmd_args,
+        env=stdio_env,
         http_url=clean_http_url,
     )
     snippet = _merge_json_mcp_config(
@@ -506,6 +732,7 @@ def _plan_install(
         "agent-swarm",
         cmd,
         cmd_args,
+        env=stdio_env,
         http_url=clean_http_url,
     )
     files = [
@@ -691,7 +918,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--driver",
         choices=list(VALID_DRIVERS),
         default=None,
-        help="Worker driver (codex, claude, gemini, python, command, mock, external).",
+        help="Worker driver (codex, claude, gemini, opencode, python, command, mock, external).",
     )
     p_add.add_argument("--model", "-m", default=None, help="Model identifier.")
     p_add.add_argument(
@@ -1141,11 +1368,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_install = sub.add_parser(
         "install",
         parents=[common],
-        help="Preview or write MCP server config + SKILL.md files for Codex, Claude, Cursor, or generic agents.",
+        help="Preview or write MCP server config + SKILL.md files for Codex, Claude, Cursor, Gemini, Windsurf, OpenCode, or generic agents.",
     )
     p_install.add_argument(
         "target",
-        choices=["codex", "claude", "cursor", "generic"],
+        choices=list(INSTALL_TARGETS),
         help="Target agent host.",
     )
     p_install.add_argument(
@@ -1455,6 +1682,29 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=50,
         help="Max delivery log entries to return for 'deliveries' (default: 50).",
+    )
+
+    # benchmark
+    p_benchmark = sub.add_parser(
+        "benchmark",
+        parents=[common],
+        help="Run an isolated SQLite WAL write, point-read, FTS5 search, and online checkpoint throughput micro-benchmark.",
+    )
+    p_benchmark.add_argument(
+        "--messages",
+        "-m",
+        dest="message_count",
+        type=int,
+        default=200,
+        help="Number of synthetic messages to write (20..2000, default: 200).",
+    )
+    p_benchmark.add_argument(
+        "--readers",
+        "-r",
+        dest="reader_threads",
+        type=int,
+        default=4,
+        help="Number of concurrent reader threads (1..16, default: 4).",
     )
 
     # export
@@ -3309,6 +3559,35 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    res = handler.handle_tool(
+        "swarm",
+        {
+            "action": "benchmark",
+            "message_count": args.message_count,
+            "reader_threads": args.reader_threads,
+        },
+    )
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    rows = [
+        ["Messages", str(res.get("message_count", args.message_count))],
+        ["Reader Threads", str(res.get("reader_threads", args.reader_threads))],
+        ["FTS5 Full-Text Index", "enabled" if res.get("fts5_enabled") else "fallback"],
+        ["Write Throughput", f"{res.get('write_msgs_per_sec', 0)} msgs/sec"],
+        ["Write Latency (p50 / p95)", f"{res.get('write_p50_ms', 0)} ms / {res.get('write_p95_ms', 0)} ms"],
+        ["Point-Read Throughput", f"{res.get('point_read_ops_per_sec', 0)} ops/sec"],
+        ["FTS5 Search Throughput", f"{res.get('fts_search_ops_per_sec', 0)} ops/sec"],
+        ["Online Checkpoint Backup", f"{res.get('checkpoint_ms', 0)} ms"],
+        ["Total Benchmark Elapsed", f"{res.get('total_elapsed_ms', 0)} ms"],
+    ]
+    print(_format_table(["METRIC", "VALUE"], rows))
+    return 0
+
+
 def _cmd_export(args: argparse.Namespace) -> int:
     _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
     tool_args: dict[str, Any] = {
@@ -3524,6 +3803,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "compact": _cmd_compact,
         "checkpoint": _cmd_checkpoint,
         "hook": _cmd_hook,
+        "benchmark": _cmd_benchmark,
         "export": _cmd_export,
         "tui": _cmd_tui,
         "swarms": _cmd_swarms,

@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 class TestPython39Compatibility(unittest.TestCase):
     def _all_python_files(self) -> List[Path]:
         files: List[Path] = []
-        for sub in ("agent_swarm", "examples", "tests"):
+        for sub in ("agent_swarm", "examples", "benchmarks", "tests"):
             folder = REPO_ROOT / sub
             if folder.exists():
                 files.extend(sorted(folder.rglob("*.py")))

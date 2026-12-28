@@ -970,6 +970,18 @@ kbd,
   border-color: rgba(56, 189, 248, 0.36);
 }
 
+.meta-badge.badge-driver-opencode {
+  color: #2dd4bf;
+  background: rgba(45, 212, 191, 0.12);
+  border-color: rgba(45, 212, 191, 0.36);
+}
+
+[data-theme="light"] .meta-badge.badge-driver-opencode {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.1);
+  border-color: rgba(13, 148, 136, 0.34);
+}
+
 .meta-badge.badge-worktree {
   color: var(--accent-purple);
   border-color: rgba(192, 132, 252, 0.3);
@@ -1720,6 +1732,56 @@ kbd,
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
   font-size: 10.5px;
   color: var(--text-secondary);
+}
+
+/* v1.4 WAL Throughput Micro-Benchmark Deck */
+.benchmark-controls-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.benchmark-select {
+  width: auto;
+  min-width: 92px;
+  flex: 0 0 auto;
+}
+
+.benchmark-results-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.benchmark-metric-card {
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.benchmark-metric-card.benchmark-metric-wide {
+  grid-column: 1 / -1;
+}
+
+.benchmark-metric-label {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.benchmark-metric-val {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--accent-primary);
 }
 
 /* v0.5 [task:id] Message Board Chip & Task DAG Pipeline UI */
@@ -3228,6 +3290,45 @@ kbd,
   font-size: 11.5px;
   line-height: 1.48;
   overflow-x: auto;
+}
+
+.hub-client-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.hub-client-pill {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+
+.hub-client-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.hub-client-pill.active {
+  color: var(--accent-primary);
+  border-color: var(--accent-primary);
+  background: var(--accent-primary-bg);
+}
+
+.hub-client-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .hub-swarms-list {

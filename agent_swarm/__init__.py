@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "__version__",
@@ -15,6 +15,7 @@ __all__ = [
     "MCPServer",
     "MemberRecord",
     "MessageRecord",
+    "OpenCodeAdapter",
     "PRESETS",
     "PythonCallableAdapter",
     "PythonWorkerContext",
@@ -152,6 +153,7 @@ def __getattr__(name: str) -> Any:
     if name in (
         "AdapterResult",
         "BaseAdapter",
+        "OpenCodeAdapter",
         "PythonCallableAdapter",
         "PythonWorkerContext",
         "build_gui_safe_path",
