@@ -54,9 +54,9 @@ def _write_demo_svg(svg_path: Path) -> Path:
         '  <rect width="440" height="96" rx="12" fill="#0f172a"/>\n'
         '  <circle cx="34" cy="48" r="10" fill="#10b981"/>\n'
         '  <text x="58" y="43" fill="#f8fafc" font-family="monospace" font-size="15" font-weight="bold">'
-        "agent-swarm v1.3.0</text>\n"
+        "agent-swarm v1.5.0</text>\n"
         '  <text x="58" y="66" fill="#94a3b8" font-family="sans-serif" font-size="12">'
-        "HTTP /mcp • Multi-Swarm Hub • Bearer Auth • Guardrails</text>\n"
+        "Memory Vault • HTTP /mcp • Guardrails • Checkpoints</text>\n"
         "</svg>\n"
     )
     svg_path.write_text(svg_content, encoding="utf-8")
@@ -150,13 +150,13 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         store = SwarmStore(db_path)
 
         # 1. Set Swarm Title & Structured Plan Overview
-        store.set_title("Agent Swarm v1.3.0 Live Demo — Webhooks, Checkpoints & Guardrails")
+        store.set_title("Agent Swarm v1.5.0 Live Demo — Shared Memory Vault, Hooks & Guardrails")
         plan = {
             "goal": {
-                "title": "Secure Multi-Transport Swarm & Guardrailed DAG Release",
+                "title": "Secure Multi-Transport Swarm, Pinned Memory Vault & Guardrailed DAG",
                 "line": (
-                    "Demonstrate v0.9.0 Streamable HTTP MCP JSON-RPC, Multi-Swarm Hub discovery, "
-                    "HMAC Bearer auth, file-scope guardrails, terminal TUI, and Task DAG."
+                    "Demonstrate v1.5.0 versioned shared memory & pinned prompt injection, Streamable HTTP MCP, "
+                    "Multi-Swarm Hub discovery, HMAC Bearer auth, file-scope guardrails, TUI, and Task DAG."
                 ),
             },
             "threads": [
@@ -191,7 +191,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
         mcp_url = f"{web_url}/mcp" if web_server is not None else "(embedded MCP dispatcher)"
         print("=" * 76)
-        print("AGENT SWARM v1.3.0 — END-TO-END LIVE DEMO")
+        print("AGENT SWARM v1.5.0 — END-TO-END LIVE DEMO")
         print("=" * 76)
         print(f"Title            : {store.get_title()}")
         print(f"Demo Workspace   : {demo_dir}")
@@ -252,7 +252,30 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         )
         reviewer_start_seq = store.head_seq()
 
-        # 5. Register v1.3.0 Lifecycle Hook (`on_task_done`) + 2-Stage Acyclic Task DAG (`t-api` -> `t-docs`)
+        # 5. Seed v1.5.0 Pinned Architectural Memory (v1 -> v2) + Lifecycle Hook + 2-Stage Task DAG
+        mem_v1 = store.set_memory(
+            "api.convention",
+            "Return JSON {ok: bool} with UTC ISO-8601 timestamps",
+            namespace="global",
+            author="coordinator",
+            tags=["arch", "api"],
+            pinned=True,
+        )
+        if mem_v1.version != 1 or not mem_v1.pinned:
+            raise RuntimeError(f"Expected initial pinned memory v1, got: {mem_v1}")
+        store.set_memory(
+            "api.convention",
+            "Return JSON {ok: bool, version: '1.5.0'} with UTC ISO-8601 timestamps",
+            namespace="global",
+            author="coordinator",
+        )
+        mem_got = store.get_memory("api.convention", namespace="global")
+        if mem_got is None or mem_got.version != 2 or not mem_got.pinned:
+            raise RuntimeError(f"Expected versioned pinned memory v2, got: {mem_got}")
+        mem_hits = store.search_memory("ISO-8601", namespace="global")
+        if not mem_hits or mem_hits[0].key != "api.convention":
+            raise RuntimeError(f"Expected search_memory('ISO-8601') hit, got: {mem_hits}")
+
         dag_hook = store.add_hook(
             hook_id="dag-audit",
             events=["on_task_done"],
@@ -271,7 +294,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         t2 = store.create_task(
             task_id="t-docs",
             title="Generate verified release notes after t-api completes",
-            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v1.3.0\\n",
+            description="write:RELEASE_NOTES.md:# Agent Swarm Demo v1.5.0\\n",
             assignee="docs",
             verifier="verifier",
             channel="main",
@@ -386,7 +409,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             raise RuntimeError(f"Expected 2 batch JSON-RPC responses, got: {batch_resp}")
         mcp_tools_count = len(batch_resp[0].get("result", {}).get("tools", []))
         mcp_resources_count = len(batch_resp[1].get("result", {}).get("resources", []))
-        if mcp_tools_count != 4 or mcp_resources_count < 6:
+        if mcp_tools_count != 4 or mcp_resources_count < 9:
             raise RuntimeError(
                 f"Unexpected MCP inventory: {mcp_tools_count} tools, {mcp_resources_count} resources"
             )
@@ -444,7 +467,9 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
             print(f"  Layer {layer_idx}: " + "; ".join(parts))
 
         print(
-            f"\nGUARDRAILS, HTTP MCP, CHECKPOINTS & LIFECYCLE HOOKS (v0.8.0–v1.3.0):\n"
+            f"\nSHARED MEMORY VAULT, GUARDRAILS, HTTP MCP & HOOKS (v0.8.0–v1.5.0):\n"
+            f"  Shared Memory Vault  : {mem_got.namespace}/{mem_got.key} (v1 -> v{mem_got.version}, "
+            f"pinned={mem_got.pinned}, tags={list(mem_got.tags)})\n"
             f"  Scope & Verify Gate  : ok={clean_audit['ok']} & rc={verify_gate['returncode']} "
             f"(0 collisions across {len(store.list_members(include_killed=False))} members)\n"
             f"  MCP JSON-RPC Engine  : {mcp_tools_count} tools + {mcp_resources_count} resources "
@@ -525,11 +550,23 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
                 }
                 for t in store.list_tasks()
             ],
+            "memory": [
+                {
+                    "namespace": m.namespace,
+                    "key": m.key,
+                    "value": m.value,
+                    "tags": list(m.tags),
+                    "pinned": m.pinned,
+                }
+                for m in store.list_memory()
+            ],
         }
         toml_snapshot = dump_swarm_config_toml(export_cfg)
         parsed_roundtrip = parse_swarm_config_text(toml_snapshot)
-        if len(parsed_roundtrip.get("tasks", [])) != 2:
-            raise RuntimeError(f"Expected 2 [[tasks]] in swarm.toml round-trip, got: {parsed_roundtrip}")
+        if len(parsed_roundtrip.get("tasks", [])) != 2 or len(parsed_roundtrip.get("memory", [])) != 1:
+            raise RuntimeError(
+                f"Expected 2 [[tasks]] and 1 [[memory]] in swarm.toml round-trip, got: {parsed_roundtrip}"
+            )
 
         diag = run_environment_diagnostics(
             store=store,
@@ -543,7 +580,8 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
         print("=" * 76)
         print(
             f"Demo completed cleanly ({len(all_messages)} messages, 2/2 DAG tasks done, "
-            f"{len(hook_deliveries)} hook deliveries, checkpoint {cp_manifest['id']}, HTTP MCP & TUI verified, 0 errors)."
+            f"memory {mem_got.key}@v{mem_got.version}, {len(hook_deliveries)} hook deliveries, "
+            f"checkpoint {cp_manifest['id']}, HTTP MCP & TUI verified, 0 errors)."
         )
 
         if keep_web and web_server is not None:
@@ -572,7 +610,7 @@ def run_demo(target_dir: Optional[Path] = None, keep_web: bool = False) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run a self-contained Agent Swarm v0.9.0 showcase (HTTP MCP, Hub, Bearer auth, guardrails, TUI)."
+        description="Run a self-contained Agent Swarm v1.5.0 showcase (Memory Vault, HTTP MCP, Hub, Bearer auth, guardrails, TUI)."
     )
     parser.add_argument(
         "--dir",

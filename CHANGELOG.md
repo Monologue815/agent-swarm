@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.5.0] - 2026-12-28
+
+### Added
+- **Versioned Shared Knowledge Base & Agent Memory Vault (`MemoryRecord` & `knowledge_memory`)**: Persistent `(namespace, key)` fact store supporting monotonically versioned updates (`v1 -> v2`), tags, `source_seq` provenance, `pinned` flag, multi-token `search_memory`, and `[[memory]]` round-trip configuration in `swarm.toml`.
+- **Automatic Pinned Team Knowledge Prompt Injection**: `SwarmRunner` and `CoordinatorSupervisor` automatically inject `pinned=True` memory facts (`## Pinned Team Knowledge & Architectural Decisions`) into every worker turn so long-running swarms never drift from architectural conventions even after board compaction, plus `PythonWorkerContext.get_memory` / `set_memory` and XSS-escaped memory sections in `export_swarm_report`.
+- **CLI, MCP, TUI, SDK & Web Memory Vault**: `agent-swarm memory <set|get|list|search|delete> [--ns ...] [--pin|--unpin] [--tag ...]`, TUI `Mem:<pinned>/<total>` header counter, `SwarmClient` memory methods, 9th MCP Resource `swarm://board/memory`, and Web Dashboard **5th Overview Tab `Memory` (Shared Knowledge Vault)** (`GET/POST /api/memory`).
+
+---
+
 ## [1.4.0] - 2026-12-28
 
 ### Added
@@ -122,6 +131,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Initial Release**: Zero-dependency SQLite WAL shared message board, `@mention` wakeup doorbell protocol, channels, dual-mode MCP stdio server (NDJSON + `Content-Length` framing) & `agent-swarm` CLI, headless worker spawning (`codex`, `claude`, `gemini`, `command`, `mock`), Git worktree/clone isolation, external multi-terminal `join` mode, real-time SSE Web Dashboard, and Coordinator/Worker `SKILL.md` playbooks.
 
+[1.5.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.5.0
 [1.4.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.4.0
 [1.3.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Monologue815/agent-swarm/releases/tag/v1.2.0

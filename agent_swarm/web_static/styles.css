@@ -1784,6 +1784,96 @@ kbd,
   color: var(--accent-primary);
 }
 
+/* v1.5 Shared Knowledge Memory Vault Tab */
+.memory-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.memory-search-box {
+  flex: 1;
+  min-width: 0;
+}
+
+.memory-search-box input {
+  width: 100%;
+}
+
+.memory-entries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.memory-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 0.16s;
+}
+
+.memory-card:hover {
+  border-color: var(--border-strong);
+}
+
+.memory-card.is-pinned {
+  border-color: rgba(56, 189, 248, 0.38);
+  background: linear-gradient(165deg, var(--accent-primary-bg), var(--bg-elevated));
+}
+
+.memory-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.memory-key-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.memory-key-path {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.memory-ns-prefix {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.memory-value-box {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  background: var(--bg-app);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 7px 9px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.memory-pin-btn.pinned {
+  color: var(--accent-primary);
+  border-color: rgba(56, 189, 248, 0.48);
+  background: var(--accent-primary-bg);
+  font-weight: 700;
+}
+
 /* v0.5 [task:id] Message Board Chip & Task DAG Pipeline UI */
 .task-ref-pill {
   display: inline-block;
@@ -2195,20 +2285,27 @@ kbd,
 .overview-tabs {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.overview-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .overview-tab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  padding: 10px 9px 9px;
+  padding: 10px 7px 9px;
+  white-space: nowrap;
   cursor: pointer;
 }
 

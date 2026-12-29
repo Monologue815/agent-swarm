@@ -51,7 +51,7 @@ def _fetch_board_digest(
     head = store.head_seq()
     lim = max(1, int(message_limit))
     since_val = max(0, head - lim)
-    return {
+    fallback: dict[str, Any] = {
         "title": store.get_title(),
         "db_path": str(store.db_path),
         "head_seq": head,
@@ -69,6 +69,11 @@ def _fetch_board_digest(
             )
         ],
     }
+    if hasattr(store, "list_memory"):
+        all_mem = store.list_memory(limit=500)
+        fallback["memory_count"] = len(all_mem)
+        fallback["pinned_memory_count"] = sum(1 for m in all_mem if getattr(m, "pinned", False))
+    return fallback
 
 
 def _read_tail_log_lines(db_path: Union[str, Path], worker_name: str, max_lines: int = 4) -> list[str]:
@@ -152,10 +157,15 @@ def render_tui_snapshot(
     right_w = max(24, inner_w - left_w - 1)
 
     ch_display = "*all" if ch_filter == "*" else f"#{ch_filter}"
+    mem_part = ""
+    if "memory_count" in digest:
+        mem_total = int(digest.get("memory_count") or 0)
+        mem_pinned = int(digest.get("pinned_memory_count") or 0)
+        mem_part = f" │ Mem:{mem_pinned}/{mem_total}"
     stats_tail = (
         f"#{head_seq} │ Ch:{ch_display} │ "
         f"W:{working_cnt}/I:{idle_cnt}/K:{killed_cnt} │ "
-        f"DAG:{done_tasks}/{total_tasks} │ {avg_ms:.0f}ms"
+        f"DAG:{done_tasks}/{total_tasks}{mem_part} │ {avg_ms:.0f}ms"
     )
     title_budget = max(12, inner_w - len(stats_tail) - 5)
     clipped_title = title if len(title) <= title_budget else (title[: title_budget - 1] + "…")

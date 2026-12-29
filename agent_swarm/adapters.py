@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Type, Union
@@ -173,16 +173,82 @@ def resolve_cli_bin(repo_root: Optional[Union[str, Path]] = None) -> Path:
     return pkg_bin
 
 
+_MAX_PINNED_MEMORY_PROMPT_CHARS = 4000
+
+
+def _format_pinned_memories_block(
+    pinned_memories: Sequence[Any],
+    max_chars: int = _MAX_PINNED_MEMORY_PROMPT_CHARS,
+) -> List[str]:
+    header = "## Pinned Team Knowledge & Architectural Decisions"
+    trunc_notice = "- ...(additional pinned memories truncated to fit 4,000-char prompt budget)"
+    budget = max(256, int(max_chars))
+    used = len(header) + 1
+    entry_lines: List[str] = []
+
+    for item in pinned_memories:
+        if isinstance(item, dict):
+            ns = str(item.get("namespace") or "global").strip() or "global"
+            key = str(item.get("key") or "").strip()
+            raw_ver = item.get("version")
+            val = str(item.get("value") if item.get("value") is not None else "").strip()
+        else:
+            ns = str(getattr(item, "namespace", None) or "global").strip() or "global"
+            key = str(getattr(item, "key", "") or "").strip()
+            raw_ver = getattr(item, "version", 1)
+            raw_val = getattr(item, "value", "")
+            val = str(raw_val if raw_val is not None else "").strip()
+
+        if not key:
+            continue
+        try:
+            ver = int(raw_ver) if raw_ver is not None else 1
+        except (TypeError, ValueError):
+            ver = 1
+
+        normalized_val = " ".join(val.splitlines()).strip()
+        line = f"- [{ns}/{key} v{ver}]: {normalized_val}"
+
+        if used + len(line) + 1 <= budget:
+            entry_lines.append(line)
+            used += len(line) + 1
+            continue
+
+        remaining = budget - used - len(trunc_notice) - 2
+        prefix = f"- [{ns}/{key} v{ver}]: "
+        if remaining > len(prefix) + 12:
+            allowed_val = remaining - len(prefix) - 3
+            entry_lines.append(f"{prefix}{normalized_val[:allowed_val].rstrip()}...")
+            used += len(entry_lines[-1]) + 1
+        if used + len(trunc_notice) + 1 <= budget:
+            entry_lines.append(trunc_notice)
+        break
+
+    if not entry_lines:
+        return []
+    return ["", header, *entry_lines]
+
+
 def build_worker_prompt(
     member: MemberRecord,
     unread: List[MessageRecord],
-    db_path: Path,
-    cli_bin: Path,
+    db_path: Optional[Union[str, Path]] = None,
+    cli_bin: Optional[Union[str, Path]] = None,
     warm_context: Optional[str] = None,
     policy: Optional[Dict[str, Any]] = None,
+    pinned_memories: Optional[Sequence[Any]] = None,
 ) -> str:
-    db_str = str(Path(db_path).expanduser().resolve())
-    cli_str = str(Path(cli_bin))
+    resolved_db = (
+        Path(db_path)
+        if db_path is not None
+        else Path(
+            os.environ.get("SWARM_DB", "").strip()
+            or (Path(member.workspace_path or os.getcwd()) / ".swarm" / "swarm.db")
+        )
+    )
+    resolved_cli = Path(cli_bin) if cli_bin is not None else resolve_cli_bin()
+    db_str = str(resolved_db.expanduser().resolve())
+    cli_str = str(resolved_cli)
     workspace_str = member.workspace_path or os.getcwd()
     channels = list(dict.fromkeys(["main", *(member.channels or [])]))
     latest_seq = unread[-1].seq if unread else member.last_seen_seq
@@ -254,6 +320,9 @@ def build_worker_prompt(
                 f"- Pre-Merge Verification Gate (`verify_cmd`): `{v_cmd}` "
                 "(ensure this verification command exits 0 in your workspace before posting [done]!)"
             )
+
+    if pinned_memories:
+        lines.extend(_format_pinned_memories_block(pinned_memories))
 
     if warm_context and warm_context.strip():
         lines.extend(
@@ -385,6 +454,20 @@ class BaseAdapter:
             return Path(env_db).expanduser().resolve()
         return (ws_path / ".swarm" / "swarm.db").resolve()
 
+    def resolve_pinned_memories(
+        self,
+        store: Optional[SwarmStore] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
+    ) -> List[Any]:
+        if pinned_memories is not None:
+            return list(pinned_memories)
+        if store is not None and hasattr(store, "list_memory"):
+            try:
+                return list(store.list_memory(pinned_only=True, limit=50))
+            except Exception:
+                return []
+        return []
+
     def execute(
         self,
         member: MemberRecord,
@@ -398,6 +481,7 @@ class BaseAdapter:
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         prev_db = getattr(_EXEC_LOCAL, "db_path", None)
         try:
@@ -418,6 +502,7 @@ class BaseAdapter:
                 fork_session_id=fork_session_id,
                 on_process_start=on_process_start,
                 policy=policy,
+                pinned_memories=pinned_memories,
             )
         finally:
             _EXEC_LOCAL.db_path = prev_db
@@ -635,6 +720,7 @@ class BaseAdapter:
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         raise NotImplementedError
 
@@ -809,6 +895,7 @@ class CodexAdapter(BaseAdapter):
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
@@ -816,7 +903,16 @@ class CodexAdapter(BaseAdapter):
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context, policy=policy)
+        eff_pinned = self.resolve_pinned_memories(store, pinned_memories)
+        prompt = build_worker_prompt(
+            member,
+            unread,
+            db_path,
+            cli_bin,
+            warm_context=warm_context,
+            policy=policy,
+            pinned_memories=eff_pinned,
+        )
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -989,13 +1085,23 @@ class ClaudeAdapter(BaseAdapter):
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context, policy=policy)
+        eff_pinned = self.resolve_pinned_memories(store, pinned_memories)
+        prompt = build_worker_prompt(
+            member,
+            unread,
+            db_path,
+            cli_bin,
+            warm_context=warm_context,
+            policy=policy,
+            pinned_memories=eff_pinned,
+        )
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -1090,6 +1196,7 @@ class GeminiAdapter(BaseAdapter):
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
@@ -1097,7 +1204,16 @@ class GeminiAdapter(BaseAdapter):
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context, policy=policy)
+        eff_pinned = self.resolve_pinned_memories(store, pinned_memories)
+        prompt = build_worker_prompt(
+            member,
+            unread,
+            db_path,
+            cli_bin,
+            warm_context=warm_context,
+            policy=policy,
+            pinned_memories=eff_pinned,
+        )
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -1333,6 +1449,7 @@ class OpenCodeAdapter(BaseAdapter):
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
@@ -1340,6 +1457,7 @@ class OpenCodeAdapter(BaseAdapter):
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         cli_bin = resolve_cli_bin(repo_root)
+        eff_pinned = self.resolve_pinned_memories(store, pinned_memories)
         prompt = build_worker_prompt(
             member,
             unread,
@@ -1347,6 +1465,7 @@ class OpenCodeAdapter(BaseAdapter):
             cli_bin,
             warm_context=warm_context,
             policy=policy,
+            pinned_memories=eff_pinned,
         )
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
@@ -1470,6 +1589,7 @@ class CommandAdapter(BaseAdapter):
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         del fork_session_id
         ws_path = self.resolve_workspace(member, repo_root)
@@ -1493,7 +1613,16 @@ class CommandAdapter(BaseAdapter):
             )
 
         cli_bin = resolve_cli_bin(repo_root)
-        prompt = build_worker_prompt(member, unread, db_path, cli_bin, warm_context=warm_context, policy=policy)
+        eff_pinned = self.resolve_pinned_memories(store, pinned_memories)
+        prompt = build_worker_prompt(
+            member,
+            unread,
+            db_path,
+            cli_bin,
+            warm_context=warm_context,
+            policy=policy,
+            pinned_memories=eff_pinned,
+        )
         env = self.build_env(member, unread, db_path, repo_root)
         eff_timeout = self.resolve_timeout(timeout)
 
@@ -1658,8 +1787,10 @@ class MockAdapter(BaseAdapter):
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         del timeout, fork_session_id, on_process_start, policy
+        eff_pinned = self.resolve_pinned_memories(store, pinned_memories)
         ws_path = self.resolve_workspace(member, repo_root)
         db_path = self.resolve_db_for_logs(ws_path, store)
         log_path = get_worker_log_path(db_path, member.name)
@@ -1831,6 +1962,8 @@ class MockAdapter(BaseAdapter):
             store.post_message(member.name, reply_text, channel=reply_channel)
 
         log_lines: List[str] = []
+        if eff_pinned:
+            log_lines.append(f"[pinned_memories] injected ({len(eff_pinned)} entries)")
         if warm_context and warm_context.strip():
             log_lines.append(f"[warm_context] injected ({len(warm_context)} chars)\n{warm_context.strip()}")
         log_lines.append(reply_text)
@@ -1856,6 +1989,7 @@ class PythonWorkerContext:
     workspace_path: Path
     warm_context: Optional[str] = None
     policy: Optional[Dict[str, Any]] = None
+    pinned_memories: List[Any] = field(default_factory=list)
 
     def post(self, text: str, channel: Optional[str] = None) -> MessageRecord:
         if self.store is None:
@@ -1886,6 +2020,41 @@ class PythonWorkerContext:
             viewer=self.member.name,
             mentions_only=mentions_only,
             limit=limit,
+        )
+
+    def get_memory(
+        self,
+        key: str,
+        namespace: str = "global",
+    ) -> Optional[Any]:
+        if self.store is None:
+            raise RuntimeError("No SwarmStore attached to PythonWorkerContext")
+        if not hasattr(self.store, "get_memory"):
+            return None
+        return self.store.get_memory(key, namespace=namespace)
+
+    def set_memory(
+        self,
+        key: str,
+        value: str,
+        *,
+        namespace: str = "global",
+        tags: Optional[Sequence[str]] = None,
+        pinned: Optional[bool] = None,
+        source_seq: Optional[int] = None,
+    ) -> Any:
+        if self.store is None:
+            raise RuntimeError("No SwarmStore attached to PythonWorkerContext")
+        if not hasattr(self.store, "set_memory"):
+            raise RuntimeError("Attached SwarmStore does not support set_memory")
+        return self.store.set_memory(
+            key,
+            value,
+            namespace=namespace,
+            author=self.member.name,
+            tags=tags,
+            pinned=pinned,
+            source_seq=source_seq,
         )
 
     def is_interrupted(self) -> bool:
@@ -1962,6 +2131,7 @@ class PythonCallableAdapter(BaseAdapter):
         fork_session_id: Optional[str] = None,
         on_process_start: Optional[ProcessStartCallback] = None,
         policy: Optional[Dict[str, Any]] = None,
+        pinned_memories: Optional[Sequence[Any]] = None,
     ) -> AdapterResult:
         del timeout, fork_session_id, on_process_start
         ws_path = self.resolve_workspace(member, repo_root)
@@ -1969,6 +2139,7 @@ class PythonCallableAdapter(BaseAdapter):
         log_path = get_worker_log_path(db_path, member.name)
         max_seq = unread[-1].seq if unread else member.last_seen_seq
         session_id = member.session_id or f"py-{member.name}"
+        eff_pinned = self.resolve_pinned_memories(store, pinned_memories)
 
         fn = self._resolve_callable(member)
         if fn is None:
@@ -1989,6 +2160,7 @@ class PythonCallableAdapter(BaseAdapter):
             workspace_path=ws_path,
             warm_context=warm_context,
             policy=policy,
+            pinned_memories=eff_pinned,
         )
 
         try:

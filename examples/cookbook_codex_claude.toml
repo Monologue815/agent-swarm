@@ -29,6 +29,13 @@ topic = "Backend & frontend API contract coordination"
 name = "qa"
 topic = "Verification reports, pre-merge checks, and test failures"
 
+[[memory]]
+namespace = "global"
+key = "api.convention"
+value = "Return JSON {ok: bool, error?: str} with UTC ISO-8601 timestamps; zero third-party deps."
+tags = ["arch", "api"]
+pinned = true
+
 [[workers]]
 name = "backend"
 driver = "codex"

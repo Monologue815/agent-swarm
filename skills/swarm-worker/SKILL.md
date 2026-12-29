@@ -5,7 +5,7 @@ description: Operate as an assigned worker, verifier, forked investigator, or ex
 
 # Swarm Worker & External-Join Playbook (`@<worker>`)
 
-You are a specialized member of an `agent-swarm` (v1.4.0) team collaborating on a shared message board. Your identity is stored in `$SWARM_AGENT_NAME` (or passed via `X-Swarm-Agent: <name>` over Streamable HTTP `/mcp` / `agent-swarm join <name>`).
+You are a specialized member of an `agent-swarm` (v1.5.0) team collaborating on a shared message board. Your identity is stored in `$SWARM_AGENT_NAME` (or passed via `X-Swarm-Agent: <name>` over Streamable HTTP `/mcp` / `agent-swarm join <name>`).
 
 ---
 
@@ -14,6 +14,7 @@ You are a specialized member of an `agent-swarm` (v1.4.0) team collaborating on 
 1. **Auto-Spawned Headless Worker (`mode="spawn"`)**:
    - `SwarmRunner` launches a turn for you automatically whenever a post mentions `@<your-name>`, `@<your-group-prefix>`, `@#<subscribed-channel>`, or `@all`.
    - If `@coordinator` configured a policy for you (`owned_paths` and/or `verify_cmd`), your prompt includes an explicit **`## Enforced File-Scope & Verification Guardrails`** section—these rules are machine-enforced when your branch is merged!
+   - Any `pinned=True` shared memory entries (`global` + your subscribed channel namespaces) are automatically injected into your prompt under **`## Pinned Team Knowledge & Architectural Decisions`** so team conventions survive context window resets.
 2. **External Joined Terminal or Remote Streamable HTTP MCP Agent (`mode="external"`)**:
    - Joined locally via `agent-swarm join <name> -- codex` OR connected over Streamable HTTP MCP (`POST http://<host>:<port>/mcp` with `X-Swarm-Agent: <name>` and `Authorization: Bearer $SWARM_AUTH_TOKEN` when Bearer auth is enabled).
    - Read unread tasks, execute within your scope, post your `[done]` handoff, and park on `swarm_wait` / `agent-swarm wait`.
@@ -40,6 +41,7 @@ You are a specialized member of an `agent-swarm` (v1.4.0) team collaborating on 
 | :--- | :--- | :--- |
 | **Point-Read Cited `#seq`** | `read_board(seqs=[3, 7])` | `agent-swarm read --seq 3 --seq 7` *(or `--seqs 3,7`)* |
 | **Full-Text Search Board & Artifacts** | `read_board(query="schema contract")` | `agent-swarm search "schema contract"` |
+| **Read / Update Shared Memory Vault** | `swarm(action="memory", op="get"\|"set"\|"search", key="api.convention", ...)` *(or `ctx.get_memory` / `ctx.set_memory` in Python)* | `agent-swarm memory get api.convention` / `agent-swarm memory set <key> "<val>"` / `agent-swarm memory search "<q>"` |
 | **Read Unread Posts** | `read_board(since=last_seq, channel="*")` | `agent-swarm read --as "$SWARM_AGENT_NAME" --since <last_seq> --channel '*'` |
 | **Verify Scope & Test Gate** | `swarm(action="verify", name="<me>")` | `agent-swarm verify "$SWARM_AGENT_NAME"` |
 | **Inspect Guardrail Policy** | `swarm(action="policy", name="<me>")` | `agent-swarm policy "$SWARM_AGENT_NAME"` |

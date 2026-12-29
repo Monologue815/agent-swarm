@@ -51,6 +51,8 @@ _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 _TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _CHECKPOINT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _HOOK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_MEMORY_NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_MEMORY_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,95}$")
 _CHANNEL_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@#([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEMBER_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@])@([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
 _MEDIA_LINE_RE = re.compile(r"(?:^|[\s>*(\[-])(screenshot|artifact):\s*(.+)$", re.IGNORECASE)
@@ -126,6 +128,31 @@ def validate_hook_id(hook_id: str) -> str:
             f"Invalid hook_id {hook_id!r}: must match lowercase [a-z0-9][a-z0-9_-]{{0,47}}"
         )
     return hook_id
+
+
+def validate_memory_namespace(namespace: str = "global") -> str:
+    """Validate a memory namespace (default 'global', lowercase [a-z0-9][a-z0-9_-]{0,31})."""
+    if not isinstance(namespace, str) or not _MEMORY_NAMESPACE_RE.match(namespace):
+        raise ValueError(
+            f"Invalid memory namespace {namespace!r}: must match lowercase [a-z0-9][a-z0-9_-]{{0,31}}"
+        )
+    return namespace
+
+
+def validate_memory_key(key: str) -> str:
+    """Validate a memory key ([a-zA-Z0-9][a-zA-Z0-9._/-]{0,95}, rejecting '..', '//', or trailing '/')."""
+    if (
+        not isinstance(key, str)
+        or not _MEMORY_KEY_RE.match(key)
+        or ".." in key
+        or "//" in key
+        or key.endswith("/")
+    ):
+        raise ValueError(
+            f"Invalid memory key {key!r}: must match [a-zA-Z0-9][a-zA-Z0-9._/-]{{0,95}} "
+            "without '..', whitespace, or leading/trailing '/'"
+        )
+    return key
 
 
 def parse_mentions(text: str) -> tuple[list[str], list[str], bool]:
@@ -503,6 +530,34 @@ class HookRecord:
             "secret": exposed_secret,
             "enabled": bool(self.enabled),
             "timeout_sec": float(self.timeout_sec),
+            "created_at": _epoch_to_iso(self.created_at),
+            "updated_at": _epoch_to_iso(self.updated_at),
+        }
+
+
+@dataclass
+class MemoryRecord:
+    namespace: str
+    key: str
+    value: str
+    author: str = "coordinator"
+    tags: list[str] = field(default_factory=list)
+    pinned: bool = False
+    version: int = 1
+    source_seq: Optional[int] = None
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "namespace": self.namespace,
+            "key": self.key,
+            "value": self.value,
+            "author": self.author,
+            "tags": list(self.tags),
+            "pinned": bool(self.pinned),
+            "version": int(self.version),
+            "source_seq": self.source_seq,
             "created_at": _epoch_to_iso(self.created_at),
             "updated_at": _epoch_to_iso(self.updated_at),
         }
@@ -1205,6 +1260,65 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    raw_memory = raw.get("memory", sec.get("memory", []))
+    if raw_memory is None:
+        raw_memory = []
+    if not isinstance(raw_memory, list):
+        raise ValueError("'memory' must be an array of tables")
+    memory_entries: list[dict[str, Any]] = []
+    seen_mem_keys: set[tuple[str, str]] = set()
+    for idx, m_item in enumerate(raw_memory):
+        m_obj = m_item.to_dict() if isinstance(m_item, MemoryRecord) else m_item
+        if not isinstance(m_obj, dict):
+            raise ValueError(f"memory[{idx}] must be a table")
+
+        raw_ns = m_obj.get("namespace")
+        if raw_ns is None or (isinstance(raw_ns, str) and not raw_ns.strip()):
+            m_ns = "global"
+        else:
+            m_ns = validate_memory_namespace(raw_ns)
+
+        raw_mkey = m_obj.get("key")
+        if not isinstance(raw_mkey, str):
+            raise ValueError(f"memory[{idx}].key must be a string")
+        m_key = validate_memory_key(raw_mkey)
+
+        if (m_ns, m_key) in seen_mem_keys:
+            raise ValueError(f"Duplicate memory entry ({m_ns!r}, {m_key!r}) in config")
+        seen_mem_keys.add((m_ns, m_key))
+
+        raw_mval = m_obj.get("value", "")
+        if not isinstance(raw_mval, str):
+            raise ValueError(f"memory[{idx}].value must be a string")
+
+        raw_mtags = m_obj.get("tags", [])
+        if raw_mtags is None:
+            raw_mtags = []
+        if isinstance(raw_mtags, str):
+            mtag_items = [t.strip() for t in raw_mtags.split(",") if t.strip()]
+        elif isinstance(raw_mtags, list) and all(isinstance(t, str) for t in raw_mtags):
+            mtag_items = [t.strip() for t in raw_mtags if t.strip()]
+        else:
+            raise ValueError(f"memory[{idx}].tags must be a list of strings")
+        m_tags: list[str] = []
+        for tg in mtag_items:
+            if tg not in m_tags:
+                m_tags.append(tg)
+
+        raw_mpinned = m_obj.get("pinned", False)
+        if not isinstance(raw_mpinned, bool):
+            raise ValueError(f"memory[{idx}].pinned must be a boolean")
+
+        memory_entries.append(
+            {
+                "namespace": m_ns,
+                "key": m_key,
+                "value": raw_mval,
+                "tags": m_tags,
+                "pinned": raw_mpinned,
+            }
+        )
+
     return {
         "title": title,
         "quota_fallback": quota_fallback,
@@ -1215,6 +1329,7 @@ def _normalize_swarm_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
         "workers": workers,
         "tasks": tasks,
         "hooks": hooks,
+        "memory": memory_entries,
     }
 
 
@@ -1417,6 +1532,16 @@ def dump_swarm_config_toml(config: dict[str, Any]) -> str:
         lines.append(f"target = {_format_toml_basic_string(h['target'])}")
         lines.append(f"enabled = {_format_toml_value(bool(h.get('enabled', True)))}")
         lines.append(f"timeout_sec = {_format_toml_value(float(h.get('timeout_sec', 10.0)))}")
+        lines.append("")
+
+    for mem in norm.get("memory", []):
+        lines.append("[[memory]]")
+        lines.append(f"namespace = {_format_toml_basic_string(mem['namespace'])}")
+        lines.append(f"key = {_format_toml_basic_string(mem['key'])}")
+        lines.append(f"pinned = {_format_toml_value(bool(mem.get('pinned', False)))}")
+        if mem.get("tags"):
+            lines.append(f"tags = {_format_toml_value(mem['tags'])}")
+        lines.append(f"value = {_format_toml_multiline_or_basic(mem.get('value', ''))}")
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

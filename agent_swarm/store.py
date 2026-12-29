@@ -20,6 +20,7 @@ from agent_swarm.protocol import (
     ChannelRecord,
     HookRecord,
     MemberRecord,
+    MemoryRecord,
     MessageRecord,
     PRIVILEGED_VIEWERS,
     TaskRecord,
@@ -41,6 +42,8 @@ from agent_swarm.protocol import (
     validate_checkpoint_id,
     validate_hook_id,
     validate_member_name,
+    validate_memory_key,
+    validate_memory_namespace,
     validate_task_id,
 )
 
@@ -361,6 +364,26 @@ class SwarmStore:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_hook_deliveries_hook_id ON hook_deliveries(hook_id, id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS knowledge_memory (
+                    namespace TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    author TEXT NOT NULL DEFAULT 'coordinator',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    source_seq INTEGER,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (namespace, key)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_memory_pinned ON knowledge_memory(pinned, updated_at)"
             )
             try:
                 conn.execute(
@@ -1604,6 +1627,7 @@ class SwarmStore:
 
         ch_row = conn.execute("SELECT COUNT(*) AS cnt FROM channels").fetchone()
         channel_count = int(ch_row["cnt"]) if ch_row is not None else 0
+        mem_total, mem_pinned = self._memory_counts(conn)
 
         dirs_writable = True
         for sub in ("artifacts", "logs"):
@@ -1625,6 +1649,8 @@ class SwarmStore:
             "head_seq": head,
             "member_counts": member_counts,
             "channel_count": channel_count,
+            "memory_count": mem_total,
+            "pinned_memory_count": mem_pinned,
             "dirs_writable": dirs_writable,
         }
 
@@ -2620,6 +2646,7 @@ class SwarmStore:
             ).fetchall()
 
         recent_messages = [self._row_to_message(r).to_dict() for r in reversed(msg_rows)]
+        mem_total, mem_pinned = self._memory_counts(conn)
 
         return {
             "title": self.get_title(),
@@ -2628,6 +2655,8 @@ class SwarmStore:
             "members": [m.to_dict() for m in self.list_members(include_killed=True)],
             "channels": [c.to_dict() for c in self.list_channels(include_archived=False)],
             "task_counts": self.build_task_graph().get("counts", {}),
+            "memory_count": mem_total,
+            "pinned_memory_count": mem_pinned,
             "telemetry": self.get_telemetry_summary(recent_limit=5),
             "stall": self.detect_stall(),
             "messages": recent_messages,
@@ -3552,3 +3581,286 @@ class SwarmStore:
             "checkpoint_ms": round(checkpoint_ms, 2),
             "total_elapsed_ms": round(total_elapsed_ms, 2),
         }
+
+    # ------------------------------------------------------------------
+    # Versioned Shared Knowledge Base & Agent Memory Vault (v1.5.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _memory_counts(conn: sqlite3.Connection) -> tuple[int, int]:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0) AS pinned_cnt
+            FROM knowledge_memory
+            """
+        ).fetchone()
+        if row is None:
+            return (0, 0)
+        return (int(row["total"]), int(row["pinned_cnt"]))
+
+    @staticmethod
+    def _row_to_memory(row: sqlite3.Row) -> MemoryRecord:
+        return MemoryRecord(
+            namespace=str(row["namespace"]),
+            key=str(row["key"]),
+            value=str(row["value"]),
+            author=str(row["author"] or "coordinator"),
+            tags=list(json.loads(row["tags_json"])),
+            pinned=bool(row["pinned"]),
+            version=int(row["version"]),
+            source_seq=int(row["source_seq"]) if row["source_seq"] is not None else None,
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _normalize_memory_tags(tags: Optional[Union[Sequence[str], str]]) -> list[str]:
+        if tags is None:
+            return []
+        if isinstance(tags, str):
+            raw_items = [t.strip() for t in tags.split(",") if t.strip()]
+        elif isinstance(tags, (list, tuple)):
+            raw_items = [str(t).strip() for t in tags if t is not None and str(t).strip()]
+        else:
+            raise ValueError("tags must be a sequence of strings")
+        out: list[str] = []
+        for item in raw_items:
+            if item not in out:
+                out.append(item)
+        return out
+
+    def set_memory(
+        self,
+        key: str,
+        value: str,
+        *,
+        namespace: str = "global",
+        author: str = "coordinator",
+        tags: Optional[Sequence[str]] = None,
+        pinned: Optional[bool] = None,
+        source_seq: Optional[int] = None,
+    ) -> MemoryRecord:
+        """Create or update a versioned shared memory entry in (namespace, key)."""
+        norm_ns = validate_memory_namespace("global" if namespace is None else namespace)
+        norm_key = validate_memory_key(key)
+        if not isinstance(value, str):
+            raise ValueError("memory value must be a string")
+        clean_author = (
+            author.strip() if isinstance(author, str) and author.strip() else "coordinator"
+        )
+        norm_tags = self._normalize_memory_tags(tags) if tags is not None else None
+
+        with self._write_tx() as conn:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(updated_at), 0.0) AS max_ts FROM knowledge_memory"
+            ).fetchone()
+            prev_max = float(max_row["max_ts"]) if max_row is not None else 0.0
+            now_epoch = max(time.time(), prev_max + 1e-6)
+
+            existing = conn.execute(
+                "SELECT * FROM knowledge_memory WHERE namespace = ? AND key = ?",
+                (norm_ns, norm_key),
+            ).fetchone()
+
+            if existing is None:
+                eff_tags = norm_tags if norm_tags is not None else []
+                eff_pinned = 1 if bool(pinned) else 0
+                eff_seq = int(source_seq) if source_seq is not None else None
+                conn.execute(
+                    """
+                    INSERT INTO knowledge_memory (
+                        namespace, key, value, author, tags_json, pinned,
+                        version, source_seq, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    """,
+                    (
+                        norm_ns,
+                        norm_key,
+                        value,
+                        clean_author,
+                        json.dumps(eff_tags, ensure_ascii=False),
+                        eff_pinned,
+                        eff_seq,
+                        now_epoch,
+                        now_epoch,
+                    ),
+                )
+            else:
+                new_ver = int(existing["version"]) + 1
+                eff_tags = (
+                    norm_tags
+                    if norm_tags is not None
+                    else list(json.loads(existing["tags_json"]))
+                )
+                eff_pinned = (
+                    int(existing["pinned"])
+                    if pinned is None
+                    else (1 if bool(pinned) else 0)
+                )
+                eff_seq = (
+                    int(source_seq)
+                    if source_seq is not None
+                    else (
+                        int(existing["source_seq"])
+                        if existing["source_seq"] is not None
+                        else None
+                    )
+                )
+                conn.execute(
+                    """
+                    UPDATE knowledge_memory
+                    SET value = ?,
+                        author = ?,
+                        tags_json = ?,
+                        pinned = ?,
+                        version = ?,
+                        source_seq = ?,
+                        updated_at = ?
+                    WHERE namespace = ? AND key = ?
+                    """,
+                    (
+                        value,
+                        clean_author,
+                        json.dumps(eff_tags, ensure_ascii=False),
+                        eff_pinned,
+                        new_ver,
+                        eff_seq,
+                        now_epoch,
+                        norm_ns,
+                        norm_key,
+                    ),
+                )
+
+            row = conn.execute(
+                "SELECT * FROM knowledge_memory WHERE namespace = ? AND key = ?",
+                (norm_ns, norm_key),
+            ).fetchone()
+            return self._row_to_memory(row)
+
+    def get_memory(
+        self,
+        key: str,
+        *,
+        namespace: str = "global",
+    ) -> Optional[MemoryRecord]:
+        norm_ns = validate_memory_namespace("global" if namespace is None else namespace)
+        norm_key = validate_memory_key(key)
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT * FROM knowledge_memory WHERE namespace = ? AND key = ?",
+            (norm_ns, norm_key),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_memory(row)
+
+    def list_memory(
+        self,
+        *,
+        namespace: Optional[str] = None,
+        pinned_only: bool = False,
+        tag: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[MemoryRecord]:
+        if limit <= 0:
+            return []
+        conn = self._get_conn()
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if namespace is not None and namespace != "" and namespace != "*":
+            norm_ns = validate_memory_namespace(namespace)
+            clauses.append("namespace = ?")
+            params.append(norm_ns)
+        if pinned_only:
+            clauses.append("pinned = 1")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"""
+            SELECT * FROM knowledge_memory
+            {where_sql}
+            ORDER BY pinned DESC, updated_at DESC, namespace ASC, key ASC
+            """,
+            tuple(params),
+        ).fetchall()
+
+        want_tag = str(tag).strip().lower() if (tag is not None and str(tag).strip()) else None
+        cap = int(limit)
+        results: list[MemoryRecord] = []
+        for row in rows:
+            rec = self._row_to_memory(row)
+            if want_tag is not None and all(t.lower() != want_tag for t in rec.tags):
+                continue
+            results.append(rec)
+            if len(results) >= cap:
+                break
+        return results
+
+    def search_memory(
+        self,
+        query: str,
+        *,
+        namespace: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[MemoryRecord]:
+        if not isinstance(query, str) or not query.strip() or limit <= 0:
+            return []
+        word_tokens, raw_parts = self._extract_search_tokens(query)
+        terms = [t.lower() for t in (word_tokens if word_tokens else raw_parts) if t]
+        if not terms:
+            return []
+
+        conn = self._get_conn()
+        if namespace is not None and namespace != "" and namespace != "*":
+            norm_ns = validate_memory_namespace(namespace)
+            rows = conn.execute(
+                """
+                SELECT * FROM knowledge_memory
+                WHERE namespace = ?
+                ORDER BY pinned DESC, updated_at DESC, namespace ASC, key ASC
+                """,
+                (norm_ns,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM knowledge_memory
+                ORDER BY pinned DESC, updated_at DESC, namespace ASC, key ASC
+                """
+            ).fetchall()
+
+        cap = int(limit)
+        matches: list[MemoryRecord] = []
+        for row in rows:
+            rec = self._row_to_memory(row)
+            haystack = f"{rec.namespace}\n{rec.key}\n{rec.value}\n{' '.join(rec.tags)}".lower()
+            if all(term in haystack for term in terms):
+                matches.append(rec)
+                if len(matches) >= cap:
+                    break
+        return matches
+
+    def delete_memory(
+        self,
+        key: str,
+        *,
+        namespace: str = "global",
+    ) -> bool:
+        norm_ns = validate_memory_namespace("global" if namespace is None else namespace)
+        norm_key = validate_memory_key(key)
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT key FROM knowledge_memory WHERE namespace = ? AND key = ?",
+                (norm_ns, norm_key),
+            ).fetchone()
+            if existing is None:
+                return False
+            conn.execute(
+                "DELETE FROM knowledge_memory WHERE namespace = ? AND key = ?",
+                (norm_ns, norm_key),
+            )
+            return True

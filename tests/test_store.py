@@ -1133,6 +1133,121 @@ Keep 100% Python 3.9 compatibility."""
         self.assertEqual(self.store.head_seq(), head_before)
         self.assertEqual(list_registered_swarms(registry_path=bench_reg), [])
 
+    def test_v150_versioned_knowledge_memory_store_and_toml(self) -> None:
+        from agent_swarm.protocol import (
+            MemoryRecord,
+            validate_memory_key,
+            validate_memory_namespace,
+        )
+
+        # 1. Namespace & key validation rules
+        self.assertEqual(validate_memory_namespace("global"), "global")
+        self.assertEqual(validate_memory_namespace("arch_v2-team"), "arch_v2-team")
+        self.assertEqual(validate_memory_key("api/auth.jwt-v2_key"), "api/auth.jwt-v2_key")
+
+        for bad_ns in ("", "Upper", "bad space", "-lead", "a/b", "../x"):
+            with self.subTest(bad_ns=bad_ns):
+                with self.assertRaises(ValueError):
+                    validate_memory_namespace(bad_ns)
+
+        for bad_key in ("", "../escape", "a/../b", "/leading", "trailing/", "bad space", "-lead"):
+            with self.subTest(bad_key=bad_key):
+                with self.assertRaises(ValueError):
+                    validate_memory_key(bad_key)
+
+        # 2. Versioned set_memory (v1 -> v2 preserving pinned & tags when None), get, list, search, digest, delete
+        m_v1 = self.store.set_memory(
+            "api.auth",
+            "Use Bearer tokens on /mcp",
+            namespace="arch",
+            author="core",
+            tags=["security", "auth"],
+            pinned=True,
+            source_seq=42,
+        )
+        self.assertIsInstance(m_v1, MemoryRecord)
+        self.assertEqual(m_v1.version, 1)
+        self.assertTrue(m_v1.pinned)
+        self.assertEqual(m_v1.tags, ["security", "auth"])
+        self.assertEqual(m_v1.source_seq, 42)
+        d1 = m_v1.to_dict()
+        self.assertEqual(d1["namespace"], "arch")
+        self.assertEqual(d1["key"], "api.auth")
+        self.assertEqual(d1["version"], 1)
+
+        m_v2 = self.store.set_memory(
+            "api.auth",
+            "Use constant-time hmac.compare_digest Bearer tokens on /mcp",
+            namespace="arch",
+            author="interfaces",
+        )
+        self.assertEqual(m_v2.version, 2)
+        self.assertTrue(m_v2.pinned, "Updating value with pinned=None must preserve existing pinned=True")
+        self.assertEqual(m_v2.tags, ["security", "auth"], "Updating value with tags=None must preserve existing tags")
+        self.assertEqual(m_v2.author, "interfaces")
+
+        self.store.set_memory(
+            "db.wal",
+            "SQLite WAL busy_timeout=15000ms",
+            namespace="global",
+            author="core",
+            tags=["sqlite", "perf"],
+            pinned=False,
+        )
+
+        fetched = self.store.get_memory("api.auth", namespace="arch")
+        assert fetched is not None
+        self.assertEqual(fetched.version, 2)
+        self.assertIn("compare_digest", fetched.value)
+        self.assertIsNone(self.store.get_memory("nonexistent", namespace="arch"))
+
+        pinned_only = self.store.list_memory(pinned_only=True)
+        self.assertEqual([(m.namespace, m.key) for m in pinned_only], [("arch", "api.auth")])
+
+        by_ns = self.store.list_memory(namespace="global")
+        self.assertEqual([(m.namespace, m.key) for m in by_ns], [("global", "db.wal")])
+
+        by_tag = self.store.list_memory(tag="sqlite")
+        self.assertEqual([(m.namespace, m.key) for m in by_tag], [("global", "db.wal")])
+
+        hits = self.store.search_memory("compare_digest security")
+        self.assertEqual([(m.namespace, m.key) for m in hits], [("arch", "api.auth")])
+        self.assertEqual(self.store.search_memory("compare_digest", namespace="global"), [])
+
+        digest = self.store.get_board_digest()
+        self.assertEqual(digest.get("memory_count"), 2)
+        self.assertEqual(digest.get("pinned_memory_count"), 1)
+        hc = self.store.health_check()
+        self.assertEqual(hc.get("memory_count"), 2)
+        self.assertEqual(hc.get("pinned_memory_count"), 1)
+
+        self.assertTrue(self.store.delete_memory("db.wal", namespace="global"))
+        self.assertFalse(self.store.delete_memory("db.wal", namespace="global"))
+        self.assertEqual(len(self.store.list_memory()), 1)
+
+        # 3. [[memory]] TOML parsing & dump round-trip
+        toml_mem = (
+            'title = "Memory Enabled Swarm"\n\n'
+            "[[memory]]\n"
+            'namespace = "arch"\n'
+            'key = "python.target"\n'
+            'value = "Python 3.9+ zero external deps"\n'
+            'tags = ["python", "stdlib"]\n'
+            "pinned = true\n"
+        )
+        cfg = parse_swarm_config_text(toml_mem)
+        self.assertEqual(len(cfg["memory"]), 1)
+        self.assertEqual(cfg["memory"][0]["namespace"], "arch")
+        self.assertEqual(cfg["memory"][0]["key"], "python.target")
+        self.assertTrue(cfg["memory"][0]["pinned"])
+
+        dumped = dump_swarm_config_toml(cfg)
+        cfg2 = parse_swarm_config_text(dumped)
+        self.assertEqual(len(cfg2["memory"]), 1)
+        self.assertEqual(cfg2["memory"][0]["key"], "python.target")
+        self.assertEqual(cfg2["memory"][0]["tags"], ["python", "stdlib"])
+        self.assertTrue(cfg2["memory"][0]["pinned"])
+
 
 if __name__ == "__main__":
     unittest.main()

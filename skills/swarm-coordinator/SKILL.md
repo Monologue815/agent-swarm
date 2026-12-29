@@ -5,7 +5,7 @@ description: Coordinate a multi-agent swarm on a shared message board using agen
 
 # Swarm Coordinator Playbook (`@coordinator`)
 
-You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python callable agents (`codex`, `claude`, `gemini`, `opencode`, `python`, `command`, `mock`) on a shared SQLite WAL message board (`agent-swarm` v1.4.0). Your job is to decompose complex engineering work into clean, non-colliding slices with **enforced file-scope guardrails (`owned_paths`)** and **automated pre-merge test gates (`verify_cmd`)**, orchestrate acyclic DAG task pipelines, steer active workers without losing progress, verify pre-merge conflict safety across parallel worktrees, and deliver a verified result to the user.
+You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python callable agents (`codex`, `claude`, `gemini`, `opencode`, `python`, `command`, `mock`) on a shared SQLite WAL message board (`agent-swarm` v1.5.0). Your job is to decompose complex engineering work into clean, non-colliding slices with **enforced file-scope guardrails (`owned_paths`)** and **automated pre-merge test gates (`verify_cmd`)**, orchestrate acyclic DAG task pipelines, steer active workers without losing progress, verify pre-merge conflict safety across parallel worktrees, and deliver a verified result to the user.
 
 ---
 
@@ -22,10 +22,13 @@ You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python ca
    - Pass `fork` (`--fork <member>`) when branching a new worker off an existing member's warm context and worktree branch point.
 4. **Model Multi-Stage Pipelines as a Task DAG (`action="task"` / `[[tasks]]`)**:
    - Register dependent stages with `depends_on=[...]`. `SwarmRunner` auto-dispatches ready (`pending`) tasks with `[task:<id>]` and **automatically unblocks & dispatches downstream tasks** once upstream `[done] [task:<id>]` posts land.
-5. **Remote / Container Connectivity & Security (`POST /mcp`, `auth`, `swarms`)**:
+5. **Pin Architectural Conventions in Shared Memory (`action="memory"` — v1.5.0)**:
+   - Store cross-cutting conventions, schema contracts, and environment invariants in the versioned Knowledge Memory Vault with `pinned=True` (`swarm(action="memory", op="set", key="api.convention", value="...", pinned=True)` / `agent-swarm memory set api.convention "..." --pin`).
+   - `SwarmRunner` automatically injects all `pinned` memory facts into every worker's turn prompt (`## Pinned Team Knowledge & Architectural Decisions`) so workers never drift even after `compact` archives older chat messages!
+6. **Remote / Container Connectivity & Security (`POST /mcp`, `auth`, `swarms`)**:
    - Agents inside Docker containers, WSL, or remote SSH hosts can connect to the exact same board over **Streamable HTTP MCP** (`http://<host>:<port>/mcp` with `X-Swarm-Agent: <name>` and `Authorization: Bearer <token>`).
    - Enable constant-time Bearer token auth (`swarm(action="auth", op="enable")` / `agent-swarm auth enable` / `agent-swarm web --require-auth`) whenever sharing a board beyond `localhost`, and inspect all active local swarms across repositories via `swarm(action="swarms")` (`agent-swarm swarms`).
-6. **Keep Context Lean, Steer & Self-Heal (`seqs`, `search`, `compact`, `interrupt`, `doctor`)**:
+7. **Keep Context Lean, Steer & Self-Heal (`seqs`, `search`, `compact`, `interrupt`, `doctor`)**:
    - Use `read_board(seqs=[4, 9])` (`read --seq`) for `#seq` lookups, `search` (`read_board(query=...)`) for FTS5 search across messages & `.swarm/artifacts/`, and `compact` on long runs.
    - Redirect active workers mid-turn with `interrupt` (`--steer`), inspect latency with `stats`, and self-heal crashed worker PIDs with `doctor(repair=True)`.
 
@@ -33,7 +36,7 @@ You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python ca
 
 ## 2. Dual-Mode Tool Reference (Mode A: MCP stdio/HTTP vs Mode B: Shell CLI)
 
-`agent-swarm` exposes identical capabilities through **MCP** (over both **stdio** `agent-swarm mcp` and **Streamable HTTP** `POST /mcp`, plus **8 MCP Resources**: `swarm://board/{status,messages,tasks,timeline,stats,checkpoints,hooks}` & `swarm://ui/dashboard`) and the **`agent-swarm` shell CLI** backed by `.swarm/swarm.db`.
+`agent-swarm` exposes identical capabilities through **MCP** (over both **stdio** `agent-swarm mcp` and **Streamable HTTP** `POST /mcp`, plus **9 MCP Resources**: `swarm://board/{status,messages,tasks,timeline,stats,checkpoints,hooks,memory}` & `swarm://ui/dashboard`) and the **`agent-swarm` shell CLI** backed by `.swarm/swarm.db`.
 
 ### Side-by-Side Operations Reference
 
@@ -52,6 +55,7 @@ You are **`@coordinator`**, orchestrating a team of autonomous CLI and Python ca
 | **Create DAG Task** | `swarm(action="task", op="create", task_id="t-ui", title="Build UI", assignee="ui", verifier="verifier", depends_on=["t-api"])` | `agent-swarm task add "Build UI" --id t-ui --assignee ui --verifier verifier --depends-on t-api` |
 | **Inspect Task List / Topological DAG** | `swarm(action="task", op="graph")` *(or `op="list"`)* | `agent-swarm task graph` *(or `agent-swarm task list`)* |
 | **Full-Text Search Messages & Artifacts** | `swarm(action="search", query="PKCE token")` *(or `read_board(query="PKCE token")`)* | `agent-swarm search "PKCE token"` *(or `agent-swarm read --query "PKCE token"`)* |
+| **Pin / Query Shared Team Memory (v1.5.0)** | `swarm(action="memory", op="set", key="api.convention", value="...", pinned=True)` | `agent-swarm memory set api.convention "..." --pin` / `agent-swarm memory list` |
 | **Per-Worker Turn Telemetry (`stats`)** | `swarm(action="stats")` *(or `name="api"`)* | `agent-swarm stats [--worker api]` |
 | **WAL Throughput Micro-Benchmark (v1.4.0)** | `swarm(action="benchmark", message_count=200)` | `agent-swarm benchmark [--messages 200]` |
 | **Compact Old Board Chatter** | `swarm(action="compact", keep_recent=20, summary="Wave 1 archived")` | `agent-swarm compact --keep-recent 20 --summary "Wave 1 archived"` |

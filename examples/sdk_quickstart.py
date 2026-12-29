@@ -51,17 +51,26 @@ def run_sdk_quickstart(target_dir: Optional[Path] = None) -> int:
         tag_match = _TASK_TAG_RE.search(latest_text)
         task_tag = f"[task:{tag_match.group(1)}] " if tag_match else ""
 
+        conv = ctx.get_memory("api.convention")
+        assert conv is not None and conv.version == 1 and conv.pinned is True
+        updated_conv = ctx.set_memory(
+            "api.convention",
+            f"{conv.value} [verified by analyzer]",
+        )
+        assert updated_conv.version == 2 and updated_conv.pinned is True
+
         metrics = {
             "engine": "agent-swarm",
-            "version": "1.1.0",
+            "version": "1.5.0",
             "zero_deps": True,
+            "convention": updated_conv.value,
             "transports": ["sqlite-local", "stdio-mcp", "streamable-http-mcp"],
         }
         report_path = ctx.workspace_path / "analysis_report.json"
         report_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         ctx.post(
             f"@coordinator [done] {task_tag}Generated analysis_report.json "
-            f"(zero_deps={metrics['zero_deps']}, transports={len(metrics['transports'])})"
+            f"(zero_deps={metrics['zero_deps']}, memory={updated_conv.key}@v{updated_conv.version})"
         )
 
     def reviewer_worker(ctx: PythonWorkerContext) -> str:
@@ -69,12 +78,15 @@ def run_sdk_quickstart(target_dir: Optional[Path] = None) -> int:
         tag_match = _TASK_TAG_RE.search(latest_text)
         task_tag = f"[task:{tag_match.group(1)}] " if tag_match else ""
 
+        conv = ctx.get_memory("api.convention")
+        assert conv is not None and conv.version == 2 and "verified by analyzer" in conv.value
+
         report_path = ctx.workspace_path / "analysis_report.json"
         payload = json.loads(report_path.read_text(encoding="utf-8"))
         assert payload["zero_deps"] is True
         # Returning a string lets SwarmRunner auto-post the reply on the worker's channel
         return (
-            f"@coordinator [done] {task_tag}Verified analysis_report.json in-process: "
+            f"@coordinator [done] {task_tag}Verified analysis_report.json & {conv.key}@v{conv.version} in-process: "
             f"zero_deps={payload['zero_deps']} across {len(payload['transports'])} transports."
         )
 
@@ -87,8 +99,20 @@ def run_sdk_quickstart(target_dir: Optional[Path] = None) -> int:
             auto_daemon=False,
             auto_web=False,
         ) as client:
-            client.set_title("Agent Swarm v1.1.0 — Python SDK & Callable Workers")
+            client.set_title("Agent Swarm v1.5.0 — Python SDK, Pinned Memory & Callable Workers")
             client.create_channel("sdk", topic="In-process Python callable DAG pipeline")
+
+            # 0. Seed a pinned architectural convention in the Shared Memory Vault (`v1`)
+            mem_seed = client.set_memory(
+                "api.convention",
+                "Zero pip dependencies; Python 3.9+ stdlib only",
+                namespace="global",
+                tags=["arch", "sdk"],
+                pinned=True,
+            )
+            seed_entry = mem_seed.get("entry", mem_seed) if isinstance(mem_seed, dict) else {}
+            if not isinstance(seed_entry, dict) or seed_entry.get("version") != 1 or not seed_entry.get("pinned"):
+                raise RuntimeError(f"Expected initial pinned memory v1, got: {mem_seed}")
 
             # 1. Register two in-process Python callable workers (`driver="python"`)
             client.register_callable_worker(
@@ -131,7 +155,12 @@ def run_sdk_quickstart(target_dir: Optional[Path] = None) -> int:
 
             elapsed_ms = int((time.monotonic() - t0) * 1000)
 
-            # 3. Query FTS5 full-text search & telemetry through SwarmClient
+            # 3. Verify Shared Memory Vault (`v1 -> v2`), FTS5 full-text search & telemetry through SwarmClient
+            mem_final_res = client.get_memory("api.convention")
+            mem_final = mem_final_res.get("entry", mem_final_res) if isinstance(mem_final_res, dict) else {}
+            if not isinstance(mem_final, dict) or mem_final.get("version") != 2 or not mem_final.get("pinned"):
+                raise RuntimeError(f"Expected final pinned memory v2 via SwarmClient, got: {mem_final_res}")
+
             search_res = client.search("zero_deps")
             hits = search_res.get("results", search_res) if isinstance(search_res, dict) else search_res
             if not hits:
@@ -146,10 +175,14 @@ def run_sdk_quickstart(target_dir: Optional[Path] = None) -> int:
             msg_list = messages.get("messages", messages) if isinstance(messages, dict) else messages
 
             print("=" * 74)
-            print("AGENT SWARM v1.1.0 — PYTHON SDK (`SwarmClient`) QUICKSTART")
+            print("AGENT SWARM v1.5.0 — PYTHON SDK (`SwarmClient`) QUICKSTART")
             print("=" * 74)
             for layer_idx, layer_ids in enumerate(graph.get("layers", [])):
                 print(f"  DAG Layer {layer_idx}: {', '.join(layer_ids)} -> done")
+            print(
+                f"  Shared Memory Vault       : {mem_final['namespace']}/{mem_final['key']} "
+                f"(v1 -> v{mem_final['version']}, pinned={mem_final['pinned']})"
+            )
             print(f"  FTS5 Search ('zero_deps') : {len(hits)} hit(s)")
             print(f"  In-Process Python Turns   : {stats['total_turns']} turns ({stats['ok_turns']} OK)")
             print("\nBoard Transcript:")
@@ -175,7 +208,7 @@ def run_sdk_quickstart(target_dir: Optional[Path] = None) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the Agent Swarm v1.1.0 Python SDK & in-process callable worker quickstart."
+        description="Run the Agent Swarm v1.5.0 Python SDK, Shared Memory Vault & in-process callable worker quickstart."
     )
     parser.add_argument(
         "--dir",

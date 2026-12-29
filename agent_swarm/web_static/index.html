@@ -15,7 +15,7 @@
         <div class="brand-mark" title="Agent Swarm Observability & Control">
           <span class="brand-glyph"></span>
           <span class="brand-label">SWARM</span>
-          <span class="version-pill" id="versionPill">v1.4.0</span>
+          <span class="version-pill" id="versionPill">v1.5.0</span>
         </div>
 
         <div class="title-group" id="titleGroup">
@@ -335,6 +335,15 @@
             >
               Stats <span class="timeline-count-pill" id="statsTurnsBadge">0</span>
             </button>
+            <button
+              type="button"
+              class="overview-tab"
+              id="overviewTabMemory"
+              role="tab"
+              title="Versioned Shared Knowledge Base &amp; Pinned Agent Memory Vault"
+            >
+              Memory <span class="timeline-count-pill" id="memoryCountBadge">0</span>
+            </button>
           </div>
           <button class="btn-mini" id="closeDrawerBtn" type="button" title="Collapse drawer">✕</button>
         </div>
@@ -596,6 +605,86 @@
             <div class="diff-section-title">RECENT WORKER TURNS</div>
             <div class="stats-recent-list" id="statsRecentTurns"></div>
           </div>
+        </div>
+
+        <!-- 5th Overview Tab: Versioned Shared Knowledge Memory Vault (v1.5) -->
+        <div class="drawer-body hidden" id="memoryContent">
+          <div class="dag-toolbar">
+            <div class="dag-counts-bar" id="memorySummaryPills">
+              <span class="meta-badge">0 facts · 0 pinned</span>
+            </div>
+            <button type="button" class="btn-mini btn-mini-accent" id="toggleMemoryFormBtn">
+              + Save Memory Fact
+            </button>
+          </div>
+
+          <div class="memory-filter-row">
+            <div class="search-box memory-search-box" title="Instant search across memory namespace, key, value &amp; tags">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="7" cy="7" r="4.5"/>
+                <path d="M10.5 10.5L14 14" stroke-linecap="round"/>
+              </svg>
+              <input
+                type="search"
+                id="memorySearchInput"
+                placeholder="Search memory facts..."
+                autocomplete="off"
+              />
+            </div>
+            <label class="toggle-killed-label" title="Show only pinned facts auto-injected into worker prompts">
+              <input type="checkbox" id="memoryPinnedOnlyToggle" />
+              <span>Pinned Only</span>
+            </label>
+          </div>
+
+          <form class="new-task-form hidden" id="memoryForm">
+            <div class="task-form-grid">
+              <input
+                type="text"
+                id="memoryNamespaceInput"
+                class="topic-input mono"
+                value="global"
+                placeholder="Namespace (global)"
+                maxlength="32"
+                autocomplete="off"
+              />
+              <input
+                type="text"
+                id="memoryKeyInput"
+                class="topic-input mono"
+                placeholder="Key (e.g. api.auth)"
+                maxlength="96"
+                autocomplete="off"
+                required
+              />
+            </div>
+            <textarea
+              id="memoryValueInput"
+              class="topic-input"
+              rows="3"
+              placeholder="Shared architectural convention, decision, or team fact..."
+              required
+            ></textarea>
+            <input
+              type="text"
+              id="memoryTagsInput"
+              class="topic-input mono"
+              placeholder="Tags (comma-sep, e.g. arch, convention)"
+              autocomplete="off"
+            />
+            <div class="compact-fields-row">
+              <label class="toggle-killed-label" title="Automatically inject this fact into every worker turn prompt">
+                <input type="checkbox" id="memoryPinCheckbox" checked />
+                <span>📌 Pin to Worker Prompts</span>
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-xs btn-primary" id="saveMemorySubmitBtn">Save Fact</button>
+                <button type="button" class="btn btn-xs btn-ghost" id="cancelMemoryFormBtn">Cancel</button>
+              </div>
+            </div>
+          </form>
+
+          <div class="memory-entries-list" id="memoryEntriesList"></div>
         </div>
       </aside>
     </div>

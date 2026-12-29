@@ -159,7 +159,7 @@ def _format_markdown_report(result: Dict[str, Any]) -> str:
     m = result["micro"]
     d = result["dag"]
     lines = [
-        f"# Agent Swarm v1.4.0 Benchmark Suite (Python {result['python_version']} on `{result['platform']}`)",
+        f"# Agent Swarm v1.5.0 Benchmark Suite (Python {result['python_version']} on `{result['platform']}`)",
         "",
         "| Workload / Metric | Result | Unit / Context |",
         "| :--- | ---: | :--- |",
@@ -176,7 +176,7 @@ def _format_markdown_report(result: Dict[str, Any]) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run the isolated Agent Swarm v1.4.0 SQLite WAL + parallel Task DAG throughput benchmark."
+        description="Run the isolated Agent Swarm v1.5.0 SQLite WAL + parallel Task DAG throughput benchmark."
     )
     parser.add_argument(
         "--messages",

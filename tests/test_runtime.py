@@ -1303,6 +1303,118 @@ class TestAdaptersAndRunner(unittest.TestCase):
         self.assertTrue(diag_configured["client_integrations"]["opencode"])
         self.assertTrue(diag_configured["client_integrations"]["gemini"])
 
+    def test_v150_pinned_memory_prompt_injection_python_ctx_and_report_export(self) -> None:
+        from agent_swarm.adapters import clear_python_workers, register_python_worker
+
+        pin_mem = self.store.set_memory(
+            "python.rule",
+            "Target Python 3.9 stdlib only <script>alert('xss_mem')</script>",
+            namespace="arch",
+            author="coordinator",
+            tags=["python", "security"],
+            pinned=True,
+        )
+        self.store.set_memory(
+            "scratch.draft",
+            "Unpinned scratch note should not be injected into prompt",
+            namespace="notes",
+            pinned=False,
+        )
+
+        # 1. build_worker_prompt renders Pinned Team Knowledge block when pinned_memories are supplied
+        m_prompt = self.store.add_member("prompt-w", brief="Check prompt memory block", driver="mock", post_brief=True)
+        unread = self.store.get_unread_for_worker("prompt-w")
+        rendered_prompt = build_worker_prompt(m_prompt, unread, pinned_memories=[pin_mem])
+        self.assertIn("## Pinned Team Knowledge & Architectural Decisions", rendered_prompt)
+        self.assertIn("arch/python.rule", rendered_prompt)
+        self.assertIn("v1", rendered_prompt)
+        # Complete prompt-w's initial turn so later runner ticks only execute target workers
+        self.store.update_member("prompt-w", last_seen_seq=self.store.head_seq())
+
+        # 2. SwarmRunner auto-injects pinned_memories into CLI workers AND PythonWorkerContext memory helpers work
+        prompt_capture_file = self.root / "captured_worker_prompt.txt"
+        cmd_inspector = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from agent_swarm.store import SwarmStore\n"
+            "prompt_text = sys.stdin.read()\n"
+            f"Path({repr(str(prompt_capture_file))}).write_text(prompt_text, encoding='utf-8')\n"
+            "st = SwarmStore(os.environ['SWARM_DB'])\n"
+            "try:\n"
+            "    st.post_message(os.environ['SWARM_AGENT_NAME'], '@coordinator [done] inspected pinned prompt')\n"
+            "finally:\n"
+            "    st.close()\n"
+        )
+
+        def py_mem_worker(ctx: object) -> str:
+            # Exercise ctx.get_memory & ctx.set_memory inside a live SwarmRunner turn
+            got = ctx.get_memory("python.rule", namespace="arch")  # type: ignore[attr-defined]
+            assert got is not None and got.version == 1
+            updated = ctx.set_memory(  # type: ignore[attr-defined]
+                "worker.finding",
+                "Callable worker saved structured finding",
+                namespace="arch",
+                tags=["callable"],
+                pinned=True,
+            )
+            assert updated.version == 1 and updated.author == "py-mem-w"
+            return "@coordinator [done] callable memory helpers verified"
+
+        old_custom = os.environ.get("SWARM_CUSTOM_CMD")
+        clear_python_workers()
+        try:
+            os.environ["SWARM_CUSTOM_CMD"] = f'"{sys.executable}" -c {repr(cmd_inspector)}'
+            register_python_worker("py-mem-w", py_mem_worker)
+
+            self.store.add_member(
+                "cmd-mem-w",
+                brief="Verify stdin prompt contains pinned memories",
+                mode="spawn",
+                driver="command",
+                workspace_path=str(self.root),
+            )
+            self.store.add_member(
+                "py-mem-w",
+                brief="Verify PythonWorkerContext memory helpers",
+                mode="spawn",
+                driver="python",
+                workspace_path=str(self.root),
+            )
+
+            runner = SwarmRunner(self.store, repo_root=self.root, poll_interval=0.05)
+            runner.tick_once()
+
+            self.assertTrue(prompt_capture_file.is_file())
+            captured = prompt_capture_file.read_text(encoding="utf-8")
+            self.assertIn("## Pinned Team Knowledge & Architectural Decisions", captured)
+            self.assertIn("arch/python.rule", captured)
+            self.assertNotIn("Unpinned scratch note", captured)
+
+            saved_by_py = self.store.get_memory("worker.finding", namespace="arch")
+            assert saved_by_py is not None
+            self.assertEqual(saved_by_py.author, "py-mem-w")
+            self.assertTrue(saved_by_py.pinned)
+        finally:
+            clear_python_workers()
+            if old_custom is None:
+                os.environ.pop("SWARM_CUSTOM_CMD", None)
+            else:
+                os.environ["SWARM_CUSTOM_CMD"] = old_custom
+
+        # 3. export_swarm_report includes memory in JSON, Markdown, and XSS-safe HTML
+        rep_json = json.loads(export_swarm_report(self.store, fmt="json")["content"])
+        self.assertIn("memory", rep_json)
+        self.assertGreaterEqual(len(rep_json["memory"]), 2)
+
+        rep_md = export_swarm_report(self.store, fmt="md")["content"]
+        self.assertIn("## Shared Knowledge Memory", rep_md)
+        self.assertIn("python.rule", rep_md)
+
+        rep_html = export_swarm_report(self.store, fmt="html")["content"]
+        self.assertIn("Shared Knowledge Memory", rep_html)
+        self.assertNotIn("<script>alert('xss_mem')</script>", rep_html)
+        self.assertIn("&lt;script&gt;alert(", rep_html)
+
 
 if __name__ == "__main__":
     unittest.main()

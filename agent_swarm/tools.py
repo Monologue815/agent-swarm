@@ -38,6 +38,7 @@ VALID_ACTIONS = (
     "compact",
     "checkpoint",
     "hook",
+    "memory",
     "benchmark",
     "export",
     "swarms",
@@ -87,6 +88,7 @@ VALID_HOOK_OPS = (
     "test",
     "deliveries",
 )
+VALID_MEMORY_OPS = ("set", "get", "list", "search", "delete")
 VALID_ALL_OPS = tuple(
     dict.fromkeys(
         list(VALID_CHANNEL_OPS)
@@ -95,7 +97,8 @@ VALID_ALL_OPS = tuple(
         + list(VALID_AUTH_OPS)
         + list(VALID_CHECKPOINT_OPS)
         + list(VALID_HOOK_OPS)
-        + ["add", "show"]
+        + list(VALID_MEMORY_OPS)
+        + ["add", "show", "put"]
     )
 )
 
@@ -309,6 +312,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "'compact' archives older chatter messages to disk while preserving '[done]' milestones; "
             "'checkpoint' creates, lists, inspects, restores, or deletes online SQLite + Git worktree time-travel checkpoints; "
             "'hook' manages HMAC-SHA256 HTTP webhooks and shell lifecycle hooks plus delivery audit logs; "
+            "'memory' stores, versions, pins, lists, searches, or deletes shared knowledge base facts (pinned entries auto-inject into worker prompts); "
             "'benchmark' runs an isolated SQLite WAL write, point-read, FTS5 search, and online checkpoint throughput micro-benchmark; "
             "'export' generates a standalone shareable Markdown, JSON, or HTML run report; "
             "'swarms' discovers all active and registered local swarm workspaces across this machine; "
@@ -327,7 +331,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": list(VALID_ACTIONS),
                     "description": (
                         "Operation to run: status, models, add, join, leave, diff, logs, "
-                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, checkpoint, hook, benchmark, export, swarms, auth, model, kill, title, channel, or plan."
+                        "check_merge, policy, verify, merge, preset, interrupt, timeline, doctor, config, task, search, stats, compact, checkpoint, hook, memory, benchmark, export, swarms, auth, model, kill, title, channel, or plan."
                     ),
                 },
                 "name": {
@@ -443,9 +447,44 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "action='config' (init, validate, apply, export), "
                         "action='task' (create, list, get, update, done, fail, cancel, delete, graph, dispatch), "
                         "action='checkpoint' (create, list, get, restore, delete), "
-                        "action='hook' (add, list, get, update, enable, disable, delete, test, deliveries), or "
+                        "action='hook' (add, list, get, update, enable, disable, delete, test, deliveries), "
+                        "action='memory' (set, get, list, search, delete), or "
                         "action='auth' (status, enable, rotate, disable)."
                     ),
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Shared memory fact key (e.g. 'api.auth' or 'arch/db-convention') for action='memory'.",
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Shared memory fact value string for action='memory' (op='set').",
+                },
+                "namespace": {
+                    "type": "string",
+                    "default": "global",
+                    "description": "Memory namespace (default 'global', or '*' for all namespaces on op='list'|'search') for action='memory'.",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional classification tags for action='memory' (op='set').",
+                },
+                "tag": {
+                    "type": "string",
+                    "description": "Optional single tag filter for action='memory' (op='list').",
+                },
+                "pinned": {
+                    "type": "boolean",
+                    "description": (
+                        "Pin memory entry so it is automatically injected into every worker prompt "
+                        "(action='memory', op='set'), or filter to pinned entries only (op='list')."
+                    ),
+                },
+                "source_seq": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional board message sequence number backing this memory fact (action='memory', op='set').",
                 },
                 "hook_id": {
                     "type": "string",
@@ -1035,6 +1074,8 @@ class SwarmToolHandler:
             return self._action_checkpoint(args)
         if action == "hook":
             return self._action_hook(args)
+        if action == "memory":
+            return self._action_memory(args)
         if action == "benchmark":
             return self._action_benchmark(args)
         if action == "export":
@@ -2114,6 +2155,41 @@ class SwarmToolHandler:
                     )
                     added_hooks.append(created_hook.id)
 
+            seeded_memory: list[str] = []
+            raw_cfg_memory = cfg.get("memory")
+            if isinstance(raw_cfg_memory, list) and raw_cfg_memory and hasattr(self.store, "set_memory"):
+                for m_spec in raw_cfg_memory:
+                    if not isinstance(m_spec, dict):
+                        continue
+                    m_key = str(m_spec.get("key") or "").strip()
+                    if not m_key:
+                        continue
+                    m_ns = str(m_spec.get("namespace") or "global").strip() or "global"
+                    m_val = str(m_spec.get("value") if m_spec.get("value") is not None else "")
+                    m_tags = self._normalize_memory_tags(m_spec.get("tags"))
+                    m_pinned = (
+                        bool(m_spec["pinned"])
+                        if m_spec.get("pinned") is not None
+                        else None
+                    )
+                    existing_mem = self.store.get_memory(m_key, namespace=m_ns)
+                    if (
+                        existing_mem is not None
+                        and existing_mem.value == m_val
+                        and (m_pinned is None or existing_mem.pinned == m_pinned)
+                        and (m_tags is None or list(existing_mem.tags) == list(m_tags))
+                    ):
+                        continue
+                    rec = self.store.set_memory(
+                        m_key,
+                        m_val,
+                        namespace=m_ns,
+                        author=self.caller,
+                        tags=m_tags,
+                        pinned=m_pinned,
+                    )
+                    seeded_memory.append(f"{rec.namespace}/{rec.key}")
+
             svc = self._ensure_services()
             return {
                 "ok": True,
@@ -2130,6 +2206,7 @@ class SwarmToolHandler:
                 "skipped_tasks": skipped_tasks,
                 "added_hooks": added_hooks,
                 "skipped_hooks": skipped_hooks,
+                "seeded_memory": seeded_memory,
                 "dispatched_tasks": dispatched_tasks,
                 "added": added_records,
                 "head_seq": self.store.head_seq(),
@@ -2207,6 +2284,19 @@ class SwarmToolHandler:
                     }
                 )
 
+        export_memory: list[dict[str, Any]] = []
+        if hasattr(self.store, "list_memory"):
+            for mem in self.store.list_memory(limit=500):
+                mem_dict: dict[str, Any] = {
+                    "namespace": mem.namespace,
+                    "key": mem.key,
+                    "value": mem.value,
+                    "pinned": bool(mem.pinned),
+                }
+                if mem.tags:
+                    mem_dict["tags"] = list(mem.tags)
+                export_memory.append(mem_dict)
+
         export_cfg: dict[str, Any] = {
             "title": self.store.get_title(),
             "quota_fallback": self.store.get_meta("quota_fallback") or "",
@@ -2216,6 +2306,7 @@ class SwarmToolHandler:
             "workers": export_workers,
             "tasks": export_tasks,
             "hooks": export_hooks,
+            "memory": export_memory,
         }
         toml_str = dump_swarm_config_toml(export_cfg)
 
@@ -3004,6 +3095,164 @@ class SwarmToolHandler:
         resp.setdefault("ok", True)
         resp["action"] = "benchmark"
         return resp
+
+    @staticmethod
+    def _normalize_memory_tags(raw_tags: Any) -> Optional[list[str]]:
+        if raw_tags is None:
+            return None
+        if isinstance(raw_tags, str):
+            return [p.strip() for p in raw_tags.split(",") if p.strip()]
+        if isinstance(raw_tags, (list, tuple)):
+            out: list[str] = []
+            seen: set[str] = set()
+            for item in raw_tags:
+                if item is not None:
+                    for part in str(item).split(","):
+                        cleaned = part.strip()
+                        if cleaned and cleaned not in seen:
+                            seen.add(cleaned)
+                            out.append(cleaned)
+            return out
+        raise ValueError("Parameter 'tags' must be a list of tag strings")
+
+    def _action_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw_op = str(args.get("op") or "list").strip().lower()
+        op_aliases = {"put": "set", "show": "get"}
+        op = op_aliases.get(raw_op, raw_op)
+        if op not in VALID_MEMORY_OPS:
+            raise ValueError(
+                f"Invalid memory op {raw_op!r}; expected one of {', '.join(VALID_MEMORY_OPS)}"
+            )
+
+        raw_key = args.get("key") if args.get("key") is not None else args.get("name")
+        key_str: Optional[str] = (
+            str(raw_key).strip()
+            if raw_key is not None and str(raw_key).strip()
+            else None
+        )
+        raw_ns = args.get("namespace")
+        ns_val: Optional[str] = (
+            str(raw_ns).strip()
+            if raw_ns is not None and str(raw_ns).strip()
+            else None
+        )
+
+        if op == "set":
+            if not key_str:
+                raise ValueError("Parameter 'key' is required for memory op='set'")
+            if args.get("value") is None:
+                raise ValueError("Parameter 'value' is required for memory op='set'")
+            val_str = str(args.get("value"))
+            namespace = ns_val or "global"
+            tags = self._normalize_memory_tags(args.get("tags"))
+            pinned: Optional[bool] = (
+                bool(args["pinned"])
+                if ("pinned" in args and args.get("pinned") is not None)
+                else None
+            )
+            raw_seq = args.get("source_seq")
+            source_seq: Optional[int] = (
+                int(raw_seq)
+                if raw_seq is not None and str(raw_seq).strip() != ""
+                else None
+            )
+            author = str(args.get("author") or "").strip() or self.caller
+            rec = self.store.set_memory(
+                key_str,
+                val_str,
+                namespace=namespace,
+                author=author,
+                tags=tags,
+                pinned=pinned,
+                source_seq=source_seq,
+            )
+            return {
+                "ok": True,
+                "action": "memory",
+                "op": "set",
+                "entry": rec.to_dict(),
+            }
+
+        if op == "get":
+            if not key_str:
+                raise ValueError("Parameter 'key' is required for memory op='get'")
+            namespace = ns_val or "global"
+            rec = self.store.get_memory(key_str, namespace=namespace)
+            return {
+                "ok": True,
+                "action": "memory",
+                "op": "get",
+                "found": rec is not None,
+                "entry": rec.to_dict() if rec is not None else None,
+            }
+
+        if op == "list":
+            ns_filter = None if ns_val in (None, "", "*") else ns_val
+            pinned_only = bool(args.get("pinned") or args.get("pinned_only"))
+            raw_tag = args.get("tag")
+            tag_filter = (
+                str(raw_tag).strip()
+                if raw_tag is not None and str(raw_tag).strip()
+                else None
+            )
+            raw_limit = args.get("limit", 100)
+            limit = max(1, int(100 if raw_limit is None else raw_limit))
+            entries = [
+                m.to_dict()
+                for m in self.store.list_memory(
+                    namespace=ns_filter,
+                    pinned_only=pinned_only,
+                    tag=tag_filter,
+                    limit=limit,
+                )
+            ]
+            return {
+                "ok": True,
+                "action": "memory",
+                "op": "list",
+                "entries": entries,
+                "count": len(entries),
+            }
+
+        if op == "search":
+            q = str(args.get("query") or args.get("q") or "").strip()
+            if not q:
+                raise ValueError("Parameter 'query' is required for memory op='search'")
+            ns_filter = None if ns_val in (None, "", "*") else ns_val
+            raw_limit = args.get("limit", 100)
+            limit = max(1, int(100 if raw_limit is None else raw_limit))
+            entries = [
+                m.to_dict()
+                for m in self.store.search_memory(
+                    q,
+                    namespace=ns_filter,
+                    limit=limit,
+                )
+            ]
+            return {
+                "ok": True,
+                "action": "memory",
+                "op": "search",
+                "query": q,
+                "entries": entries,
+                "count": len(entries),
+            }
+
+        if op == "delete":
+            if not key_str:
+                raise ValueError("Parameter 'key' is required for memory op='delete'")
+            namespace = ns_val or "global"
+            deleted = bool(self.store.delete_memory(key_str, namespace=namespace))
+            return {
+                "ok": True,
+                "action": "memory",
+                "op": "delete",
+                "namespace": namespace,
+                "key": key_str,
+                "deleted": deleted,
+            }
+
+        raise ValueError(f"Unsupported memory op: {op}")
 
     def _action_export(self, args: dict[str, Any]) -> dict[str, Any]:
         from agent_swarm.runner import export_swarm_report

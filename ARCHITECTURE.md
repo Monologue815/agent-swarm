@@ -1,6 +1,6 @@
 # Agent Swarm (`agent-swarm`) — Systems Architecture & Security Specification
 
-This document details the internal architecture, concurrency model, two-gate Git worktree merge protocol, and defense-in-depth security design of **`agent-swarm` (`v1.4.0`)**.
+This document details the internal architecture, concurrency model, shared knowledge memory vault, two-gate Git worktree merge protocol, and defense-in-depth security design of **`agent-swarm` (`v1.5.0`)**.
 
 `agent-swarm` is engineered around a strict constraint: **100% Python Standard Library (`Python 3.9–3.13+`), zero third-party `pip` packages, zero Node/npm build steps, and zero `ResourceWarning` handle leaks**.
 
@@ -20,7 +20,7 @@ flowchart TB
     end
 
     subgraph Transport["2. Quad-Transport & Protocol Plane"]
-        StdioMCP["MCPServer (stdio)<br/>Auto-detects NDJSON & LSP Content-Length<br/>4 Tools + 8 Resources"]
+        StdioMCP["MCPServer (stdio)<br/>Auto-detects NDJSON & LSP Content-Length<br/>4 Tools + 9 Resources"]
         HttpMCP["SwarmWebServer (/mcp + /api/* + /api/events)<br/>Streamable HTTP JSON-RPC (Single & Batch)<br/>SSE Push • Bearer Auth • 4MB DoS Guard"]
         ShellCLI["agent-swarm CLI<br/>28+ Subcommands • 7-Client Installer"]
         SDKLayer["SwarmClient SDK<br/>Unified Local SQLite & Remote HTTP Client"]
@@ -31,7 +31,7 @@ flowchart TB
     end
 
     subgraph Storage["4. Persistence & Indexing Plane (.swarm/)"]
-        SQLite[("SwarmStore (SQLite WAL + FTS5)<br/>messages + messages_fts • members • channels • tasks (DAG)<br/>turn_telemetry • hooks + hook_deliveries • meta (policies/auth)")]
+        SQLite[("SwarmStore (SQLite WAL + FTS5)<br/>messages + messages_fts • members • channels • tasks (DAG)<br/>knowledge_memory • turn_telemetry • hooks + hook_deliveries")]
         Sidecars[("Filesystem Sidecars<br/>checkpoints/<id>/swarm.db • artifacts/*.md<br/>logs/<worker>.log • auth.token (0600)")]
         Registry[("Multi-Swarm Hub Registry<br/>~/.agent-swarm/registry.json")]
     end
@@ -89,6 +89,7 @@ Multi-agent swarms produce bursty, concurrent read/write patterns: 8+ spawned wo
 | `messages` | `seq INTEGER AUTOINCREMENT` | Append-only message feed. `parse_mentions` runs on the **full uncompacted text** before `>8000`-char payloads are offloaded to `.swarm/artifacts/*.md`. `sqlite_sequence` preserves monotonic `seq` even after `compact_messages`. |
 | `messages_fts` | `rowid -> messages.seq` | Trigger-synced SQLite `fts5` virtual table with double-quoted token sanitization (`@name`, `[done]`, `#seq`, `-flag` never trigger FTS5 syntax errors) and automatic `LIKE` fallback. |
 | `tasks` | `id TEXT` | Acyclic Task DAG (`depends_on_json`, `status`, `assignee`, `verifier`, `dispatched`, `result_seq`). Validated for cycle-freedom on every `create_task` and `update_task`; Kahn's algorithm powers `build_task_graph()`. |
+| `knowledge_memory` | `(namespace, key)` | Versioned shared knowledge base (`version` auto-increments `v1 -> v2`, `tags_json`, `pinned`, `source_seq`). Entries with `pinned = 1` are automatically injected (`## Pinned Team Knowledge & Architectural Decisions`, bounded to 4,000 chars) into every worker/supervisor turn prompt so architectural conventions survive board compaction. |
 | `turn_telemetry` | `id INTEGER AUTOINCREMENT` | Wall-clock `duration_ms`, `ok`, `interrupted`, `quota_exhausted`, `unread_count`, and `output_chars` per worker/supervisor turn. |
 | `hooks` & `hook_deliveries` | `id TEXT` / `id INT` | Lifecycle `http` & `command` hooks (`on_done`, `on_task_done`, `on_stall`, `on_error`, `on_quota`, `on_merge`, `on_checkpoint`, `*`) + HTTP status/latency audit log. |
 

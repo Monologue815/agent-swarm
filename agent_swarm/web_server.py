@@ -73,7 +73,7 @@ def _get_version() -> str:
             return ver.strip()
     except Exception:
         pass
-    return "1.4.0"
+    return "1.5.0"
 
 
 def _close_store_quietly(store: Any) -> None:
@@ -170,6 +170,34 @@ def _safe_list_hook_deliveries(
     return []
 
 
+def _safe_list_memory(
+    store: SwarmStore,
+    *,
+    namespace: Optional[str] = None,
+    pinned_only: bool = False,
+    tag: Optional[str] = None,
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    fn = getattr(store, "list_memory", None)
+    if callable(fn):
+        return [_to_dict(m) for m in fn(namespace=namespace, pinned_only=pinned_only, tag=tag, limit=limit)]
+    return []
+
+
+def _safe_memory_counts(store: SwarmStore) -> tuple[int, int]:
+    fn = getattr(store, "list_memory", None)
+    if not callable(fn):
+        return (0, 0)
+    try:
+        total = len(fn(limit=10000))
+        pinned = len(fn(pinned_only=True, limit=10000))
+        return (total, pinned)
+    except TypeError:
+        all_items = list(fn())
+        pinned_items = [m for m in all_items if getattr(m, "pinned", False)]
+        return (len(all_items), len(pinned_items))
+
+
 def _safe_telemetry_summary(
     store: SwarmStore,
     worker: Optional[str] = None,
@@ -204,6 +232,7 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
     scope_collisions = _safe_scope_collisions(store)
     checkpoints = _safe_list_checkpoints(store)
     hooks = _safe_list_hooks(store)
+    memory_count, pinned_memory_count = _safe_memory_counts(store)
     return {
         "version": _get_version(),
         "title": store.get_title(),
@@ -218,6 +247,8 @@ def _build_state_snapshot(store: SwarmStore) -> Dict[str, Any]:
         "total_turns": int(telemetry.get("total_turns", 0)),
         "checkpoint_count": len(checkpoints),
         "hook_count": len(hooks),
+        "memory_count": memory_count,
+        "pinned_memory_count": pinned_memory_count,
         "policies": policies,
         "scope_collisions": scope_collisions,
         "auth_enabled": bool(getattr(store, "is_auth_enabled", lambda: store.get_meta("auth_enabled") == "1")()),
@@ -240,6 +271,8 @@ def _compute_state_digest(snapshot: Dict[str, Any]) -> str:
         "total_turns": snapshot.get("total_turns"),
         "checkpoint_count": snapshot.get("checkpoint_count"),
         "hook_count": snapshot.get("hook_count"),
+        "memory_count": snapshot.get("memory_count"),
+        "pinned_memory_count": snapshot.get("pinned_memory_count"),
         "policies": snapshot.get("policies"),
         "scope_collisions": snapshot.get("scope_collisions"),
         "quota_fallback": snapshot.get("quota_fallback"),
@@ -674,6 +707,10 @@ class SwarmWebServer:
                     self._handle_get_benchmark(query)
                     return
 
+                if route == "/api/memory":
+                    self._handle_get_memory(query)
+                    return
+
                 if route == "/api/events":
                     self._handle_events(query)
                     return
@@ -760,6 +797,10 @@ class SwarmWebServer:
 
                 if route == "/api/benchmark":
                     self._handle_post_benchmark()
+                    return
+
+                if route == "/api/memory":
+                    self._handle_post_memory()
                     return
 
                 if route == "/api/title":
@@ -2064,6 +2105,166 @@ class SwarmWebServer:
                     )
                     return
                 self._run_benchmark_request(message_count, reader_threads)
+
+            def _handle_get_memory(self, query: Dict[str, List[str]]) -> None:
+                raw_ns = ((query.get("namespace") or query.get("ns") or [""])[0] or "").strip()
+                ns_arg = None if raw_ns in ("", "*") else raw_ns
+
+                raw_pinned = ((query.get("pinned_only") or query.get("pinned") or ["0"])[0] or "0").strip().lower()
+                pinned_only = raw_pinned in ("1", "true", "yes", "on")
+
+                raw_tag = ((query.get("tag") or [""])[0] or "").strip()
+                tag_arg = raw_tag or None
+
+                raw_q = ((query.get("q") or query.get("query") or [""])[0] or "").strip()
+
+                try:
+                    limit = int((query.get("limit") or ["100"])[0] or "100")
+                    limit = max(1, min(1000, limit))
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "limit must be an integer"})
+                    return
+
+                store = server_owner.store
+                try:
+                    if raw_q:
+                        search_fn = getattr(store, "search_memory", None)
+                        if callable(search_fn):
+                            entries = [_to_dict(m) for m in search_fn(raw_q, namespace=ns_arg, limit=limit)]
+                        else:
+                            entries = []
+                        if pinned_only:
+                            entries = [e for e in entries if bool(e.get("pinned"))]
+                        if tag_arg:
+                            entries = [e for e in entries if tag_arg in (e.get("tags") or [])]
+                    else:
+                        entries = _safe_list_memory(
+                            store,
+                            namespace=ns_arg,
+                            pinned_only=pinned_only,
+                            tag=tag_arg,
+                            limit=limit,
+                        )
+                    self._send_json(200, {"ok": True, "entries": entries})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+
+            def _handle_post_memory(self) -> None:
+                body = self._read_json_body()
+                if body is None:
+                    return
+
+                op = str(body.get("op") or "set").strip().lower()
+                sender = str(body.get("sender") or body.get("author") or "human").strip() or "human"
+
+                tool_args: Dict[str, Any] = dict(body)
+                tool_args["action"] = "memory"
+                tool_args["op"] = op
+                if "ns" in body and "namespace" not in tool_args:
+                    tool_args["namespace"] = body["ns"]
+                if "q" in body and "query" not in tool_args:
+                    tool_args["query"] = body["q"]
+
+                raw_tags = tool_args.get("tags")
+                if isinstance(raw_tags, str):
+                    tool_args["tags"] = [t.strip() for t in raw_tags.split(",") if t.strip()]
+
+                store = server_owner.store
+                repo_root = _resolve_repo_root(store)
+                try:
+                    from agent_swarm.tools import SwarmToolHandler
+
+                    handler = SwarmToolHandler(
+                        store,
+                        repo_root=repo_root,
+                        caller=sender,
+                        auto_daemon=False,
+                        auto_web=False,
+                    )
+                    try:
+                        res = dict(handler.handle_tool("swarm", tool_args))
+                    except ValueError as tool_exc:
+                        if "Invalid swarm action 'memory'" not in str(tool_exc):
+                            raise
+                        ns = str(tool_args.get("namespace") or "global").strip() or "global"
+                        key = str(tool_args.get("key") or "").strip()
+                        limit = int(tool_args.get("limit", 100))
+                        if op in ("set", "put"):
+                            if not key:
+                                raise ValueError("Memory 'key' is required")
+                            if "value" not in tool_args or tool_args.get("value") is None:
+                                raise ValueError("Memory 'value' is required")
+                            pinned_arg = tool_args.get("pinned")
+                            if pinned_arg is not None:
+                                pinned_arg = bool(pinned_arg)
+                            src_seq = tool_args.get("source_seq")
+                            src_seq_int = int(src_seq) if src_seq is not None else None
+                            rec = store.set_memory(
+                                key,
+                                str(tool_args.get("value")),
+                                namespace=ns,
+                                author=sender,
+                                tags=tool_args.get("tags"),
+                                pinned=pinned_arg,
+                                source_seq=src_seq_int,
+                            )
+                            res = {"ok": True, "entry": _to_dict(rec)}
+                        elif op == "get":
+                            if not key:
+                                raise ValueError("Memory 'key' is required")
+                            rec_opt = store.get_memory(key, namespace=ns)
+                            res = {
+                                "ok": True,
+                                "found": rec_opt is not None,
+                                "entry": _to_dict(rec_opt) if rec_opt is not None else None,
+                            }
+                        elif op == "list":
+                            raw_ns_val = tool_args.get("namespace")
+                            ns_filter = None if raw_ns_val in (None, "", "*") else str(raw_ns_val).strip()
+                            tag_val = str(tool_args.get("tag") or "").strip() or None
+                            res = {
+                                "ok": True,
+                                "entries": [
+                                    _to_dict(m)
+                                    for m in store.list_memory(
+                                        namespace=ns_filter,
+                                        pinned_only=bool(tool_args.get("pinned")),
+                                        tag=tag_val,
+                                        limit=limit,
+                                    )
+                                ],
+                            }
+                        elif op == "search":
+                            q_str = str(tool_args.get("query") or "").strip()
+                            raw_ns_val = tool_args.get("namespace")
+                            ns_filter = None if raw_ns_val in (None, "", "*") else str(raw_ns_val).strip()
+                            res = {
+                                "ok": True,
+                                "query": q_str,
+                                "entries": [
+                                    _to_dict(m)
+                                    for m in store.search_memory(q_str, namespace=ns_filter, limit=limit)
+                                ],
+                            }
+                        elif op == "delete":
+                            if not key:
+                                raise ValueError("Memory 'key' is required")
+                            res = {
+                                "ok": True,
+                                "namespace": ns,
+                                "key": key,
+                                "deleted": bool(store.delete_memory(key, namespace=ns)),
+                            }
+                        else:
+                            raise ValueError(f"Unsupported memory op: {op}")
+                    res.setdefault("ok", True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
 
             def _handle_post_checkpoints(self) -> None:
                 body = self._read_json_body()

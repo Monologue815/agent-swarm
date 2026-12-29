@@ -417,6 +417,61 @@ class TestSwarmPythonSDKAndCallableDriver(unittest.TestCase):
         self.assertIsInstance(parsed, dict)
         self.assertTrue(parsed.get("ok", True))
 
+    def test_v150_sdk_memory_crud_and_resource(self) -> None:
+        db_path = self.root / "sdk_mem" / ".swarm" / "swarm.db"
+        ws_dir = self.root / "sdk_mem_ws"
+        ws_dir.mkdir()
+
+        with SwarmClient(
+            db_path=db_path,
+            repo_root=ws_dir,
+            agent_name="coordinator",
+            auto_daemon=False,
+            auto_web=False,
+        ) as client:
+            s1 = client.set_memory(
+                "arch.storage",
+                "SQLite WAL + FTS5",
+                namespace="core",
+                tags=["sqlite", "wal"],
+                pinned=True,
+            )
+            e1 = s1.get("entry") or s1
+            self.assertEqual(e1["version"], 1)
+            self.assertTrue(e1["pinned"])
+
+            s2 = client.set_memory(
+                "arch.storage",
+                "SQLite WAL + FTS5 + Online Backup Checkpoints",
+                namespace="core",
+            )
+            e2 = s2.get("entry") or s2
+            self.assertEqual(e2["version"], 2)
+            self.assertTrue(e2["pinned"])
+
+            got = client.get_memory("arch.storage", namespace="core")
+            got_entry = got.get("entry") if isinstance(got, dict) and "entry" in got else got
+            assert got_entry is not None
+            self.assertEqual(got_entry["version"], 2)
+
+            listed = client.list_memory(pinned_only=True)
+            entries = listed.get("entries") if isinstance(listed, dict) else listed
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["key"], "arch.storage")
+
+            searched = client.search_memory("Checkpoints wal")
+            s_entries = searched.get("entries") if isinstance(searched, dict) else searched
+            self.assertEqual(len(s_entries), 1)
+
+            res_mem = client.read_resource("swarm://board/memory")
+            self.assertIn("arch.storage", str(res_mem))
+
+            deleted = client.delete_memory("arch.storage", namespace="core")
+            self.assertTrue(deleted.get("deleted", True))
+            after_get = client.get_memory("arch.storage", namespace="core")
+            if isinstance(after_get, dict) and "found" in after_get:
+                self.assertFalse(after_get["found"])
+
 
 if __name__ == "__main__":
     unittest.main()

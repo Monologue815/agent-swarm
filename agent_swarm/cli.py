@@ -1707,6 +1707,86 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of concurrent reader threads (1..16, default: 4).",
     )
 
+    # memory
+    p_memory = sub.add_parser(
+        "memory",
+        parents=[common],
+        help="Manage versioned shared knowledge base facts & pinned worker prompt conventions.",
+    )
+    p_memory.add_argument(
+        "op",
+        nargs="?",
+        choices=["set", "put", "get", "show", "list", "search", "delete"],
+        default="list",
+        help="Memory operation: set, get, list, search, or delete.",
+    )
+    p_memory.add_argument(
+        "arg1",
+        nargs="?",
+        default=None,
+        help="Memory key (for set/get/delete) or search query (for search).",
+    )
+    p_memory.add_argument(
+        "arg2",
+        nargs="?",
+        default=None,
+        help="Memory value string (for set).",
+    )
+    p_memory.add_argument(
+        "--ns",
+        "--namespace",
+        "-n",
+        dest="namespace",
+        default=None,
+        help="Memory namespace (defaults to 'global' on set/get/delete, all namespaces on list/search).",
+    )
+    p_memory.add_argument(
+        "--pin",
+        dest="pin_flag",
+        action="store_true",
+        help="Pin memory entry for automatic worker prompt injection.",
+    )
+    p_memory.add_argument(
+        "--unpin",
+        dest="unpin_flag",
+        action="store_true",
+        help="Unpin memory entry from automatic worker prompt injection.",
+    )
+    p_memory.add_argument(
+        "--pinned",
+        dest="pinned_only",
+        action="store_true",
+        help="Filter to pinned entries on 'list' (or pin entry on 'set').",
+    )
+    p_memory.add_argument(
+        "--tag",
+        "-t",
+        dest="tags",
+        action="append",
+        default=None,
+        help="Comma-separated or repeatable tag(s) (on 'set') or tag filter (on 'list').",
+    )
+    p_memory.add_argument(
+        "--seq",
+        dest="source_seq",
+        type=int,
+        default=None,
+        help="Optional source board message sequence number (on 'set').",
+    )
+    p_memory.add_argument(
+        "--value",
+        "-v",
+        dest="value_flag",
+        default=None,
+        help="Explicit value override for 'set'.",
+    )
+    p_memory.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Maximum entries to return for 'list' or 'search' (default: 100).",
+    )
+
     # export
     p_export = sub.add_parser(
         "export",
@@ -3588,6 +3668,122 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_memory(args: argparse.Namespace) -> int:
+    _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
+    op_map = {"put": "set", "show": "get"}
+    op = op_map.get(args.op, args.op)
+
+    tool_args: dict[str, Any] = {
+        "action": "memory",
+        "op": op,
+    }
+    if args.namespace is not None:
+        tool_args["namespace"] = args.namespace
+
+    if op == "set":
+        if not args.arg1:
+            raise ValueError("Memory 'key' is required for 'agent-swarm memory set <key> <value>'")
+        val = args.value_flag if args.value_flag is not None else args.arg2
+        if val is None:
+            raise ValueError("Memory 'value' is required for 'agent-swarm memory set <key> <value>'")
+        tool_args["key"] = args.arg1
+        tool_args["value"] = val
+        if args.pin_flag and args.unpin_flag:
+            raise ValueError("Cannot pass both --pin and --unpin")
+        if args.pin_flag or args.pinned_only:
+            tool_args["pinned"] = True
+        elif args.unpin_flag:
+            tool_args["pinned"] = False
+        if args.tags is not None:
+            tool_args["tags"] = args.tags
+        if args.source_seq is not None:
+            tool_args["source_seq"] = args.source_seq
+    elif op in ("get", "delete"):
+        if not args.arg1:
+            raise ValueError(f"Memory 'key' is required for 'agent-swarm memory {op} <key>'")
+        tool_args["key"] = args.arg1
+    elif op == "list":
+        if args.pinned_only or args.pin_flag:
+            tool_args["pinned"] = True
+        if args.tags:
+            first_tag = str(args.tags[0]).split(",")[0].strip()
+            if first_tag:
+                tool_args["tag"] = first_tag
+        tool_args["limit"] = args.limit
+    elif op == "search":
+        if not args.arg1:
+            raise ValueError("Search 'query' is required for 'agent-swarm memory search <query>'")
+        tool_args["query"] = args.arg1
+        tool_args["limit"] = args.limit
+
+    res = handler.handle_tool("swarm", tool_args)
+    if args.json_output:
+        _print_json(res)
+        return 0
+
+    if op == "set":
+        e = res.get("entry") or {}
+        pin_badge = " [PINNED]" if e.get("pinned") else ""
+        tags_str = f" tags=[{','.join(e.get('tags') or [])}]" if e.get("tags") else ""
+        print(
+            f"Saved memory {e.get('namespace', 'global')}/{e.get('key')} "
+            f"(v{e.get('version', 1)}{pin_badge}){tags_str}: {e.get('value')}"
+        )
+        return 0
+
+    if op == "get":
+        if not res.get("found") or not res.get("entry"):
+            ns_disp = args.namespace or "global"
+            print(f"(memory entry not found: {ns_disp}/{args.arg1})")
+            return 0
+        e = res["entry"]
+        pin_badge = "yes" if e.get("pinned") else "no"
+        tags_str = ", ".join(e.get("tags") or []) or "-"
+        print(f"Key:        {e.get('namespace', 'global')}/{e.get('key')} (v{e.get('version', 1)})")
+        print(f"Pinned:     {pin_badge}")
+        print(f"Author:     @{e.get('author', 'coordinator')}")
+        print(f"Tags:       {tags_str}")
+        if e.get("source_seq") is not None:
+            print(f"Source Seq: #{e.get('source_seq')}")
+        print(f"Updated At: {e.get('updated_at') or '-'}")
+        print(f"Value:      {e.get('value')}")
+        return 0
+
+    if op in ("list", "search"):
+        entries = res.get("entries") or []
+        if not entries:
+            print("(no matching memory entries)")
+            return 0
+        rows: list[list[str]] = []
+        for e in entries:
+            val_preview = str(e.get("value") or "").replace("\n", " ")
+            if len(val_preview) > 64:
+                val_preview = val_preview[:61] + "..."
+            rows.append(
+                [
+                    f"{e.get('namespace', 'global')}/{e.get('key')}",
+                    f"v{e.get('version', 1)}",
+                    "PIN" if e.get("pinned") else "-",
+                    f"@{e.get('author', 'coordinator')}",
+                    ",".join(e.get("tags") or []) or "-",
+                    val_preview,
+                ]
+            )
+        print(_format_table(["NAMESPACE/KEY", "VER", "PIN", "AUTHOR", "TAGS", "VALUE"], rows))
+        return 0
+
+    if op == "delete":
+        ns_disp = res.get("namespace") or "global"
+        key_disp = res.get("key") or args.arg1
+        if res.get("deleted"):
+            print(f"Deleted memory {ns_disp}/{key_disp}")
+        else:
+            print(f"Memory entry not found: {ns_disp}/{key_disp}")
+        return 0
+
+    return 0
+
+
 def _cmd_export(args: argparse.Namespace) -> int:
     _, handler, _ = _build_context(args, auto_daemon=False, auto_web=False)
     tool_args: dict[str, Any] = {
@@ -3803,6 +3999,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "compact": _cmd_compact,
         "checkpoint": _cmd_checkpoint,
         "hook": _cmd_hook,
+        "memory": _cmd_memory,
         "benchmark": _cmd_benchmark,
         "export": _cmd_export,
         "tui": _cmd_tui,

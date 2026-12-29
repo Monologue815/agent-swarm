@@ -1064,10 +1064,9 @@ class TestCLISubcommands(unittest.TestCase):
     def test_v140_seven_target_installers_and_benchmark_cli(self) -> None:
         from agent_swarm import __version__
 
-        self.assertEqual(__version__, "1.4.0")
         r_ver = self._run_cli("--version")
         self.assertEqual(r_ver.returncode, 0)
-        self.assertIn("1.4.0", r_ver.stdout + r_ver.stderr)
+        self.assertIn(__version__, r_ver.stdout + r_ver.stderr)
 
         reg_file = self.root / "v140_registry.json"
         env_reg = {"SWARM_REGISTRY": str(reg_file)}
@@ -1164,6 +1163,111 @@ class TestCLISubcommands(unittest.TestCase):
         self.assertTrue(bench_data["ok"])
         self.assertEqual(bench_data["message_count"], 40)
         self.assertGreater(bench_data["write_msgs_per_sec"], 0.0)
+
+    def test_v150_memory_cli_config_tui_and_ninth_mcp_resource(self) -> None:
+        from agent_swarm import __version__
+        from agent_swarm.mcp_server import MCPServer
+        from agent_swarm.tools import SwarmToolHandler
+        from agent_swarm.tui import render_tui_snapshot
+
+        self.assertEqual(__version__, "1.5.0")
+        r_ver = self._run_cli("--version")
+        self.assertEqual(r_ver.returncode, 0)
+        self.assertIn("1.5.0", r_ver.stdout + r_ver.stderr)
+
+        reg_file = self.root / "v150_registry.json"
+        env_reg = {"SWARM_REGISTRY": str(reg_file)}
+        self._run_cli("init", "--title", "v1.5.0 Shared Memory Swarm", env_overrides=env_reg)
+
+        # 1. CLI memory set (--pin, --tag) -> update v2 -> get -> list -> search -> --unpin
+        r_set1 = self._run_cli(
+            "memory",
+            "set",
+            "api.convention",
+            "Return JSON envelope with ok boolean",
+            "--ns",
+            "arch",
+            "--pin",
+            "--tag",
+            "api,json",
+            env_overrides=env_reg,
+        )
+        self.assertEqual(r_set1.returncode, 0, f"memory set failed: {r_set1.stderr}\n{r_set1.stdout}")
+
+        r_set2 = self._run_cli(
+            "memory",
+            "set",
+            "api.convention",
+            "Return JSON envelope with ok boolean + ISO timestamps",
+            "--ns",
+            "arch",
+            env_overrides=env_reg,
+        )
+        self.assertEqual(r_set2.returncode, 0, f"memory set v2 failed: {r_set2.stderr}\n{r_set2.stdout}")
+
+        r_get = self._run_cli("--json", "memory", "get", "api.convention", "--ns", "arch", env_overrides=env_reg)
+        self.assertEqual(r_get.returncode, 0, f"memory get failed: {r_get.stderr}\n{r_get.stdout}")
+        got_json = json.loads(r_get.stdout)
+        self.assertTrue(got_json["found"])
+        self.assertEqual(got_json["entry"]["version"], 2)
+        self.assertTrue(got_json["entry"]["pinned"])
+
+        r_list = self._run_cli("memory", "list", "--pinned", env_overrides=env_reg)
+        self.assertEqual(r_list.returncode, 0)
+        self.assertIn("api.convention", r_list.stdout)
+
+        r_search = self._run_cli("memory", "search", "ISO timestamps", env_overrides=env_reg)
+        self.assertEqual(r_search.returncode, 0)
+        self.assertIn("api.convention", r_search.stdout)
+
+        # 2. TUI header summary shows Mem:<pinned>/<total> & config export/apply preserves [[memory]]
+        store = self._open_store(self.db_path)
+        tui_snap = render_tui_snapshot(store, width=100, height=26, repo_root=self.root)
+        self.assertIn("Mem:1/1", tui_snap)
+
+        handler = SwarmToolHandler(store, repo_root=self.root, caller="coordinator", auto_daemon=False, auto_web=False)
+        exp_cfg = handler.handle_tool("swarm", {"action": "config", "op": "export"})
+        self.assertIn("[[memory]]", exp_cfg["toml"])
+        self.assertIn("api.convention", exp_cfg["toml"])
+
+        # 3. 9th MCP Resource: swarm://board/memory
+        mcp = MCPServer(handler)
+        res_list = mcp.dispatch_jsonrpc_payload({"jsonrpc": "2.0", "id": 51, "method": "resources/list"})
+        assert isinstance(res_list, dict)
+        uris = {r["uri"] for r in res_list["result"]["resources"]}
+        self.assertIn("swarm://board/memory", uris)
+        self.assertGreaterEqual(len(uris), 9)
+
+        res_read = mcp.dispatch_jsonrpc_payload(
+            {
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "resources/read",
+                "params": {"uri": "swarm://board/memory"},
+            }
+        )
+        assert isinstance(res_read, dict)
+        mem_payload = json.loads(res_read["result"]["contents"][0]["text"])
+        self.assertEqual(len(mem_payload["entries"]), 1)
+        self.assertEqual(mem_payload["entries"][0]["key"], "api.convention")
+
+        # 4. --unpin and delete via CLI
+        r_unpin = self._run_cli(
+            "memory",
+            "set",
+            "api.convention",
+            "Unpinned convention",
+            "--ns",
+            "arch",
+            "--unpin",
+            env_overrides=env_reg,
+        )
+        self.assertEqual(r_unpin.returncode, 0)
+        self.assertFalse(store.get_memory("api.convention", namespace="arch").pinned)
+
+        r_del = self._run_cli("memory", "delete", "api.convention", "--ns", "arch", env_overrides=env_reg)
+        self.assertEqual(r_del.returncode, 0, f"memory delete failed: {r_del.stderr}\n{r_del.stdout}")
+        self.assertIsNone(store.get_memory("api.convention", namespace="arch"))
 
 
 if __name__ == "__main__":

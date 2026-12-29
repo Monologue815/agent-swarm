@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 __all__ = [
     "__version__",
@@ -14,6 +14,7 @@ __all__ = [
     "MCP_RESOURCES",
     "MCPServer",
     "MemberRecord",
+    "MemoryRecord",
     "MessageRecord",
     "OpenCodeAdapter",
     "PRESETS",
@@ -37,6 +38,7 @@ __all__ = [
     "VALID_HOOK_EVENTS",
     "VALID_HOOK_KINDS",
     "VALID_HOOK_OPS",
+    "VALID_MEMORY_OPS",
     "VALID_TASK_OPS",
     "VALID_TASK_STATUSES",
     "VALID_WORKSPACES",
@@ -76,6 +78,8 @@ __all__ = [
     "validate_checkpoint_id",
     "validate_hook_id",
     "validate_member_name",
+    "validate_memory_key",
+    "validate_memory_namespace",
     "validate_task_id",
 ]
 
@@ -85,6 +89,7 @@ def __getattr__(name: str) -> Any:
         "ChannelRecord",
         "HookRecord",
         "MemberRecord",
+        "MemoryRecord",
         "MessageRecord",
         "TaskRecord",
         "VALID_HOOK_EVENTS",
@@ -107,6 +112,8 @@ def __getattr__(name: str) -> Any:
         "validate_checkpoint_id",
         "validate_hook_id",
         "validate_member_name",
+        "validate_memory_key",
+        "validate_memory_namespace",
         "validate_task_id",
     ):
         from agent_swarm import protocol
@@ -128,6 +135,7 @@ def __getattr__(name: str) -> Any:
         "VALID_CONFIG_OPS",
         "VALID_DRIVERS",
         "VALID_HOOK_OPS",
+        "VALID_MEMORY_OPS",
         "VALID_TASK_OPS",
         "VALID_WORKSPACES",
     ):

@@ -13,7 +13,7 @@ from agent_swarm import __version__
 from agent_swarm.tools import TOOL_SCHEMAS, SwarmToolHandler
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 
 MCP_RESOURCES: list[dict[str, Any]] = [
     {
@@ -70,6 +70,15 @@ MCP_RESOURCES: list[dict[str, Any]] = [
         "description": (
             "Registered HMAC-SHA256 HTTP webhooks and shell lifecycle hooks along with "
             "recent delivery audit log entries."
+        ),
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "swarm://board/memory",
+        "name": "Swarm Shared Knowledge Base & Pinned Memory Vault",
+        "description": (
+            "Versioned shared knowledge base facts and pinned architectural conventions "
+            "automatically injected into worker prompts."
         ),
         "mimeType": "application/json",
     },
@@ -566,6 +575,29 @@ class MCPServer:
                         "count": len(hooks),
                         "hooks": hooks,
                         "deliveries": deliveries,
+                    }
+                    return self._ok_response(
+                        req_id,
+                        {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                                }
+                            ]
+                        },
+                    )
+
+                if uri == "swarm://board/memory":
+                    entries = [m.to_dict() for m in store.list_memory(limit=200)]
+                    pinned_count = sum(1 for e in entries if e.get("pinned"))
+                    payload = {
+                        "ok": True,
+                        "title": store.get_title(),
+                        "count": len(entries),
+                        "pinned_count": pinned_count,
+                        "entries": entries,
                     }
                     return self._ok_response(
                         req_id,

@@ -1165,6 +1165,11 @@ class SwarmRunner:
             if hasattr(self.store, "get_member_policy")
             else None
         )
+        pinned_memories = (
+            self.store.list_memory(pinned_only=True, limit=50)
+            if hasattr(self.store, "list_memory")
+            else []
+        )
 
         def _on_proc_start(proc: subprocess.Popen[Any]) -> None:
             with self._lock:
@@ -1195,6 +1200,7 @@ class SwarmRunner:
                     fork_session_id=fork_session_id,
                     on_process_start=_on_proc_start,
                     policy=member_policy,
+                    pinned_memories=pinned_memories,
                 )
         except Exception as exc:
             err_str = f"{type(exc).__name__}: {exc}"
@@ -1756,6 +1762,11 @@ class CoordinatorSupervisor:
                 updated_at="",
             )
             adapter = get_adapter(self.driver)
+            pinned_memories = (
+                self.store.list_memory(pinned_only=True, limit=50)
+                if hasattr(self.store, "list_memory")
+                else []
+            )
             t0 = time.monotonic()
             res = adapter.run(
                 coord_member,
@@ -1763,6 +1774,7 @@ class CoordinatorSupervisor:
                 store=self.store,
                 repo_root=self.repo_root,
                 warm_context=self._build_coordinator_context(),
+                pinned_memories=pinned_memories,
             )
             duration_ms = max(0, int((time.monotonic() - t0) * 1000))
             if hasattr(self.store, "record_turn_telemetry"):
@@ -1890,6 +1902,7 @@ def _render_markdown_report(snapshot: Dict[str, Any]) -> str:
     members = snapshot.get("members") or []
     tasks_graph = snapshot.get("tasks") or {}
     tasks_list = tasks_graph.get("tasks") or []
+    memory_list = snapshot.get("memory") or []
     timeline = snapshot.get("timeline") or []
     messages = snapshot.get("messages") or []
     plan = snapshot.get("plan")
@@ -1977,6 +1990,28 @@ def _render_markdown_report(snapshot: Dict[str, Any]) -> str:
                 f"`{t.get('verifier') or '-'}` | `{deps}` | {r_seq} | {t.get('title', '')} |"
             )
 
+    lines.extend(
+        [
+            "",
+            "## Shared Knowledge Memory",
+            "| Namespace / Key | Version | Pinned | Author | Tags | Value |",
+            "| --- | ---: | --- | --- | --- | --- |",
+        ]
+    )
+    if memory_list:
+        for mem in memory_list:
+            ns_key = f"{mem.get('namespace', 'global')}/{mem.get('key', '')}".replace("|", "\\|")
+            ver_i = int(mem.get("version") or 1)
+            pin_label = "pinned" if mem.get("pinned") else "-"
+            author_s = str(mem.get("author") or "coordinator").replace("|", "\\|")
+            tags_s = ", ".join(str(tag) for tag in (mem.get("tags") or [])).replace("|", "\\|") or "-"
+            val_s = " ".join(str(mem.get("value") or "").splitlines()).replace("|", "\\|")
+            lines.append(
+                f"| `{ns_key}` | v{ver_i} | {pin_label} | `@{author_s}` | {tags_s} | {val_s} |"
+            )
+    else:
+        lines.append("| _(empty)_ | - | - | - | - | - |")
+
     if timeline:
         lines.extend(["", "## Visual & Artifact Timeline"])
         for item in timeline:
@@ -2011,6 +2046,7 @@ def _render_html_report(snapshot: Dict[str, Any]) -> str:
     members = snapshot.get("members") or []
     channels = snapshot.get("channels") or []
     tasks_list = (snapshot.get("tasks") or {}).get("tasks") or []
+    memory_list = snapshot.get("memory") or []
     timeline = snapshot.get("timeline") or []
     messages = snapshot.get("messages") or []
     plan = snapshot.get("plan")
@@ -2069,6 +2105,40 @@ def _render_html_report(snapshot: Dict[str, Any]) -> str:
             "<th>ID</th><th>Status</th><th>Assignee</th><th>Verifier</th><th>Depends On</th><th>Result</th><th>Title</th>"
             f"</tr></thead><tbody>{''.join(task_rows)}</tbody></table></div></section>"
         )
+
+    memory_rows: List[str] = []
+    for mem in memory_list:
+        ns_e = esc(mem.get("namespace") or "global")
+        key_e = esc(mem.get("key") or "")
+        ver_i = int(mem.get("version") or 1)
+        pin_html = (
+            '<span class="badge badge-done">pinned</span>'
+            if mem.get("pinned")
+            else '<span class="muted">no</span>'
+        )
+        author_e = esc(mem.get("author") or "coordinator")
+        tags_e = esc(", ".join(str(tag) for tag in (mem.get("tags") or [])) or "-")
+        val_e = esc(mem.get("value") or "")
+        memory_rows.append(
+            "<tr>"
+            f"<td><code>{ns_e}/{key_e}</code></td>"
+            f"<td><span class=\"pill\">v{ver_i}</span></td>"
+            f"<td>{pin_html}</td>"
+            f"<td><code>@{author_e}</code></td>"
+            f"<td>{tags_e}</td>"
+            f"<td>{val_e}</td>"
+            "</tr>"
+        )
+    memory_html = (
+        "".join(memory_rows)
+        or '<tr><td colspan="6" class="muted">No shared knowledge memory entries recorded.</td></tr>'
+    )
+    memory_section = (
+        f'<section class="card"><h2>Shared Knowledge Memory ({len(memory_list)})</h2>'
+        '<div class="table-wrap"><table><thead><tr>'
+        "<th>Namespace / Key</th><th>Version</th><th>Pinned</th><th>Author</th><th>Tags</th><th>Value</th>"
+        f"</tr></thead><tbody>{memory_html}</tbody></table></div></section>"
+    )
 
     timeline_rows: List[str] = []
     for item in timeline:
@@ -2193,6 +2263,7 @@ th {{ color: var(--muted); font-weight: 600; }}
     </div>
   </section>
   {tasks_section}
+  {memory_section}
   {timeline_section}
   <section class="card">
     <h2>Board Transcript ({len(messages)})</h2>
@@ -2279,6 +2350,12 @@ def export_swarm_report(
         }
     )
 
+    memory_entries = (
+        [m.to_dict() for m in store.list_memory(limit=500)]
+        if hasattr(store, "list_memory")
+        else []
+    )
+
     snapshot: Dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "title": store.get_title() or "Agent Swarm",
@@ -2288,6 +2365,7 @@ def export_swarm_report(
         "members": [m.to_dict() for m in store.list_members(include_killed=True)],
         "channels": [c.to_dict() for c in store.list_channels(include_archived=True)],
         "tasks": tasks_graph,
+        "memory": memory_entries,
         "timeline": timeline,
         "telemetry": telemetry,
         "messages": [m.to_dict() for m in store.read_messages(since=0, channel="*", limit=10000)],

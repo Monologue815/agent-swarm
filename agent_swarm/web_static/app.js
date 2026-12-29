@@ -26,7 +26,7 @@
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
   const state = {
-    version: "1.4.0",
+    version: "1.5.0",
     title: "Untitled Swarm",
     dbPath: "",
     headSeq: 0,
@@ -46,6 +46,10 @@
     hookCount: 0,
     hooks: [],
     hookDeliveries: [],
+    memoryCount: 0,
+    pinnedMemoryCount: 0,
+    memoryEntries: [],
+    memorySearchTimer: null,
     policies: {},
     scopeCollisions: [],
     authRequired: false,
@@ -120,9 +124,11 @@
     overviewTabTasks: document.getElementById("overviewTabTasks"),
     overviewTabTimeline: document.getElementById("overviewTabTimeline"),
     overviewTabStats: document.getElementById("overviewTabStats"),
+    overviewTabMemory: document.getElementById("overviewTabMemory"),
     tasksCountBadge: document.getElementById("tasksCountBadge"),
     timelineCountBadge: document.getElementById("timelineCountBadge"),
     statsTurnsBadge: document.getElementById("statsTurnsBadge"),
+    memoryCountBadge: document.getElementById("memoryCountBadge"),
     themeToggleBtn: document.getElementById("themeToggleBtn"),
     themeIconMoon: document.getElementById("themeIconMoon"),
     themeIconSun: document.getElementById("themeIconSun"),
@@ -206,6 +212,20 @@
     compactSummaryInput: document.getElementById("compactSummaryInput"),
     compactSubmitBtn: document.getElementById("compactSubmitBtn"),
     statsRecentTurns: document.getElementById("statsRecentTurns"),
+    memoryContent: document.getElementById("memoryContent"),
+    memorySummaryPills: document.getElementById("memorySummaryPills"),
+    toggleMemoryFormBtn: document.getElementById("toggleMemoryFormBtn"),
+    memorySearchInput: document.getElementById("memorySearchInput"),
+    memoryPinnedOnlyToggle: document.getElementById("memoryPinnedOnlyToggle"),
+    memoryForm: document.getElementById("memoryForm"),
+    memoryNamespaceInput: document.getElementById("memoryNamespaceInput"),
+    memoryKeyInput: document.getElementById("memoryKeyInput"),
+    memoryValueInput: document.getElementById("memoryValueInput"),
+    memoryTagsInput: document.getElementById("memoryTagsInput"),
+    memoryPinCheckbox: document.getElementById("memoryPinCheckbox"),
+    saveMemorySubmitBtn: document.getElementById("saveMemorySubmitBtn"),
+    cancelMemoryFormBtn: document.getElementById("cancelMemoryFormBtn"),
+    memoryEntriesList: document.getElementById("memoryEntriesList"),
 
     // Inspector Drawer + v0.3 Control Deck
     inspectorBackdrop: document.getElementById("inspectorBackdrop"),
@@ -678,6 +698,15 @@
     if (el.hooksCountLabel) {
       el.hooksCountLabel.textContent = String(state.hookCount || 0);
     }
+    if (el.memoryCountBadge) {
+      el.memoryCountBadge.textContent = String(state.memoryCount || 0);
+    }
+    if (el.memorySummaryPills) {
+      el.memorySummaryPills.innerHTML = `
+        <span class="meta-badge">${Number(state.memoryCount || 0)} fact${state.memoryCount === 1 ? "" : "s"}</span>
+        <span class="meta-badge badge-driver-python">📌 ${Number(state.pinnedMemoryCount || 0)} pinned</span>
+      `;
+    }
     if (state.dbPath) {
       el.dbPathLabel.textContent = state.dbPath;
       el.dbPathLabel.title = state.dbPath;
@@ -923,15 +952,23 @@
         ? "tasks"
         : tab === "stats"
         ? "stats"
+        : tab === "memory"
+        ? "memory"
         : "plan";
     el.overviewTabPlan.classList.toggle("active", state.overviewTab === "plan");
     el.overviewTabTasks.classList.toggle("active", state.overviewTab === "tasks");
     el.overviewTabTimeline.classList.toggle("active", state.overviewTab === "timeline");
     el.overviewTabStats.classList.toggle("active", state.overviewTab === "stats");
+    if (el.overviewTabMemory) {
+      el.overviewTabMemory.classList.toggle("active", state.overviewTab === "memory");
+    }
     el.planContent.classList.toggle("hidden", state.overviewTab !== "plan");
     el.tasksContent.classList.toggle("hidden", state.overviewTab !== "tasks");
     el.timelineContent.classList.toggle("hidden", state.overviewTab !== "timeline");
     el.statsContent.classList.toggle("hidden", state.overviewTab !== "stats");
+    if (el.memoryContent) {
+      el.memoryContent.classList.toggle("hidden", state.overviewTab !== "memory");
+    }
     if (state.overviewTab === "timeline") {
       loadTimeline();
     } else if (state.overviewTab === "tasks") {
@@ -941,6 +978,8 @@
       loadTelemetryStats();
       loadCheckpoints();
       loadHooks();
+    } else if (state.overviewTab === "memory") {
+      loadMemoryVault();
     }
   }
 
@@ -1179,6 +1218,110 @@
       el.runBenchmarkBtn.disabled = false;
       el.runBenchmarkBtn.textContent = origText;
     }
+  }
+
+  /* ---------- v1.5 Shared Knowledge Memory Vault ---------- */
+
+  async function loadMemoryVault() {
+    if (!el.memoryEntriesList) return;
+    const q = el.memorySearchInput ? el.memorySearchInput.value.trim() : "";
+    const pinnedOnly = Boolean(el.memoryPinnedOnlyToggle && el.memoryPinnedOnlyToggle.checked);
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (pinnedOnly) params.set("pinned_only", "1");
+    params.set("limit", "150");
+    try {
+      const data = await apiRequest(`/api/memory?${params.toString()}`);
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      state.memoryEntries = entries;
+      if (!q && !pinnedOnly) {
+        state.memoryCount = entries.length;
+        state.pinnedMemoryCount = entries.filter((e) => Boolean(e.pinned)).length;
+        renderHeader();
+      }
+      renderMemoryEntries();
+    } catch (err) {
+      el.memoryEntriesList.innerHTML = `<div class="diff-empty-banner">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderMemoryEntries() {
+    if (!el.memoryEntriesList) return;
+    const entries = state.memoryEntries || [];
+    const q = el.memorySearchInput ? el.memorySearchInput.value.trim() : "";
+    const pinnedOnly = Boolean(el.memoryPinnedOnlyToggle && el.memoryPinnedOnlyToggle.checked);
+
+    if (entries.length === 0) {
+      el.memoryEntriesList.innerHTML =
+        q || pinnedOnly
+          ? `<div class="plan-empty-card"><h4>No matching memory facts</h4><p>Clear your search query or Pinned Only filter to view all entries.</p></div>`
+          : `<div class="plan-empty-card">
+              <h4>Shared Knowledge Vault is empty</h4>
+              <p>Store architectural conventions, API contracts, and team decisions here. Facts marked <strong>📌 Pinned</strong> are automatically injected into every worker turn prompt so agents never drift.</p>
+            </div>`;
+      return;
+    }
+
+    el.memoryEntriesList.innerHTML = entries
+      .map((entry) => {
+        const ns = entry.namespace || "global";
+        const key = entry.key || "";
+        const ver = Number(entry.version || 1);
+        const pinned = Boolean(entry.pinned);
+        const tags = Array.isArray(entry.tags) ? entry.tags : [];
+        const tagChips = tags
+          .map((t) => `<span class="meta-badge">#${escapeHtml(t)}</span>`)
+          .join("");
+        const srcSeq = entry.source_seq != null ? Number(entry.source_seq) : 0;
+
+        return `
+          <div class="memory-card ${pinned ? "is-pinned" : ""}">
+            <div class="memory-card-top">
+              <div class="memory-key-wrap">
+                <span class="memory-key-path"><span class="memory-ns-prefix">${escapeHtml(ns)}/</span>${escapeHtml(key)}</span>
+                <span class="meta-badge badge-driver">v${ver}</span>
+              </div>
+              <div class="dag-task-actions">
+                <button
+                  type="button"
+                  class="btn-mini memory-pin-btn ${pinned ? "pinned" : ""}"
+                  data-toggle-pin-ns="${escapeHtml(ns)}"
+                  data-toggle-pin-key="${escapeHtml(key)}"
+                  title="${pinned ? "Pinned to worker prompts (click to unpin)" : "Click to pin into worker turn prompts"}"
+                >
+                  ${pinned ? "📌 Pinned" : "Pin"}
+                </button>
+                <button
+                  type="button"
+                  class="btn-mini"
+                  data-edit-mem-ns="${escapeHtml(ns)}"
+                  data-edit-mem-key="${escapeHtml(key)}"
+                  title="Edit ${escapeHtml(ns)}/${escapeHtml(key)} (creates v${ver + 1})"
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  class="btn-mini"
+                  data-delete-mem-ns="${escapeHtml(ns)}"
+                  data-delete-mem-key="${escapeHtml(key)}"
+                  title="Delete ${escapeHtml(ns)}/${escapeHtml(key)}"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <div class="memory-value-box">${escapeHtml(entry.value || "")}</div>
+            <div class="dag-task-meta">
+              <span class="meta-badge">@${escapeHtml(entry.author || "coordinator")}</span>
+              ${srcSeq > 0 ? `<button type="button" class="seq-ref-chip" data-seq-ref="${srcSeq}" title="Jump to source message #${srcSeq}">#${srcSeq}</button>` : ""}
+              ${tagChips}
+              <span class="doctor-check-detail">${escapeHtml(formatTimestamp(entry.updated_at || entry.created_at))}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
   }
 
   /* ---------- v1.2 Time-Travel Checkpoints ---------- */
@@ -3091,6 +3234,14 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     if (typeof snap.hook_count === "number") {
       state.hookCount = snap.hook_count;
     }
+    const prevMemCount = state.memoryCount;
+    const prevPinnedMemCount = state.pinnedMemoryCount;
+    if (typeof snap.memory_count === "number") {
+      state.memoryCount = snap.memory_count;
+    }
+    if (typeof snap.pinned_memory_count === "number") {
+      state.pinnedMemoryCount = snap.pinned_memory_count;
+    }
     if (snap.policies && typeof snap.policies === "object") {
       state.policies = snap.policies;
     }
@@ -3122,6 +3273,12 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     }
     if (state.overviewTab === "stats" && state.hookCount !== prevHookCount) {
       loadHooks();
+    }
+    if (
+      state.overviewTab === "memory" &&
+      (state.memoryCount !== prevMemCount || state.pinnedMemoryCount !== prevPinnedMemCount)
+    ) {
+      loadMemoryVault();
     }
   }
 
@@ -3232,6 +3389,166 @@ Artifact: /abs/path/report.md | Benchmark report</pre>
     el.overviewTabTasks.addEventListener("click", () => switchOverviewTab("tasks"));
     el.overviewTabTimeline.addEventListener("click", () => switchOverviewTab("timeline"));
     el.overviewTabStats.addEventListener("click", () => switchOverviewTab("stats"));
+    if (el.overviewTabMemory) {
+      el.overviewTabMemory.addEventListener("click", () => switchOverviewTab("memory"));
+    }
+
+    // v1.5 Shared Knowledge Memory Vault events
+    if (el.toggleMemoryFormBtn) {
+      el.toggleMemoryFormBtn.addEventListener("click", () => {
+        const willOpen = el.memoryForm.classList.contains("hidden");
+        el.memoryForm.classList.toggle("hidden", !willOpen);
+        if (willOpen) {
+          if (!el.memoryNamespaceInput.value.trim()) {
+            el.memoryNamespaceInput.value = "global";
+          }
+          el.memoryKeyInput.focus();
+        }
+      });
+    }
+    if (el.cancelMemoryFormBtn) {
+      el.cancelMemoryFormBtn.addEventListener("click", () => {
+        el.memoryForm.classList.add("hidden");
+        el.memoryForm.reset();
+        el.memoryNamespaceInput.value = "global";
+        el.memoryPinCheckbox.checked = true;
+      });
+    }
+    if (el.memorySearchInput) {
+      el.memorySearchInput.addEventListener("input", () => {
+        clearTimeout(state.memorySearchTimer);
+        state.memorySearchTimer = setTimeout(() => {
+          loadMemoryVault();
+        }, 160);
+      });
+    }
+    if (el.memoryPinnedOnlyToggle) {
+      el.memoryPinnedOnlyToggle.addEventListener("change", () => {
+        loadMemoryVault();
+      });
+    }
+    if (el.memoryForm) {
+      el.memoryForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const namespace = el.memoryNamespaceInput.value.trim().toLowerCase() || "global";
+        const key = el.memoryKeyInput.value.trim();
+        const value = el.memoryValueInput.value.trim();
+        if (!key || !value) return;
+        const tags = el.memoryTagsInput.value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const pinned = Boolean(el.memoryPinCheckbox.checked);
+        const sender = el.senderSelect.value || "human";
+
+        el.saveMemorySubmitBtn.disabled = true;
+        try {
+          const res = await apiRequest("/api/memory", {
+            method: "POST",
+            body: {
+              op: "set",
+              namespace,
+              key,
+              value,
+              tags,
+              pinned,
+              sender,
+            },
+          });
+          el.memoryKeyInput.value = "";
+          el.memoryValueInput.value = "";
+          el.memoryTagsInput.value = "";
+          el.memoryForm.classList.add("hidden");
+          const snap = await apiRequest("/api/state");
+          applyStateSnapshot(snap);
+          await loadMemoryVault();
+          const ver = (res.entry && res.entry.version) || 1;
+          showToast(`Saved ${namespace}/${key} (v${ver})`, "ok");
+        } catch (err) {
+          showToast(`Memory save failed: ${err.message}`, "error");
+        } finally {
+          el.saveMemorySubmitBtn.disabled = false;
+        }
+      });
+    }
+    if (el.memoryEntriesList) {
+      el.memoryEntriesList.addEventListener("click", async (e) => {
+        const pinBtn = e.target.closest("[data-toggle-pin-key]");
+        if (pinBtn) {
+          const ns = pinBtn.dataset.togglePinNs || "global";
+          const key = pinBtn.dataset.togglePinKey;
+          const found = (state.memoryEntries || []).find(
+            (m) => (m.namespace || "global") === ns && m.key === key
+          );
+          if (!found) return;
+          const nextPinned = !Boolean(found.pinned);
+          try {
+            await apiRequest("/api/memory", {
+              method: "POST",
+              body: {
+                op: "set",
+                namespace: ns,
+                key,
+                value: found.value,
+                tags: found.tags,
+                pinned: nextPinned,
+                source_seq: found.source_seq,
+                sender: el.senderSelect.value || "human",
+              },
+            });
+            const snap = await apiRequest("/api/state");
+            applyStateSnapshot(snap);
+            await loadMemoryVault();
+            showToast(`${nextPinned ? "Pinned" : "Unpinned"} ${ns}/${key}`, "ok");
+          } catch (err) {
+            showToast(`Pin toggle failed: ${err.message}`, "error");
+          }
+          return;
+        }
+
+        const editBtn = e.target.closest("[data-edit-mem-key]");
+        if (editBtn) {
+          const ns = editBtn.dataset.editMemNs || "global";
+          const key = editBtn.dataset.editMemKey;
+          const found = (state.memoryEntries || []).find(
+            (m) => (m.namespace || "global") === ns && m.key === key
+          );
+          if (!found) return;
+          el.memoryNamespaceInput.value = ns;
+          el.memoryKeyInput.value = key;
+          el.memoryValueInput.value = found.value || "";
+          el.memoryTagsInput.value = Array.isArray(found.tags) ? found.tags.join(", ") : "";
+          el.memoryPinCheckbox.checked = Boolean(found.pinned);
+          el.memoryForm.classList.remove("hidden");
+          el.memoryValueInput.focus();
+          return;
+        }
+
+        const delBtn = e.target.closest("[data-delete-mem-key]");
+        if (delBtn) {
+          const ns = delBtn.dataset.deleteMemNs || "global";
+          const key = delBtn.dataset.deleteMemKey;
+          try {
+            await apiRequest("/api/memory", {
+              method: "POST",
+              body: { op: "delete", namespace: ns, key },
+            });
+            const snap = await apiRequest("/api/state");
+            applyStateSnapshot(snap);
+            await loadMemoryVault();
+            showToast(`Deleted ${ns}/${key}`, "ok");
+          } catch (err) {
+            showToast(`Delete failed: ${err.message}`, "error");
+          }
+          return;
+        }
+
+        const seqBtn = e.target.closest("[data-seq-ref]");
+        if (seqBtn) {
+          jumpToSequence(Number(seqBtn.dataset.seqRef));
+        }
+      });
+    }
 
     // v0.6 FTS5 Search & Board Compaction events
     el.ftsSearchForm.addEventListener("submit", (e) => {

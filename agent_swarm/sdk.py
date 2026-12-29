@@ -1096,3 +1096,91 @@ class SwarmClient:
         if hook_id is not None:
             args["hook_id"] = hook_id
         return self.call_tool("swarm", args)
+
+    # ------------------------------------------------------------------
+    # Versioned shared knowledge base & pinned agent memory vault
+    # ------------------------------------------------------------------
+
+    def set_memory(
+        self,
+        key: str,
+        value: str,
+        *,
+        namespace: str = "global",
+        tags: Optional[Sequence[str]] = None,
+        pinned: Optional[bool] = None,
+        source_seq: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "action": "memory",
+            "op": "set",
+            "key": key,
+            "value": str(value),
+            "namespace": namespace,
+        }
+        if tags is not None:
+            args["tags"] = list(tags)
+        if pinned is not None:
+            args["pinned"] = bool(pinned)
+        if source_seq is not None:
+            args["source_seq"] = int(source_seq)
+        return self.call_tool("swarm", args)
+
+    def get_memory(
+        self,
+        key: str,
+        *,
+        namespace: str = "global",
+    ) -> Dict[str, Any]:
+        return self.call_tool(
+            "swarm",
+            {"action": "memory", "op": "get", "key": key, "namespace": namespace},
+        )
+
+    def list_memory(
+        self,
+        *,
+        namespace: Optional[str] = None,
+        pinned_only: bool = False,
+        tag: Optional[str] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "action": "memory",
+            "op": "list",
+            "pinned": bool(pinned_only),
+            "limit": int(limit),
+        }
+        if namespace is not None:
+            args["namespace"] = namespace
+        if tag is not None:
+            args["tag"] = tag
+        return self.call_tool("swarm", args)
+
+    def search_memory(
+        self,
+        query: str,
+        *,
+        namespace: Optional[str] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        args: Dict[str, Any] = {
+            "action": "memory",
+            "op": "search",
+            "query": query,
+            "limit": int(limit),
+        }
+        if namespace is not None:
+            args["namespace"] = namespace
+        return self.call_tool("swarm", args)
+
+    def delete_memory(
+        self,
+        key: str,
+        *,
+        namespace: str = "global",
+    ) -> Dict[str, Any]:
+        return self.call_tool(
+            "swarm",
+            {"action": "memory", "op": "delete", "key": key, "namespace": namespace},
+        )

@@ -842,6 +842,73 @@ class TestSwarmWebServer(unittest.TestCase):
         g_data = json.loads(raw_get.decode("utf-8"))
         self.assertTrue(g_data.get("ok", True))
 
+    def test_v150_web_memory_vault_endpoints_and_validation(self) -> None:
+        # 1. Invalid key '../bad' rejected with HTTP 400
+        bad_code, _ = self._post_json(
+            "/api/memory",
+            {"op": "set", "namespace": "global", "key": "../bad", "value": "reject"},
+        )
+        self.assertEqual(bad_code, 400)
+
+        # 2. Set pinned memory v1 -> update to v2 -> verify /api/state counts
+        s1_code, s1_resp = self._post_json(
+            "/api/memory",
+            {
+                "op": "set",
+                "namespace": "arch",
+                "key": "ui.design",
+                "value": "Glassmorphic dark theme",
+                "tags": ["ui", "css"],
+                "pinned": True,
+            },
+        )
+        self.assertIn(s1_code, (200, 201), f"POST /api/memory set failed: {s1_resp}")
+        self.assertEqual(s1_resp["entry"]["version"], 1)
+        self.assertTrue(s1_resp["entry"]["pinned"])
+
+        s2_code, s2_resp = self._post_json(
+            "/api/memory",
+            {
+                "op": "set",
+                "namespace": "arch",
+                "key": "ui.design",
+                "value": "Glassmorphic dark theme + high contrast badges",
+            },
+        )
+        self.assertIn(s2_code, (200, 201))
+        self.assertEqual(s2_resp["entry"]["version"], 2)
+        self.assertTrue(s2_resp["entry"]["pinned"])
+
+        _, _, raw_state = self._get("/api/state")
+        state = json.loads(raw_state.decode("utf-8"))
+        self.assertGreaterEqual(state.get("memory_count", 0), 1)
+        self.assertGreaterEqual(state.get("pinned_memory_count", 0), 1)
+
+        # 3. GET /api/memory (?pinned_only=1 & ?q=contrast) + POST get & delete
+        p_code, _, raw_pin = self._get("/api/memory?pinned_only=1")
+        self.assertEqual(p_code, 200)
+        pin_entries = json.loads(raw_pin.decode("utf-8"))["entries"]
+        self.assertTrue(any(e["key"] == "ui.design" and e["version"] == 2 for e in pin_entries))
+
+        q_code, _, raw_q = self._get("/api/memory?q=contrast")
+        self.assertEqual(q_code, 200)
+        q_entries = json.loads(raw_q.decode("utf-8"))["entries"]
+        self.assertTrue(any(e["key"] == "ui.design" for e in q_entries))
+
+        g_code, g_resp = self._post_json(
+            "/api/memory",
+            {"op": "get", "namespace": "arch", "key": "ui.design"},
+        )
+        self.assertEqual(g_code, 200)
+        self.assertTrue(g_resp["found"])
+
+        d_code, d_resp = self._post_json(
+            "/api/memory",
+            {"op": "delete", "namespace": "arch", "key": "ui.design"},
+        )
+        self.assertEqual(d_code, 200)
+        self.assertTrue(d_resp["deleted"])
+
     def test_sse_events_streaming_wakeup(self) -> None:
         conn = self._open_conn(timeout=6.0)
         resp = None

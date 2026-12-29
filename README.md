@@ -1,24 +1,23 @@
-# Agent Swarm (`agent-swarm`) `v1.4.0`
+# Agent Swarm (`agent-swarm`) `v1.5.0`
 
-> **零第三方依赖、生产级稳定的通用多智能体协同引擎与 Python SDK** —— 一键打通 **OpenAI Codex App (macOS 桌面端)**、**OpenAI Codex CLI**、**Claude Code**、**Google Gemini CLI**、**Cursor**、**Windsurf**、**OpenCode**、容器/远程 Agent 与 **自定义 Python 应用 (`SwarmClient` SDK)**：内置 7 大主流客户端安装器与 7 大 Worker 驱动、SQLite WAL 吞吐基准压测 (`benchmark`)、HMAC-SHA256 事件 Webhooks (`hook`)、DB + Git Worktree 时光机快照回滚 (`checkpoint`)、Streamable HTTP `/mcp` 远程接入、多仓库 `swarms` 全局中心、HMAC Bearer 鉴权 (`auth`)、强制文件作用域护栏 (`--own`)、合并前测试门禁 (`verify`)、零依赖终端 `curses` TUI (`tui`)、无损三方冲突预检 (`check-merge`)、FTS5 全文检索、有向无环 `Task DAG`、声明式 `swarm.toml` 与实时 SSE Web 看板。
+> **零第三方依赖、生产级稳定的通用多智能体协同引擎与 Python SDK** —— 一键打通 **OpenAI Codex App (macOS 桌面端)**、**OpenAI Codex CLI**、**Claude Code**、**Google Gemini CLI**、**Cursor**、**Windsurf**、**OpenCode**、容器/远程 Agent 与 **自定义 Python 应用 (`SwarmClient` SDK)**：内置版本化共享知识库与置顶记忆自动注入 (`memory`)、7 大客户端安装器与 7 大 Worker 驱动、SQLite WAL 吞吐基准压测 (`benchmark`)、HMAC-SHA256 事件 Webhooks (`hook`)、DB + Git Worktree 时光机快照回滚 (`checkpoint`)、Streamable HTTP `/mcp` 远程接入、多仓库 `swarms` 全局中心、HMAC Bearer 鉴权 (`auth`)、强制文件作用域护栏 (`--own`)、合并前测试门禁 (`verify`)、零依赖终端 `curses` TUI (`tui`)、无损三方冲突预检 (`check-merge`)、FTS5 全文检索、有向无环 `Task DAG`、声明式 `swarm.toml` 与实时 SSE Web 看板。
 
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Monologue815%2Fagent--swarm-181717?logo=github)](https://github.com/Monologue815/agent-swarm)
-[![Release](https://img.shields.io/badge/Release-v1.4.0-10B981)](https://github.com/Monologue815/agent-swarm/releases)
+[![Release](https://img.shields.io/badge/Release-v1.5.0-10B981)](https://github.com/Monologue815/agent-swarm/releases)
 [![Python](https://img.shields.io/badge/Python-3.9--3.13%2B%20(stdlib%20only)-3776AB?logo=python&logoColor=white)](https://github.com/Monologue815/agent-swarm)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
 
-> **快速导航**：[安装与 30s 上手](#安装与-30-秒快速上手-installation--quickstart) • [7 大客户端一键接入](#1-七大主流-agent-客户端零配置一键接入-install--v140) • [性能基准压测 (`benchmark`)](#2-sqlite-wal-与并行-dag-性能基准压测-benchmark--v140) • [系统架构深潜 (`ARCHITECTURE.md`)](ARCHITECTURE.md) • [事件 Webhooks (`hook`)](#3-事件-webhooks-hmac-sha256-签名与生命周期钩子-hook) • [时光机回滚 (`checkpoint`)](#4-无损检查点快照与-db--git-worktree-时光机回滚-checkpoint) • [Python SDK](#5-python-嵌入式-sdk-swarmclient-与进程内-python-函数-worker) • [Cookbook](examples/cookbook_codex_claude.toml) • [`CHANGELOG.md`](CHANGELOG.md) • [`CONTRIBUTING.md`](CONTRIBUTING.md)
+> **快速导航**：[安装与 30s 上手](#安装与-30-秒快速上手-installation--quickstart) • [7 大客户端一键接入](#1-七大主流-agent-客户端零配置一键接入-install) • [共享知识库与置顶记忆 (`memory`)](#2-版本化共享知识库与置顶记忆自动注入-memory--v150) • [性能基准压测 (`benchmark`)](#3-sqlite-wal-与并行-dag-性能基准压测-benchmark) • [架构深潜 (`ARCHITECTURE.md`)](ARCHITECTURE.md) • [事件 Webhooks (`hook`)](#4-事件-webhooks-hmac-sha256-签名与时光机快照回滚-checkpoint) • [Python SDK](#5-python-嵌入式-sdk-swarmclient-与进程内-python-函数-worker) • [Cookbook](examples/cookbook_codex_claude.toml) • [`CHANGELOG.md`](CHANGELOG.md) • [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
 ---
 
 ## 核心特性总览 (Why Agent Swarm?)
 
-`agent-swarm` `v1.4.0` 用 **100% Python 标准库（兼容 macOS 自带 Python 3.9+ 至 Python 3.13+，零 `pip` 第三方依赖，无需 Node/npm 构建，零 `ResourceWarning` 句柄泄漏）** 提供了开箱即用的生产级多智能体协同基座（完整底层原理请参阅 **[`ARCHITECTURE.md`](ARCHITECTURE.md)**）：
+`agent-swarm` `v1.5.0` 用 **100% Python 标准库（兼容 macOS 自带 Python 3.9+ 至 Python 3.13+，零 `pip` 第三方依赖，无需 Node/npm 构建，零 `ResourceWarning` 句柄泄漏）** 提供了开箱即用的生产级多智能体协同基座（底层设计详阅 **[`ARCHITECTURE.md`](ARCHITECTURE.md)**）：
 
-- **7 大主流客户端一键安装器 + 7 大 Worker 执行驱动 (`v1.4.0`)**：`agent-swarm install <codex|claude|cursor|gemini|windsurf|opencode|generic> [--write] [--http-url ...]` 自动写入带 macOS GUI 安全 `PATH` 的 MCP 配置与 `SKILL.md`；后台 `SwarmRunner` 原生支持 `codex`、`claude`、`gemini`、`opencode`、`python`（进程内函数）、`command`（任意自定义脚本）与 `mock` 七大驱动混合编队！
-- **内置无污染 SQLite WAL + 并行 DAG 吞吐基准压测 (`benchmark` — `v1.4.0`)**：一行命令 `agent-swarm benchmark` 或运行独立套件 [`benchmarks/bench_swarm.py`](benchmarks/bench_swarm.py)，在隔离临时目录中实测本机 WAL 并发写入吞吐、p50/p95 延迟、`#seq` 点读 OPS、FTS5 全文检索 QPS、在线热备份耗时与 4-Worker 菱形 DAG 扇出/扇入延迟。
-- **HMAC-SHA256 事件 Webhooks 与 Shell 生命周期钩子 (`hook` — `v1.3.0+`)**：支持订阅 `on_done`、`on_task_done`、`on_stall`、`on_error`、`on_quota`、`on_merge`、`on_checkpoint`、`*`，内置 `X-Swarm-Signature-256` 防伪签名与投递审计表。
-- **无损在线检查点与 DB + Git Worktree 时光机回滚 (`checkpoint` — `v1.2.0+`)**：SQLite 在线热备份 + Worker Git 分支 SHA 快照，回滚前自动创建 `pre-restore-*` 安全备份（支持随时重做 Roll-Forward）。
+- **版本化共享知识库与置顶记忆自动注入 (`memory` — `v1.5.0`)**：提供带命名空间 `(namespace, key)` 与单调递增版本号 (`v1 -> v2`) 的持久化团队记忆金库；标记为 `--pin` (`pinned=True`) 的架构约定与接口契约由 `SwarmRunner` **自动注入每个 Worker 回合提示词**（即使消息板经 `compact` 压缩归档，长周期多轮 Swarm 也绝不遗忘核心规范！），并同步支持 `swarm.toml` `[[memory]]`、`SwarmClient` / `PythonWorkerContext` 读写、第 9 个 MCP 资源 `swarm://board/memory` 与 Web **`Memory` 金库面板**。
+- **7 大主流客户端一键安装器 + 7 大 Worker 执行驱动 + WAL 吞吐基准压测 (`v1.4.0+`)**：一行命令配置 `codex`、`claude`、`cursor`、`gemini`、`windsurf`、`opencode`、`generic`（自动注入 macOS GUI 安全 `PATH`）；内置 `agent-swarm benchmark` 与 [`benchmarks/bench_swarm.py`](benchmarks/bench_swarm.py) 实测 ~5k+ WAL 写入/秒与 ~60k+ 点读/秒。
+- **HMAC-SHA256 事件 Webhooks (`hook`) + DB & Git Worktree 时光机快照回滚 (`checkpoint` — `v1.2`–`v1.3`)**：支持 `X-Swarm-Signature-256` 防伪 Webhook 推送与带 `pre-restore-*` 安全重做备份的原子回滚。
 - **Python 嵌入式 SDK (`SwarmClient` — `v1.1.0+`) + Streamable HTTP `/mcp` + 多仓库 Hub + Bearer 鉴权 (`v0.9`–`v1.0`)**。
 - **强制文件作用域护栏 (`--own`) + 合并前测试门禁 (`verify`) + 无损三方冲突预检 (`check-merge`) + 终端 `curses` TUI (`tui`) + FTS5 全文检索 (`search`) + 单文件 HTML 战报 (`export`) + 有向无环 `Task DAG` + 声明式 `swarm.toml` + `doctor --repair` 自愈 (`v0.1`–`v0.8`)**。
 
@@ -26,7 +25,7 @@
 
 ## 系统架构 (Architecture)
 
-> 完整的五层架构规范、SQLite WAL 两级写争用锁模型、两阶段因果波（2-Pass Causal-Wave）调度器、双门禁 Worktree 安全合并时序图以及纵深安全威胁矩阵详见 **[`ARCHITECTURE.md`](ARCHITECTURE.md)**。
+> 五层架构规范、SQLite WAL 两级写争用锁模型、两阶段因果波调度器、双门禁 Worktree 安全合并时序图以及纵深安全威胁矩阵详见 **[`ARCHITECTURE.md`](ARCHITECTURE.md)**。
 
 ```mermaid
 flowchart TB
@@ -37,18 +36,18 @@ flowchart TB
         Consoles["Live SSE Web Dashboard • curses TUI • CLI"]
     end
 
-    subgraph Interfaces["Quad-Access Layer + 8 MCP Resources"]
+    subgraph Interfaces["Quad-Access Layer + 9 MCP Resources"]
         MCPStdio["MCP stdio Server<br/>(NDJSON & Content-Length)"]
         MCPHTTP["Streamable HTTP /mcp + REST/SSE<br/>(Bearer Auth • 4MB DoS Guard • Batch JSON-RPC)"]
-        CLI["Shell CLI (agent-swarm v1.4.0)<br/>(install|benchmark|hook|checkpoint|swarms|auth|policy|verify|check-merge|tui|task...)"]
+        CLI["Shell CLI (agent-swarm v1.5.0)<br/>(memory|install|benchmark|hook|checkpoint|swarms|auth|policy|verify|tui|task...)"]
     end
 
-    subgraph Core["SQLite WAL + FTS5 + Checkpoints + Hooks Audit"]
-        Store[(".swarm/swarm.db + checkpoints/ + artifacts/ + logs/<br/>WAL Micro-Benchmark • Lifecycle Hooks • Time-Travel Backup/Restore<br/>Bearer Auth • Guardrails • Acyclic Task DAG • FTS5 Search • Telemetry")]
+    subgraph Core["SQLite WAL + FTS5 + Shared Memory Vault"]
+        Store[(".swarm/swarm.db + checkpoints/ + artifacts/ + logs/<br/>Pinned Knowledge Memory Vault • Lifecycle Hooks • Time-Travel Checkpoints<br/>Bearer Auth • Guardrails • Acyclic Task DAG • FTS5 Search • Telemetry")]
     end
 
-    subgraph Execution["Gated Merger, Hook Dispatcher & 7 Worker Drivers"]
-        Runner["SwarmRunner + WorkspaceManager<br/>(2-Pass Causal Waves • Git Snapshot/Rollback • Scope & Test Gates)"]
+    subgraph Execution["Gated Merger, Memory Injector & 7 Worker Drivers"]
+        Runner["SwarmRunner + WorkspaceManager<br/>(Pinned Memory Auto-Injector • 2-Pass Causal Waves • Scope & Test Gates)"]
         Spawned["7 Pluggable Worker Drivers<br/>(Codex • Claude • Gemini • OpenCode • Python • Command • Mock)"]
     end
 
@@ -110,9 +109,7 @@ uvx --from git+https://github.com/Monologue815/agent-swarm.git agent-swarm bench
 
 ## 核心使用指南 (Detailed Guides)
 
-### 1. 七大主流 Agent 客户端零配置一键接入 (`install` — `v1.4.0`)
-
-不加 `--write` 默认安全预览配置差异（Dry-Run）；加 `--scope project --write` 可写入当前项目目录；加 `--http-url http://127.0.0.1:8765/mcp` 可生成远程 Streamable HTTP MCP 配置：
+### 1. 七大主流 Agent 客户端零配置一键接入 (`install`)
 
 ```bash
 ./bin/agent-swarm install codex --write     # OpenAI Codex.app (macOS 桌面端) & codex CLI (~/.codex/config.toml + 双目录 SKILL.md)
@@ -124,55 +121,59 @@ uvx --from git+https://github.com/Monologue815/agent-swarm.git agent-swarm bench
 ./bin/agent-swarm install generic           # 打印通用 stdio / Streamable HTTP MCP 配置模板
 ```
 
-- **macOS 桌面应用 GUI 安全 `PATH` 自动注入**：所有本地 stdio 配置均自动注入 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 等完整工具链路径，彻底解决从 Dock 启动 `Codex.app`、`Cursor`、`Windsurf` 时找不到 CLI 二进制的问题；`CodexAdapter` 还会自动探测 `/Applications/Codex.app` 应用包内置二进制。
-- **七大后台 Worker 驱动自由混编**：`--driver codex|claude|gemini|opencode|python|command|mock`（`opencode` 驱动支持 `SWARM_OPENCODE_CMD` 与 `--session` 会话续接；Codex 提示词模板见 [`skills/codex/AGENTS.md`](skills/codex/AGENTS.md)）。
+自动注入 macOS GUI 安全 `PATH`（含 `/opt/homebrew/bin`）并探测 `/Applications/Codex.app` 内置二进制；支持加 `--http-url http://127.0.0.1:8765/mcp` 接入远程/容器实例。
 
 ---
 
-### 2. SQLite WAL 与并行 DAG 性能基准压测 (`benchmark` — `v1.4.0`)
+### 2. 版本化共享知识库与置顶记忆自动注入 (`memory` — `v1.5.0`)
 
-在完全隔离的临时数据库与独立注册表中实测本机多智能体吞吐性能（100% 零污染当前仓库与全局注册表）：
+将项目的架构共识、数据库 Schema 约定或全局约束写入共享记忆金库并开启 `--pin`，`SwarmRunner` 会在每次唤醒任何 Worker 时自动注入 **`## Pinned Team Knowledge & Architectural Decisions`**，彻底解决多轮协作与 `compact` 压缩后的“架构失忆”问题：
 
 ```bash
-# CLI 一键运行 WAL 存储微基准测试（支持 --json 输出）
-./bin/agent-swarm benchmark --messages 300 --readers 4
+# 1. 写入并置顶架构记忆（重复 set 同一 key 会自动递增版本号 v1 -> v2！）
+./bin/agent-swarm memory set api.convention \
+  "所有接口统一返回 {ok: bool} JSON 与 UTC ISO-8601 时间戳" \
+  --ns global --pin --tag arch,api
 
-# 或运行完整 Markdown 压测套件（WAL 读写/点读/FTS5/热备份 + 4-Worker 菱形 DAG 并发调度压测）
+# 2. 按键读取、列出置顶记忆或跨命名空间全文检索记忆条目
+./bin/agent-swarm memory get api.convention
+./bin/agent-swarm memory list --pinned
+./bin/agent-swarm memory search "ISO-8601"
+```
+
+同样支持在 `swarm.toml` 中通过 `[[memory]]` 固化项目级先验知识：
+
+```toml
+[[memory]]
+namespace = "global"
+key = "api.convention"
+value = "Python 3.9+ stdlib only; start every .py file with from __future__ import annotations"
+tags = ["arch", "python"]
+pinned = true
+```
+
+---
+
+### 3. SQLite WAL 与并行 DAG 性能基准压测 (`benchmark`)
+
+```bash
+./bin/agent-swarm benchmark --messages 300 --readers 4
 /usr/bin/python3 benchmarks/bench_swarm.py --messages 300
 ```
 
 ---
 
-### 3. 事件 Webhooks（HMAC-SHA256 签名）与生命周期钩子 (`hook`)
+### 4. 事件 Webhooks（HMAC-SHA256 签名）与时光机快照回滚 (`checkpoint`)
 
 ```bash
+# 注册 HMAC-SHA256 签名的生命周期 Webhook 并测试连通性
 ./bin/agent-swarm hook add --id ci-webhook --kind http \
   --target "https://hooks.example.com/agent-swarm" \
-  --events on_done,on_task_done,on_stall,on_error \
-  --secret "my-webhook-signing-secret"
+  --events on_done,on_task_done,on_stall,on_error --secret "my-signing-secret"
+./bin/agent-swarm hook test ci-webhook && ./bin/agent-swarm hook deliveries
 
-./bin/agent-swarm hook test ci-webhook
-./bin/agent-swarm hook deliveries
-```
-
-服务端 6 行 Python 校验 `X-Swarm-Signature-256` 签名：
-
-```python
-import hashlib, hmac
-
-def verify_swarm_webhook(raw_body: bytes, signature_header: str, secret: str) -> bool:
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature_header or "")
-```
-
----
-
-### 4. 无损检查点快照与 DB + Git Worktree 时光机回滚 (`checkpoint`)
-
-```bash
+# 在线热备份检查点 + DB & Git Worktree 一键时光机回滚（自动先存 pre-restore-* 安全重做备份！）
 ./bin/agent-swarm checkpoint create --label "before-auth-migration"
-./bin/agent-swarm checkpoint list
-# 一键回滚消息板、DAG 状态与各 Worker 的 Git worktree（自动先保存 pre-restore-* 安全备份，支持随时重做！）：
 ./bin/agent-swarm checkpoint restore cp-1
 ```
 
@@ -184,13 +185,15 @@ def verify_swarm_webhook(raw_body: bytes, signature_header: str, secret: str) ->
 from agent_swarm import PythonWorkerContext, SwarmClient
 
 def analyzer(ctx: PythonWorkerContext) -> None:
-    (ctx.workspace_path / "metrics.json").write_text('{"ok": true}\n', encoding="utf-8")
-    ctx.post("@coordinator [done] [task:t-analyze] Metrics written to metrics.json")
+    # 进程内 Worker 直接调用 ctx.get_memory / ctx.set_memory 共享与演进团队知识！
+    conv = ctx.get_memory("api.convention")
+    ctx.set_memory("api.convention", f"{conv.value} [verified]")
+    ctx.post("@coordinator [done] [task:t-analyze] Metrics & memory updated")
 
 with SwarmClient(db_path=".swarm/swarm.db", embedded_runner=True) as client:
-    client.register_callable_worker("analyzer", analyzer, owned_paths=["metrics.json"])
+    client.set_memory("api.convention", "Stdlib-only Python 3.9+", pinned=True, tags=["arch"])
+    client.register_callable_worker("analyzer", analyzer)
     client.create_task("Collect repo metrics", task_id="t-analyze", assignee="analyzer")
-    bench = client.benchmark(message_count=100)
 ```
 
 ---
@@ -198,23 +201,20 @@ with SwarmClient(db_path=".swarm/swarm.db", embedded_runner=True) as client:
 ### 6. HTTP `/mcp` 鉴权、文件作用域护栏 (`--own`)、终端 TUI、FTS5 搜索与 Web 看板
 
 ```bash
-# 开启 256-bit Bearer 鉴权 + Streamable HTTP /mcp + 全局多仓库 Swarm 发现
 ./bin/agent-swarm auth enable && ./bin/agent-swarm web --port 8765 --require-auth
 ./bin/agent-swarm swarms
 
-# 绑定 Glob 文件作用域护栏 (--own) + 合并前测试门禁 (--verify-cmd) + 无损三方冲突预检
 ./bin/agent-swarm add api --driver codex --workspace worktree \
   --own "src/api/**" --own "!tests/**" --verify-cmd "/usr/bin/python3 -m unittest" --brief "..."
 ./bin/agent-swarm verify api && ./bin/agent-swarm check-merge api && ./bin/agent-swarm merge api
 
-# 终端 curses TUI、FTS5 全文检索、回合遥测、单文件 HTML 战报与 Doctor 一键自愈
 ./bin/agent-swarm tui
 ./bin/agent-swarm search "SERVICE_STATUS"
 ./bin/agent-swarm export --format html --output swarm-report.html
 ./bin/agent-swarm doctor --repair
 ```
 
-Web 看板（`./bin/agent-swarm web`）同步内置 **6 客户端 HTTP MCP 配置切换器**、**一键 `Run WAL Throughput Benchmark`**、**Webhooks 投递审计台**、**Time-Travel 时光机**、**Guardrails 护栏门禁**、**三方冲突预检**、**FTS5 即时搜索**与 **8 大 MCP Resources**（`swarm://board/{status,messages,tasks,timeline,stats,checkpoints,hooks}` 与 `swarm://ui/dashboard`）。
+Web 看板（`./bin/agent-swarm web`）集成了 **Overview 五合一抽屉（`Plan & Threads` | `Tasks / DAG` | `Memory` 共享记忆金库 | `Timeline` | `Stats` 遥测/压测/时光机/钩子）**、**6 客户端 HTTP MCP 配置切换器**、**Guardrails 护栏门禁**、**三方冲突预检**、**FTS5 即时搜索**与 **9 大 MCP Resources**（`swarm://board/{status,messages,tasks,timeline,stats,checkpoints,hooks,memory}` 与 `swarm://ui/dashboard`）。
 
 ---
 
@@ -222,7 +222,7 @@ Web 看板（`./bin/agent-swarm web`）同步内置 **6 客户端 HTTP MCP 配�
 
 - 系统底层架构与安全设计规范：**[`ARCHITECTURE.md`](ARCHITECTURE.md)**
 - 贡献指南与新驱动开发规范：**[`CONTRIBUTING.md`](CONTRIBUTING.md)**
-- 版本演进日志 (`v0.1.0` – `v1.4.0`)：**[`CHANGELOG.md`](CHANGELOG.md)**
+- 版本演进日志 (`v0.1.0` – `v1.5.0`)：**[`CHANGELOG.md`](CHANGELOG.md)**
 
 ```bash
 /usr/bin/python3 -W error::ResourceWarning -m unittest discover -s tests -v
